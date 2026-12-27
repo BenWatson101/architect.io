@@ -32,20 +32,7 @@ pub fn view_register<'a>(
 ) -> Element<'a, Message> {
     // Top bar
     let brand = row![
-        container(text("A").size(14).color(iced::Color::WHITE))
-            .width(Length::Fixed(26.0))
-            .height(Length::Fixed(26.0))
-            .center_x(Length::Fixed(26.0))
-            .center_y(Length::Fixed(26.0))
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::ACCENT)),
-                border: iced::Border {
-                    color: theme::ACCENT_HOVER,
-                    width: 1.0,
-                    radius: 5.0.into(),
-                },
-                ..Default::default()
-            }),
+        icons::app_brand(30.0),
         column![
             text("Architect.io").size(16).color(theme::TEXT_PRIMARY),
             text("Precision floor-plan drafting desk")

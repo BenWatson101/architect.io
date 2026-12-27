@@ -48,10 +48,24 @@ pub fn main() -> iced::Result {
         .window(window::Settings {
             size: Size::new(1280.0, 800.0),
             min_size: Some(Size::new(900.0, 600.0)),
+            icon: load_window_icon(),
             exit_on_close_request: false,
             ..Default::default()
         })
         .run()
+}
+
+fn load_window_icon() -> Option<window::Icon> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/icon-64.png");
+    let decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    window::icon::from_rgba(buf, info.width, info.height).ok()
 }
 
 enum Screen {

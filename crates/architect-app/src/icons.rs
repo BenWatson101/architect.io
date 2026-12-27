@@ -99,3 +99,10 @@ pub fn export<'a>(size: f32, color: Color) -> svg::Svg<'a> {
     const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7.5 7.5L12 3l4.5 4.5"/><path d="M4 14.5V19a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4.5"/></svg>"#;
     icon_widget(SVG, size, color)
 }
+
+pub fn app_brand<'a>(size: f32) -> svg::Svg<'a> {
+    const BRAND_SVG: &[u8] = include_bytes!("../assets/architect-io.svg");
+    svg(svg::Handle::from_memory(BRAND_SVG))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+}
