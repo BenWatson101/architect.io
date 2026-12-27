@@ -1,0 +1,96 @@
+//! Crisp architectural SVG vector icons rendered natively via `iced::widget::svg`.
+
+use iced::widget::svg;
+use iced::{Color, Length};
+
+fn icon_widget<'a>(bytes: &'static [u8], size: f32, color: Color) -> svg::Svg<'a> {
+    svg(svg::Handle::from_memory(bytes))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .style(move |_theme, _status| svg::Style { color: Some(color) })
+}
+
+pub fn select<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l14 9-6.5 1.8L9.5 20 5 3z"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn rect<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><rect x="3.5" y="5.5" width="17" height="13" rx="1"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn circle<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="8"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn triangle<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M4.5 19.5V4.5l15 15z"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn l_shape<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M4.5 4.5h6.5v8.5h8.5v6.5h-15z"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn undo<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn redo<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn lock<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn unlock<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.7-1.5"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn fit<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn help<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M9.5 9.2a2.7 2.7 0 0 1 5.2.9c0 1.8-2.7 2.2-2.7 3.7"/><circle cx="12" cy="17.2" r="0.6" fill="currentColor"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn plus<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn trash<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn pencil<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn duplicate<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="1.5"/><path d="M5 15H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 3h9A1.5 1.5 0 0 1 14.5 4.5V5"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn chevron_left<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn layers<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/><path d="M3 17l9 5 9-5"/></svg>"#;
+    icon_widget(SVG, size, color)
+}

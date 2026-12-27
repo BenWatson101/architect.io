@@ -1,0 +1,1861 @@
+//! Pure renderer-agnostic Editor state machine.
+//!
+//! Owns active project, floor navigation, per-floor viewports, multi-selection,
+//! tool & drag state, shape-generic resize/draw/move pipeline, multi-floor Option B
+//! presence actions, floor-local layer ordering, colour/category edits, and history.
+
+use crate::color::{normalize_hex, MAX_PALETTE, MAX_RECENTS};
+use crate::geometry::{Handle, HandleId, NoSnap, AREA_EPS, MIN_DIM};
+use crate::history::HistoryStack;
+use crate::model::{
+    now_ms, AppSettings, BBox, Category, Floor, Footprint, Presence, PresenceRole, Project,
+    ShapeGeometry, ShapeKind, Vec2,
+};
+use crate::snap::{SnapContext, SnapHit};
+use std::collections::{HashMap, HashSet};
+
+/// Pixels per meter at 100% zoom.
+pub const BASE_PX_PER_M: f64 = 40.0;
+pub const MIN_ZOOM_PCT: f64 = 5.0;
+pub const MAX_ZOOM_PCT: f64 = 800.0;
+pub const HANDLE_HIT_RADIUS_PX: f64 = 9.0;
+pub const SHAPE_EDGE_HIT_PX: f64 = 6.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tool {
+    #[default]
+    Select,
+    Rect,
+    Circle,
+    Tri,
+    L,
+}
+
+impl Tool {
+    pub fn draw_kind(self) -> Option<ShapeKind> {
+        match self {
+            Tool::Select => None,
+            Tool::Rect => Some(ShapeKind::Rect),
+            Tool::Circle => Some(ShapeKind::Circle),
+            Tool::Tri => Some(ShapeKind::Tri),
+            Tool::L => Some(ShapeKind::L),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Rect => "Rectangle",
+            Tool::Circle => "Circle",
+            Tool::Tri => "Triangle",
+            Tool::L => "L-Room",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerAction {
+    BringToFront,
+    BringForward,
+    SendBackward,
+    SendToBack,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub message: String,
+    pub level: ToastLevel,
+}
+
+impl Toast {
+    pub fn info(msg: impl Into<String>) -> Self {
+        Self { message: msg.into(), level: ToastLevel::Info }
+    }
+    pub fn success(msg: impl Into<String>) -> Self {
+        Self { message: msg.into(), level: ToastLevel::Success }
+    }
+    pub fn warning(msg: impl Into<String>) -> Self {
+        Self { message: msg.into(), level: ToastLevel::Warning }
+    }
+    pub fn error(msg: impl Into<String>) -> Self {
+        Self { message: msg.into(), level: ToastLevel::Error }
+    }
+}
+
+/// Infinite-canvas per-floor viewport.
+/// `screen = world * zoom + (pan_x, pan_y)` in canvas-local logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    pub pan_x: f64,
+    pub pan_y: f64,
+    /// Pixels per meter (`BASE_PX_PER_M` = 100%).
+    pub zoom: f64,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            pan_x: 80.0,
+            pan_y: 80.0,
+            zoom: BASE_PX_PER_M,
+        }
+    }
+}
+
+impl Viewport {
+    pub fn zoom_pct(self) -> f64 {
+        (self.zoom / BASE_PX_PER_M) * 100.0
+    }
+
+    pub fn set_zoom_clamped(&mut self, px_per_m: f64) {
+        let min_z = BASE_PX_PER_M * (MIN_ZOOM_PCT / 100.0);
+        let max_z = BASE_PX_PER_M * (MAX_ZOOM_PCT / 100.0);
+        self.zoom = px_per_m.clamp(min_z, max_z);
+    }
+
+    pub fn w2s(self, world: Vec2) -> (f32, f32) {
+        (
+            (world.x * self.zoom + self.pan_x) as f32,
+            (world.y * self.zoom + self.pan_y) as f32,
+        )
+    }
+
+    pub fn s2w(self, screen_x: f64, screen_y: f64) -> Vec2 {
+        Vec2::new((screen_x - self.pan_x) / self.zoom, (screen_y - self.pan_y) / self.zoom)
+    }
+
+    /// Zoom around a specific canvas-local pixel coordinate so the world point under cursor stays fixed.
+    pub fn zoom_at(&mut self, screen_x: f64, screen_y: f64, factor: f64) {
+        let anchor_world = self.s2w(screen_x, screen_y);
+        self.set_zoom_clamped(self.zoom * factor);
+        self.pan_x = screen_x - anchor_world.x * self.zoom;
+        self.pan_y = screen_y - anchor_world.y * self.zoom;
+    }
+
+    /// Fit plan bounding box into the canvas, capped at 100% (empty floor snaps to 100% centered on origin).
+    pub fn fit_bounds(&mut self, bounds: Option<BBox>, canvas_w: f64, canvas_h: f64) {
+        let cw = canvas_w.max(200.0);
+        let ch = canvas_h.max(200.0);
+        let Some(bb) = bounds else {
+            self.zoom = BASE_PX_PER_M;
+            self.pan_x = cw * 0.5;
+            self.pan_y = ch * 0.5;
+            return;
+        };
+
+        let pad = 64.0;
+        let avail_w = (cw - 2.0 * pad).max(80.0);
+        let avail_h = (ch - 2.0 * pad).max(80.0);
+        let raw_zoom = (avail_w / bb.w.max(1.0)).min(avail_h / bb.h.max(1.0));
+        // Fit never zooms past 100% (tldraw / v11 rule).
+        let capped = raw_zoom.min(BASE_PX_PER_M);
+        self.set_zoom_clamped(capped);
+        let center = bb.center();
+        self.pan_x = cw * 0.5 - center.x * self.zoom;
+        self.pan_y = ch * 0.5 - center.y * self.zoom;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DragGesture {
+    Move {
+        p0: Vec2,
+        anchor_fp_id: String,
+        orig_geoms: Vec<(String, ShapeGeometry)>,
+        pre_snapshot: Project,
+        moved: bool,
+    },
+    Resize {
+        p0: Vec2,
+        fp_id: String,
+        handle: HandleId,
+        g0: ShapeGeometry,
+        pre_snapshot: Project,
+        moved: bool,
+    },
+    Draw {
+        kind: ShapeKind,
+        start: Vec2,
+        current: ShapeGeometry,
+    },
+    Marquee {
+        start: Vec2,
+        current: Vec2,
+        additive: bool,
+        dragged: bool,
+    },
+    Pan {
+        last_screen: Vec2,
+    },
+}
+
+/// Numeric geometry edits emitted by the inspector's precise keyboard fields.
+#[derive(Debug, Clone)]
+pub enum GeometryNumericEdit {
+    RectX(f64),
+    RectY(f64),
+    RectW(f64),
+    RectH(f64),
+    CircleCx(f64),
+    CircleCy(f64),
+    CircleR(f64),
+    TriVertex { index: usize, x: Option<f64>, y: Option<f64> },
+    LX(f64),
+    LY(f64),
+    LW(f64),
+    LH(f64),
+    LLegW(f64),
+    LLegH(f64),
+}
+
+#[derive(Debug, Clone)]
+pub struct EditorState {
+    pub project: Project,
+    pub active_floor_id: String,
+    pub tool: Tool,
+    /// Selected presence IDs on the current floor; first element is the anchor.
+    pub selection: Vec<String>,
+    pub hovered_presence_id: Option<String>,
+    pub hovered_handle: Option<Handle>,
+    pub viewports: HashMap<String, Viewport>,
+    pub fitted_floors: HashSet<String>,
+    pub trace_below: bool,
+    pub gesture: Option<DragGesture>,
+    pub active_snaps: Vec<SnapHit>,
+    pub live_drift: Option<f64>,
+    pub cursor_world: Option<Vec2>,
+    pub cursor_screen: Option<(f32, f32)>,
+    pub alt_held: bool,
+    pub space_held: bool,
+    pub history: HistoryStack,
+    pub dirty: bool,
+    pub revision: u64,
+    pub lock_explained_once: bool,
+    /// Live fill colour preview applied visually on selected rooms while custom picker is open.
+    pub preview_fill_hex: Option<String>,
+}
+
+impl EditorState {
+    pub fn open(project: Project) -> Self {
+        let active_floor_id = project
+            .floors
+            .first()
+            .map(|f| f.id.clone())
+            .unwrap_or_default();
+        Self {
+            project,
+            active_floor_id,
+            tool: Tool::Select,
+            selection: Vec::new(),
+            hovered_presence_id: None,
+            hovered_handle: None,
+            viewports: HashMap::new(),
+            fitted_floors: HashSet::new(),
+            trace_below: false,
+            gesture: None,
+            active_snaps: Vec::new(),
+            live_drift: None,
+            cursor_world: None,
+            cursor_screen: None,
+            alt_held: false,
+            space_held: false,
+            history: HistoryStack::default(),
+            dirty: false,
+            revision: 0,
+            lock_explained_once: false,
+            preview_fill_hex: None,
+        }
+    }
+
+    pub fn active_floor(&self) -> Option<&Floor> {
+        self.project.floor(&self.active_floor_id)
+    }
+
+    pub fn viewport(&self) -> Viewport {
+        self.viewports
+            .get(&self.active_floor_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn viewport_mut(&mut self) -> &mut Viewport {
+        self.viewports
+            .entry(self.active_floor_id.clone())
+            .or_default()
+    }
+
+    pub fn floor_bounds(&self, floor_id: &str) -> Option<BBox> {
+        let floor = self.project.floor(floor_id)?;
+        let mut acc: Option<BBox> = None;
+        for pr in &floor.rooms {
+            if let Some(fp) = self.project.footprint(&pr.fp_id) {
+                let bb = fp.geometry.bbox();
+                acc = Some(match acc {
+                    None => bb,
+                    Some(prev) => prev.union(bb),
+                });
+            }
+        }
+        acc
+    }
+
+    pub fn ensure_floor_fitted(&mut self, canvas_w: f64, canvas_h: f64) {
+        if !self.fitted_floors.contains(&self.active_floor_id) && canvas_w > 40.0 && canvas_h > 40.0 {
+            self.fit_view(canvas_w, canvas_h);
+        }
+    }
+
+    pub fn fit_view(&mut self, canvas_w: f64, canvas_h: f64) {
+        let bounds = self.floor_bounds(&self.active_floor_id);
+        self.viewport_mut().fit_bounds(bounds, canvas_w, canvas_h);
+        self.fitted_floors.insert(self.active_floor_id.clone());
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    /// True only when an active pointer drag is actively mutating geometry (not plain click/pan/marquee).
+    pub fn is_mutating_drag(&self) -> bool {
+        matches!(
+            self.gesture,
+            Some(DragGesture::Move { moved: true, .. })
+                | Some(DragGesture::Resize { moved: true, .. })
+                | Some(DragGesture::Draw { .. })
+        )
+    }
+
+    /// Anchor presence on the current floor (first selected item).
+    pub fn anchor_presence(&self) -> Option<&Presence> {
+        let anchor_id = self.selection.first()?;
+        let floor = self.active_floor()?;
+        floor.rooms.iter().find(|p| &p.id == anchor_id)
+    }
+
+    pub fn anchor_footprint(&self) -> Option<&Footprint> {
+        let pr = self.anchor_presence()?;
+        self.project.footprint(&pr.fp_id)
+    }
+
+    /// Distinct footprint IDs currently selected on the active floor (preserving selection order).
+    pub fn selected_footprint_ids(&self) -> Vec<String> {
+        let Some(floor) = self.active_floor() else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for pr_id in &self.selection {
+            if let Some(pr) = floor.rooms.iter().find(|p| &p.id == pr_id)
+                && seen.insert(pr.fp_id.clone()) {
+                    out.push(pr.fp_id.clone());
+                }
+        }
+        out
+    }
+
+    pub fn is_presence_selected(&self, pr_id: &str) -> bool {
+        self.selection.iter().any(|id| id == pr_id)
+    }
+
+    pub fn is_footprint_selected(&self, fp_id: &str) -> bool {
+        let Some(floor) = self.active_floor() else {
+            return false;
+        };
+        self.selection.iter().any(|pr_id| {
+            floor
+                .rooms
+                .iter()
+                .find(|p| &p.id == pr_id)
+                .is_some_and(|p| p.fp_id == fp_id)
+        })
+    }
+
+    /// Single-room resize handles (multi-resize is explicitly out of scope).
+    pub fn active_handles(&self) -> Vec<Handle> {
+        if self.selection.len() != 1 || self.tool != Tool::Select {
+            return Vec::new();
+        }
+        let Some(fp) = self.anchor_footprint() else {
+            return Vec::new();
+        };
+        fp.geometry.handles(fp.area_lock)
+    }
+
+    fn commit_snapshot(
+        &mut self,
+        before_project: Project,
+        before_floor_id: String,
+        after_floor_id: String,
+    ) {
+        self.project.updated_at_ms = now_ms();
+        self.history
+            .push(before_project, before_floor_id, after_floor_id);
+        self.dirty = true;
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    fn prune_stale_selection(&mut self) {
+        let valid_ids: HashSet<String> = self
+            .active_floor()
+            .map(|f| f.rooms.iter().map(|r| r.id.clone()).collect())
+            .unwrap_or_default();
+        self.selection.retain(|id| valid_ids.contains(id));
+        if self
+            .hovered_presence_id
+            .as_ref()
+            .is_some_and(|id| !valid_ids.contains(id))
+        {
+            self.hovered_presence_id = None;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool & Selection actions
+    // -------------------------------------------------------------------------
+
+    pub fn set_tool(&mut self, tool: Tool) {
+        if self.tool != tool {
+            self.cancel_gesture();
+            self.tool = tool;
+            self.selection.clear();
+            self.live_drift = None;
+            self.preview_fill_hex = None;
+        }
+    }
+
+    pub fn select_presence(&mut self, pr_id: &str, additive_toggle: bool) {
+        self.live_drift = None;
+        self.preview_fill_hex = None;
+        if additive_toggle {
+            if let Some(pos) = self.selection.iter().position(|id| id == pr_id) {
+                self.selection.remove(pos);
+            } else {
+                self.selection.push(pr_id.to_string());
+            }
+        } else {
+            self.selection = vec![pr_id.to_string()];
+        }
+        self.prune_stale_selection();
+    }
+
+    pub fn select_all(&mut self) {
+        self.live_drift = None;
+        self.preview_fill_hex = None;
+        if let Some(floor) = self.active_floor() {
+            self.selection = floor.rooms.iter().map(|r| r.id.clone()).collect();
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.live_drift = None;
+        self.preview_fill_hex = None;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hit testing (canvas-local logical pixels -> world meters)
+    // -------------------------------------------------------------------------
+
+    pub fn hit_test_handle(&self, screen_x: f64, screen_y: f64) -> Option<Handle> {
+        let vp = self.viewport();
+        let handles = self.active_handles();
+        for h in handles {
+            let (hx, hy) = vp.w2s(h.pos);
+            let dx = f64::from(hx) - screen_x;
+            let dy = f64::from(hy) - screen_y;
+            if (dx * dx + dy * dy).sqrt() <= HANDLE_HIT_RADIUS_PX {
+                return Some(h);
+            }
+        }
+        None
+    }
+
+    /// Topmost room presence hit at world point (iterates `floor.rooms` in reverse front-to-back order).
+    pub fn hit_test_presence(&self, world: Vec2) -> Option<String> {
+        let floor = self.active_floor()?;
+        let tol = SHAPE_EDGE_HIT_PX / self.viewport().zoom.max(1e-6);
+        for pr in floor.rooms.iter().rev() {
+            if let Some(fp) = self.project.footprint(&pr.fp_id)
+                && fp.geometry.hit_test(world, tol) {
+                    return Some(pr.id.clone());
+                }
+        }
+        None
+    }
+
+    // -------------------------------------------------------------------------
+    // Pointer gesture lifecycle (mouse down / move / up / Escape cancel)
+    // -------------------------------------------------------------------------
+
+    pub fn pointer_down(
+        &mut self,
+        screen_x: f64,
+        screen_y: f64,
+        ctrl_held: bool,
+        middle_button: bool,
+        settings: &AppSettings,
+    ) -> Option<Toast> {
+        let vp = self.viewport();
+        let world = vp.s2w(screen_x, screen_y);
+        self.cursor_world = Some(world);
+        self.cursor_screen = Some((screen_x as f32, screen_y as f32));
+        self.active_snaps.clear();
+        self.live_drift = None;
+
+        // Middle-drag or Space-drag always pans the infinite canvas.
+        if middle_button || self.space_held {
+            self.gesture = Some(DragGesture::Pan {
+                last_screen: Vec2::new(screen_x, screen_y),
+            });
+            return None;
+        }
+
+        // Draw tools: start shape draft (snapping start point unless Alt held).
+        if let Some(kind) = self.tool.draw_kind() {
+            let snap_on = settings.snap && !self.alt_held;
+            let mut snap_ctx = SnapContext::build(
+                &self.project,
+                &self.active_floor_id,
+                &[],
+                snap_on,
+                settings.grid,
+                settings.grid_step_m,
+                vp.zoom,
+            );
+            let start = if snap_on {
+                use crate::geometry::SnapProvider;
+                snap_ctx.snap_point(world)
+            } else {
+                world
+            };
+            self.active_snaps = snap_ctx.take_hits();
+            let draft = ShapeGeometry::draft_from_drag(kind, start, start);
+            self.gesture = Some(DragGesture::Draw {
+                kind,
+                start,
+                current: draft,
+            });
+            return None;
+        }
+
+        // Select tool: 1) Check single-room resize handle first.
+        if let Some(h) = self.hit_test_handle(screen_x, screen_y) {
+            if h.rejected {
+                return Some(Toast::warning(
+                    "Circle radius cannot be dragged while area is locked (1 degree of freedom — unlock or edit area)",
+                ));
+            }
+            if let Some(fp) = self.anchor_footprint().cloned() {
+                self.gesture = Some(DragGesture::Resize {
+                    p0: world,
+                    fp_id: fp.id,
+                    handle: h.id,
+                    g0: fp.geometry,
+                    pre_snapshot: self.project.clone(),
+                    moved: false,
+                });
+                return None;
+            }
+        }
+
+        // 2) Hit test rooms front-to-back.
+        if let Some(hit_pr_id) = self.hit_test_presence(world) {
+            self.preview_fill_hex = None;
+            if ctrl_held {
+                self.select_presence(&hit_pr_id, true);
+                return None;
+            }
+            // Plain click on already-selected member keeps the whole group (bulk move!);
+            // plain click on unselected room replaces selection.
+            if !self.is_presence_selected(&hit_pr_id) {
+                self.selection = vec![hit_pr_id.clone()];
+            }
+            let selected_fps = self.selected_footprint_ids();
+            let anchor_fp_id = self
+                .active_floor()
+                .and_then(|f| f.rooms.iter().find(|r| r.id == hit_pr_id))
+                .map(|r| r.fp_id.clone())
+                .or_else(|| selected_fps.first().cloned());
+
+            if let Some(anchor_fp_id) = anchor_fp_id {
+                let orig_geoms: Vec<(String, ShapeGeometry)> = selected_fps
+                    .iter()
+                    .filter_map(|id| {
+                        self.project
+                            .footprint(id)
+                            .map(|fp| (fp.id.clone(), fp.geometry.clone()))
+                    })
+                    .collect();
+                self.gesture = Some(DragGesture::Move {
+                    p0: world,
+                    anchor_fp_id,
+                    orig_geoms,
+                    pre_snapshot: self.project.clone(),
+                    moved: false,
+                });
+            }
+            return None;
+        }
+
+        // 3) Empty canvas: start marquee (clears selection unless Ctrl additive).
+        if !ctrl_held {
+            self.clear_selection();
+        }
+        self.gesture = Some(DragGesture::Marquee {
+            start: world,
+            current: world,
+            additive: ctrl_held,
+            dragged: false,
+        });
+        None
+    }
+
+    pub fn pointer_move(&mut self, screen_x: f64, screen_y: f64, settings: &AppSettings) {
+        let vp = self.viewport();
+        let world = vp.s2w(screen_x, screen_y);
+        self.cursor_world = Some(world);
+        self.cursor_screen = Some((screen_x as f32, screen_y as f32));
+
+        let Some(mut gesture) = self.gesture.take() else {
+            // Hover detection when idle.
+            self.hovered_handle = self.hit_test_handle(screen_x, screen_y);
+            self.hovered_presence_id = if self.hovered_handle.is_some() {
+                None
+            } else {
+                self.hit_test_presence(world)
+            };
+            return;
+        };
+
+        self.active_snaps.clear();
+        let snap_on = settings.snap && !self.alt_held;
+
+        match &mut gesture {
+            DragGesture::Pan { last_screen } => {
+                let dx = screen_x - last_screen.x;
+                let dy = screen_y - last_screen.y;
+                *last_screen = Vec2::new(screen_x, screen_y);
+                let vpm = self.viewport_mut();
+                vpm.pan_x += dx;
+                vpm.pan_y += dy;
+            }
+            DragGesture::Move {
+                p0,
+                anchor_fp_id,
+                orig_geoms,
+                moved,
+                ..
+            } => {
+                let raw_dx = world.x - p0.x;
+                let raw_dy = world.y - p0.y;
+                if (raw_dx.hypot(raw_dy)) * vp.zoom > 2.0 {
+                    *moved = true;
+                }
+                if *moved {
+                    let exclude: Vec<String> = orig_geoms.iter().map(|(id, _)| id.clone()).collect();
+                    let anchor_bbox = orig_geoms
+                        .iter()
+                        .find(|(id, _)| id == anchor_fp_id)
+                        .map(|(_, g)| g.bbox());
+                    let (dx, dy) = if let Some(bb) = anchor_bbox {
+                        let mut snap_ctx = SnapContext::build(
+                            &self.project,
+                            &self.active_floor_id,
+                            &exclude,
+                            snap_on,
+                            settings.grid,
+                            settings.grid_step_m,
+                            vp.zoom,
+                        );
+                        let res = snap_ctx.snap_bbox_move(bb, raw_dx, raw_dy);
+                        self.active_snaps = snap_ctx.take_hits();
+                        res
+                    } else {
+                        (raw_dx, raw_dy)
+                    };
+
+                    for (fp_id, g0) in orig_geoms.iter() {
+                        if let Some(fp) = self.project.footprint_mut(fp_id) {
+                            fp.geometry = g0.translate(dx, dy);
+                        }
+                    }
+                }
+            }
+            DragGesture::Resize {
+                p0,
+                fp_id,
+                handle,
+                g0,
+                moved,
+                ..
+            } => {
+                if world.dist(*p0) * vp.zoom > 1.5 {
+                    *moved = true;
+                }
+                if *moved {
+                    let (locked, target_area) = self
+                        .project
+                        .footprint(fp_id)
+                        .map(|fp| (fp.area_lock, fp.area_target.unwrap_or_else(|| g0.area())))
+                        .unwrap_or((false, g0.area()));
+                    let exclude = vec![fp_id.clone()];
+                    let res = if snap_on {
+                        let mut snap_ctx = SnapContext::build(
+                            &self.project,
+                            &self.active_floor_id,
+                            &exclude,
+                            true,
+                            settings.grid,
+                            settings.grid_step_m,
+                            vp.zoom,
+                        );
+                        let r = ShapeGeometry::drag_handle(
+                            g0,
+                            *handle,
+                            world,
+                            *p0,
+                            locked,
+                            target_area,
+                            &mut snap_ctx,
+                        );
+                        self.active_snaps = snap_ctx.take_hits();
+                        r
+                    } else {
+                        let mut no_snap = NoSnap;
+                        ShapeGeometry::drag_handle(
+                            g0,
+                            *handle,
+                            world,
+                            *p0,
+                            locked,
+                            target_area,
+                            &mut no_snap,
+                        )
+                    };
+                    if !res.rejected {
+                        if let Some(fp) = self.project.footprint_mut(fp_id) {
+                            fp.geometry = res.geometry;
+                        }
+                        self.live_drift = res.drift;
+                    }
+                }
+            }
+            DragGesture::Draw {
+                kind,
+                start,
+                current,
+            } => {
+                let end = if snap_on {
+                    use crate::geometry::SnapProvider;
+                    let mut snap_ctx = SnapContext::build(
+                        &self.project,
+                        &self.active_floor_id,
+                        &[],
+                        true,
+                        settings.grid,
+                        settings.grid_step_m,
+                        vp.zoom,
+                    );
+                    let pt = snap_ctx.snap_point(world);
+                    self.active_snaps = snap_ctx.take_hits();
+                    pt
+                } else {
+                    world
+                };
+                *current = ShapeGeometry::draft_from_drag(*kind, *start, end);
+            }
+            DragGesture::Marquee {
+                start,
+                current,
+                dragged,
+                ..
+            } => {
+                if world.dist(*start) * vp.zoom > 3.0 {
+                    *dragged = true;
+                }
+                *current = world;
+            }
+        }
+
+        self.gesture = Some(gesture);
+    }
+
+    pub fn pointer_up(&mut self) -> Option<Toast> {
+        let gesture = self.gesture.take()?;
+        self.active_snaps.clear();
+
+        match gesture {
+            DragGesture::Pan { .. } => None,
+            DragGesture::Move {
+                pre_snapshot,
+                moved,
+                ..
+            } => {
+                if moved && self.project != pre_snapshot {
+                    let fl = self.active_floor_id.clone();
+                    self.commit_snapshot(pre_snapshot, fl.clone(), fl);
+                }
+                None
+            }
+            DragGesture::Resize {
+                pre_snapshot,
+                moved,
+                ..
+            } => {
+                if moved && self.project != pre_snapshot {
+                    let fl = self.active_floor_id.clone();
+                    self.commit_snapshot(pre_snapshot, fl.clone(), fl);
+                }
+                None
+            }
+            DragGesture::Draw { kind, current, .. } => {
+                if !current.is_valid_draft() {
+                    let min_msg = match kind {
+                        ShapeKind::L => "L-room must be at least 1.00 m × 1.00 m",
+                        ShapeKind::Circle => "Circle radius must be at least 0.50 m",
+                        _ => "Room must be at least 0.50 m on each side",
+                    };
+                    return Some(Toast::error(min_msg));
+                }
+                let before = self.project.clone();
+                let fl_id = self.active_floor_id.clone();
+                let next_num = self.project.footprints.len() + 1;
+                let fp = Footprint::new(format!("Room {next_num}"), current);
+                let fp_id = fp.id.clone();
+                let pr = Presence::new(&fp_id, PresenceRole::Occupied);
+                let pr_id = pr.id.clone();
+                self.project.footprints.push(fp);
+                if let Some(floor) = self.project.floor_mut(&fl_id) {
+                    floor.rooms.push(pr);
+                }
+                self.tool = Tool::Select;
+                self.selection = vec![pr_id];
+                self.commit_snapshot(before, fl_id.clone(), fl_id);
+                Some(Toast::success(format!("{} created", kind.display_name())))
+            }
+            DragGesture::Marquee {
+                start,
+                current,
+                additive,
+                dragged,
+            } => {
+                if dragged {
+                    let rect = BBox::from_points(start, current);
+                    let mut newly_selected = if additive {
+                        self.selection.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(floor) = self.active_floor() {
+                        for pr in &floor.rooms {
+                            if let Some(fp) = self.project.footprint(&pr.fp_id)
+                                && fp.geometry.intersects_rect(rect)
+                                    && !newly_selected.iter().any(|id| id == &pr.id)
+                                {
+                                    newly_selected.push(pr.id.clone());
+                                }
+                        }
+                    }
+                    self.selection = newly_selected;
+                }
+                None
+            }
+        }
+    }
+
+    /// Escape mid-gesture cancels cleanly and restores the pre-drag snapshot without polluting history.
+    pub fn cancel_gesture(&mut self) -> bool {
+        let Some(gesture) = self.gesture.take() else {
+            return false;
+        };
+        self.active_snaps.clear();
+        self.live_drift = None;
+        match gesture {
+            DragGesture::Move { pre_snapshot, .. } | DragGesture::Resize { pre_snapshot, .. } => {
+                self.project = pre_snapshot;
+                self.prune_stale_selection();
+            }
+            DragGesture::Draw { .. } | DragGesture::Marquee { .. } | DragGesture::Pan { .. } => {}
+        }
+        true
+    }
+
+    // -------------------------------------------------------------------------
+    // Project & Floor commands
+    // -------------------------------------------------------------------------
+
+    pub fn rename_project(&mut self, new_name: &str) -> Result<(), String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Project name cannot be empty".into());
+        }
+        if trimmed == self.project.name {
+            return Ok(());
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        self.project.name = trimmed.to_string();
+        self.commit_snapshot(before, fl.clone(), fl);
+        Ok(())
+    }
+
+    pub fn switch_floor(&mut self, floor_id: &str) {
+        if self.active_floor_id == floor_id || self.project.floor(floor_id).is_none() {
+            return;
+        }
+        self.cancel_gesture();
+        self.active_floor_id = floor_id.to_string();
+        self.selection.clear();
+        self.hovered_presence_id = None;
+        self.hovered_handle = None;
+        self.live_drift = None;
+        self.preview_fill_hex = None;
+    }
+
+    pub fn add_floor(&mut self) -> Toast {
+        self.cancel_gesture();
+        let before = self.project.clone();
+        let before_fl = self.active_floor_id.clone();
+        let name = format!("Floor {}", self.project.floors.len() + 1);
+        let floor = Floor::new(name.clone());
+        let new_id = floor.id.clone();
+        self.project.floors.push(floor);
+        self.active_floor_id = new_id.clone();
+        self.selection.clear();
+        self.live_drift = None;
+        self.commit_snapshot(before, before_fl, new_id);
+        Toast::success(format!("{name} added — double-click its tab to rename"))
+    }
+
+    pub fn rename_floor(&mut self, floor_id: &str, new_name: &str) -> Result<(), String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Floor name cannot be empty".into());
+        }
+        let current = self
+            .project
+            .floor(floor_id)
+            .map(|f| f.name.as_str())
+            .ok_or_else(|| "Floor not found".to_string())?;
+        if current == trimmed {
+            return Ok(());
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(f) = self.project.floor_mut(floor_id) {
+            f.name = trimmed.to_string();
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+        Ok(())
+    }
+
+    pub fn delete_floor(&mut self, floor_id: &str) -> Result<Toast, String> {
+        if self.project.floors.len() <= 1 {
+            return Err("Cannot delete the only floor in a project".into());
+        }
+        let Some(idx) = self.project.floor_index(floor_id) else {
+            return Err("Floor not found".into());
+        };
+        self.cancel_gesture();
+        let before = self.project.clone();
+        let before_fl = self.active_floor_id.clone();
+        let removed_name = self.project.floors[idx].name.clone();
+        self.project.floors.remove(idx);
+
+        // Drop footprints that now have zero presences anywhere.
+        let referenced: HashSet<String> = self
+            .project
+            .floors
+            .iter()
+            .flat_map(|f| f.rooms.iter().map(|r| r.fp_id.clone()))
+            .collect();
+        self.project.footprints.retain(|fp| referenced.contains(&fp.id));
+
+        let next_idx = idx.saturating_sub(1).min(self.project.floors.len() - 1);
+        let after_fl = self.project.floors[next_idx].id.clone();
+        self.active_floor_id = after_fl.clone();
+        self.selection.clear();
+        self.live_drift = None;
+        self.commit_snapshot(before, before_fl, after_fl);
+        Ok(Toast::info(format!("Deleted {removed_name}")))
+    }
+
+    // -------------------------------------------------------------------------
+    // Room editing, keyboard nudge, duplicate, annotations, area lock
+    // -------------------------------------------------------------------------
+
+    pub fn nudge_selection(&mut self, dx: f64, dy: f64) {
+        let fp_ids = self.selected_footprint_ids();
+        if fp_ids.is_empty() {
+            return;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        for id in fp_ids {
+            if let Some(fp) = self.project.footprint_mut(&id) {
+                fp.geometry = fp.geometry.translate(dx, dy);
+            }
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+    }
+
+    pub fn duplicate_selection(&mut self) -> Option<Toast> {
+        let anchor_pr = self.anchor_presence().cloned()?;
+        let orig_fp = self.project.footprint(&anchor_pr.fp_id).cloned()?;
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+
+        let mut copy_fp = orig_fp;
+        copy_fp.id = crate::model::new_id("fp");
+        copy_fp.label = format!("{} copy", copy_fp.label);
+        copy_fp.geometry = copy_fp.geometry.translate(0.6, 0.6);
+        let new_fp_id = copy_fp.id.clone();
+        let new_pr = Presence::new(&new_fp_id, PresenceRole::Occupied);
+        let new_pr_id = new_pr.id.clone();
+
+        self.project.footprints.push(copy_fp);
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            floor.rooms.push(new_pr);
+        }
+        self.selection = vec![new_pr_id];
+        self.commit_snapshot(before, fl.clone(), fl);
+        Some(Toast::success("Room duplicated"))
+    }
+
+    pub fn rename_footprint(&mut self, fp_id: &str, new_label: &str) {
+        let trimmed = new_label.trim();
+        let target = if trimmed.is_empty() { "Room" } else { trimmed };
+        let current = match self.project.footprint(fp_id) {
+            Some(fp) => fp.label.as_str(),
+            None => return,
+        };
+        if current == target {
+            return;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(fp) = self.project.footprint_mut(fp_id) {
+            fp.label = target.to_string();
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+    }
+
+    pub fn set_footprint_annotations(
+        &mut self,
+        fp_id: &str,
+        show_label: Option<bool>,
+        show_dims: Option<bool>,
+    ) {
+        let Some(fp) = self.project.footprint(fp_id) else {
+            return;
+        };
+        let nl = show_label.unwrap_or(fp.show_label);
+        let nd = show_dims.unwrap_or(fp.show_dims);
+        if nl == fp.show_label && nd == fp.show_dims {
+            return;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(fp) = self.project.footprint_mut(fp_id) {
+            fp.show_label = nl;
+            fp.show_dims = nd;
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+    }
+
+    pub fn toggle_area_lock(&mut self, fp_id: &str, lock: bool) -> Option<Toast> {
+        let fp = self.project.footprint(fp_id)?;
+        if fp.area_lock == lock {
+            return None;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(fp) = self.project.footprint_mut(fp_id) {
+            fp.area_lock = lock;
+            if lock {
+                fp.area_target = Some(fp.geometry.area());
+            } else {
+                fp.area_target = None;
+            }
+        }
+        self.live_drift = None;
+        self.commit_snapshot(before, fl.clone(), fl);
+        if lock && !self.lock_explained_once {
+            self.lock_explained_once = true;
+            return Some(Toast::info(
+                "Footprint locked: dragging one dimension automatically compensates the other to keep area exact",
+            ));
+        }
+        None
+    }
+
+    pub fn set_area_target(&mut self, fp_id: &str, target_sqm: f64) -> Result<Option<Toast>, String> {
+        if !target_sqm.is_finite() || target_sqm <= 0.0 {
+            return Err("Area must be a positive number".into());
+        }
+        let Some(fp) = self.project.footprint(fp_id).cloned() else {
+            return Err("Room not found".into());
+        };
+        let (new_geom, exact) = fp.geometry.scale_to_area(target_sqm);
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(m) = self.project.footprint_mut(fp_id) {
+            m.geometry = new_geom;
+            m.area_lock = true;
+            m.area_target = Some(target_sqm);
+        }
+        self.live_drift = if exact {
+            None
+        } else {
+            self.project.footprint(fp_id).map(|f| f.geometry.area())
+        };
+        self.commit_snapshot(before, fl.clone(), fl);
+        if !exact {
+            Ok(Some(Toast::warning(
+                "Minimum dimension limit reached — area cannot shrink further without unlocking",
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Apply a precise numeric field edit from the inspector, respecting MIN_DIM & area lock.
+    pub fn apply_geometry_numeric(
+        &mut self,
+        fp_id: &str,
+        edit: GeometryNumericEdit,
+    ) -> Result<Option<Toast>, String> {
+        let Some(fp) = self.project.footprint(fp_id).cloned() else {
+            return Err("Room not found".into());
+        };
+        let locked = fp.area_lock;
+        let target_area = fp.area_target.unwrap_or_else(|| fp.geometry.area());
+        let mut drift: Option<f64> = None;
+
+        let new_geom = match (fp.geometry.clone(), edit) {
+            (ShapeGeometry::Rect { y, w, h, .. }, GeometryNumericEdit::RectX(nx)) => {
+                if !nx.is_finite() { return Err("Invalid X".into()); }
+                ShapeGeometry::Rect { x: nx, y, w, h }
+            }
+            (ShapeGeometry::Rect { x, w, h, .. }, GeometryNumericEdit::RectY(ny)) => {
+                if !ny.is_finite() { return Err("Invalid Y".into()); }
+                ShapeGeometry::Rect { x, y: ny, w, h }
+            }
+            (ShapeGeometry::Rect { x, y, w: _, h }, GeometryNumericEdit::RectW(nw)) => {
+                if !nw.is_finite() || nw < MIN_DIM {
+                    return Err("Width must be at least 0.50 m".into());
+                }
+                let nh = if locked {
+                    let c = target_area / nw;
+                    if c < MIN_DIM {
+                        drift = Some(nw * MIN_DIM);
+                        MIN_DIM
+                    } else {
+                        c
+                    }
+                } else {
+                    h
+                };
+                ShapeGeometry::Rect { x, y, w: nw, h: nh }
+            }
+            (ShapeGeometry::Rect { x, y, w, h: _ }, GeometryNumericEdit::RectH(nh)) => {
+                if !nh.is_finite() || nh < MIN_DIM {
+                    return Err("Height must be at least 0.50 m".into());
+                }
+                let nw = if locked {
+                    let c = target_area / nh;
+                    if c < MIN_DIM {
+                        drift = Some(nh * MIN_DIM);
+                        MIN_DIM
+                    } else {
+                        c
+                    }
+                } else {
+                    w
+                };
+                ShapeGeometry::Rect { x, y, w: nw, h: nh }
+            }
+            (ShapeGeometry::Circle { cy, r, .. }, GeometryNumericEdit::CircleCx(cx)) => {
+                if !cx.is_finite() { return Err("Invalid center X".into()); }
+                ShapeGeometry::Circle { cx, cy, r }
+            }
+            (ShapeGeometry::Circle { cx, r, .. }, GeometryNumericEdit::CircleCy(cy)) => {
+                if !cy.is_finite() { return Err("Invalid center Y".into()); }
+                ShapeGeometry::Circle { cx, cy, r }
+            }
+            (ShapeGeometry::Circle { cx, cy, .. }, GeometryNumericEdit::CircleR(r)) => {
+                if locked {
+                    return Err("Unlock area before editing circle radius".into());
+                }
+                if !r.is_finite() || r < MIN_DIM {
+                    return Err("Radius must be at least 0.50 m".into());
+                }
+                ShapeGeometry::Circle { cx, cy, r }
+            }
+            (ShapeGeometry::Tri { mut v }, GeometryNumericEdit::TriVertex { index, x, y }) => {
+                if index >= 3 {
+                    return Err("Invalid vertex index".into());
+                }
+                let mut target_pt = v[index];
+                if let Some(nx) = x {
+                    if !nx.is_finite() { return Err("Invalid X".into()); }
+                    target_pt.x = nx;
+                }
+                if let Some(ny) = y {
+                    if !ny.is_finite() { return Err("Invalid Y".into()); }
+                    target_pt.y = ny;
+                }
+                if locked {
+                    // Project onto line parallel to opposite edge so area stays exact.
+                    let j = (index + 1) % 3;
+                    let k = (index + 2) % 3;
+                    let ex = v[k].x - v[j].x;
+                    let ey = v[k].y - v[j].y;
+                    let len2 = ex * ex + ey * ey;
+                    if len2 <= 1e-12 {
+                        return Err("Degenerate triangle edge".into());
+                    }
+                    let vi = v[index];
+                    let t = ((target_pt.x - vi.x) * ex + (target_pt.y - vi.y) * ey) / len2;
+                    v[index] = Vec2::new(vi.x + t * ex, vi.y + t * ey);
+                } else {
+                    v[index] = target_pt;
+                }
+                let g = ShapeGeometry::Tri { v };
+                if !g.is_valid() {
+                    return Err("Triangle vertices cannot be collinear".into());
+                }
+                g
+            }
+            (ShapeGeometry::L { y, w, h, leg_w, leg_h, .. }, GeometryNumericEdit::LX(nx)) => {
+                if !nx.is_finite() { return Err("Invalid X".into()); }
+                ShapeGeometry::L { x: nx, y, w, h, leg_w, leg_h }
+            }
+            (ShapeGeometry::L { x, w, h, leg_w, leg_h, .. }, GeometryNumericEdit::LY(ny)) => {
+                if !ny.is_finite() { return Err("Invalid Y".into()); }
+                ShapeGeometry::L { x, y: ny, w, h, leg_w, leg_h }
+            }
+            (ShapeGeometry::L { x, y, w: _, h, leg_w, leg_h }, GeometryNumericEdit::LW(nw)) => {
+                let min_w = leg_w + MIN_DIM;
+                if !nw.is_finite() || nw < min_w {
+                    return Err("Outer width must exceed left arm by at least 0.50 m".into());
+                }
+                let mut nh = h;
+                if locked {
+                    let min_h = leg_h + MIN_DIM;
+                    let c = leg_h + (target_area - nw * leg_h) / leg_w;
+                    if c < min_h {
+                        nh = min_h;
+                        drift = Some(crate::geometry::l_area(nw, nh, leg_w, leg_h));
+                    } else {
+                        nh = c;
+                    }
+                }
+                ShapeGeometry::L { x, y, w: nw, h: nh, leg_w, leg_h }
+            }
+            (ShapeGeometry::L { x, y, w, h: _, leg_w, leg_h }, GeometryNumericEdit::LH(nh)) => {
+                let min_h = leg_h + MIN_DIM;
+                if !nh.is_finite() || nh < min_h {
+                    return Err("Outer height must exceed bottom arm by at least 0.50 m".into());
+                }
+                let mut nw = w;
+                if locked {
+                    let min_w = leg_w + MIN_DIM;
+                    let c = leg_w + (target_area - leg_w * nh) / leg_h;
+                    if c < min_w {
+                        nw = min_w;
+                        drift = Some(crate::geometry::l_area(nw, nh, leg_w, leg_h));
+                    } else {
+                        nw = c;
+                    }
+                }
+                ShapeGeometry::L { x, y, w: nw, h: nh, leg_w, leg_h }
+            }
+            (ShapeGeometry::L { x, y, w, h, leg_w: _, leg_h }, GeometryNumericEdit::LLegW(nlw)) => {
+                if !nlw.is_finite() || nlw < MIN_DIM || nlw > w - MIN_DIM {
+                    return Err("Left arm must stay between 0.50 m and (width − 0.50 m)".into());
+                }
+                let mut nlh = leg_h;
+                if locked {
+                    let c = (target_area - nlw * h) / (w - nlw);
+                    if c < MIN_DIM {
+                        nlh = MIN_DIM;
+                        drift = Some(crate::geometry::l_area(w, h, nlw, nlh));
+                    } else if c > h - MIN_DIM {
+                        nlh = h - MIN_DIM;
+                        drift = Some(crate::geometry::l_area(w, h, nlw, nlh));
+                    } else {
+                        nlh = c;
+                    }
+                }
+                ShapeGeometry::L { x, y, w, h, leg_w: nlw, leg_h: nlh }
+            }
+            (ShapeGeometry::L { x, y, w, h, leg_w, leg_h: _ }, GeometryNumericEdit::LLegH(nlh)) => {
+                if !nlh.is_finite() || nlh < MIN_DIM || nlh > h - MIN_DIM {
+                    return Err("Bottom arm must stay between 0.50 m and (height − 0.50 m)".into());
+                }
+                let mut nlw = leg_w;
+                if locked {
+                    let c = (target_area - nlh * w) / (h - nlh);
+                    if c < MIN_DIM {
+                        nlw = MIN_DIM;
+                        drift = Some(crate::geometry::l_area(w, h, nlw, nlh));
+                    } else if c > w - MIN_DIM {
+                        nlw = w - MIN_DIM;
+                        drift = Some(crate::geometry::l_area(w, h, nlw, nlh));
+                    } else {
+                        nlw = c;
+                    }
+                }
+                ShapeGeometry::L { x, y, w, h, leg_w: nlw, leg_h: nlh }
+            }
+            _ => return Err("Field does not match room shape".into()),
+        };
+
+        if new_geom == fp.geometry {
+            return Ok(None);
+        }
+
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(m) = self.project.footprint_mut(fp_id) {
+            m.geometry = new_geom;
+        }
+        self.live_drift = drift;
+        self.commit_snapshot(before, fl.clone(), fl);
+
+        if drift.is_some() {
+            Ok(Some(Toast::warning(
+                "Minimum dimension limit reached — area drifted from lock target",
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn is_footprint_drifted(&self, fp: &Footprint) -> bool {
+        if !fp.area_lock {
+            return false;
+        }
+        let Some(target) = fp.area_target else {
+            return false;
+        };
+        (fp.geometry.area() - target).abs() > AREA_EPS
+    }
+
+    // -------------------------------------------------------------------------
+    // Colour & Category commands
+    // -------------------------------------------------------------------------
+
+    /// Apply a custom fill (or `None` to inherit category/paper) to ALL selected rooms in 1 undo step.
+    pub fn apply_fill_to_selection(&mut self, hex: Option<&str>) -> Option<Toast> {
+        let normalized = match hex {
+            Some(h) => match normalize_hex(h) {
+                Some(n) => Some(n),
+                None => return Some(Toast::error("Invalid hex colour")),
+            },
+            None => None,
+        };
+        let fp_ids = self.selected_footprint_ids();
+        if fp_ids.is_empty() {
+            return None;
+        }
+        let any_changed = fp_ids.iter().any(|id| {
+            self.project
+                .footprint(id)
+                .is_some_and(|f| f.fill != normalized)
+        });
+        if !any_changed {
+            self.preview_fill_hex = None;
+            return None;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        for id in &fp_ids {
+            if let Some(fp) = self.project.footprint_mut(id) {
+                fp.fill = normalized.clone();
+            }
+        }
+        if let Some(ref h) = normalized {
+            push_recent(&mut self.project.recents, h);
+        }
+        self.preview_fill_hex = None;
+        self.commit_snapshot(before, fl.clone(), fl);
+        if fp_ids.len() > 1 {
+            Some(Toast::info(format!("Updated fill on {} rooms", fp_ids.len())))
+        } else {
+            None
+        }
+    }
+
+    pub fn save_palette_color(&mut self, hex: &str) -> Toast {
+        let Some(norm) = normalize_hex(hex) else {
+            return Toast::error("Invalid hex colour");
+        };
+        if self.project.palette.iter().any(|c| c == &norm) {
+            return Toast::info("Colour is already saved in this project");
+        }
+        if self.project.palette.len() >= MAX_PALETTE {
+            return Toast::warning(format!(
+                "Project palette is full ({MAX_PALETTE} max) — remove a colour first"
+            ));
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        self.project.palette.insert(0, norm.clone());
+        self.commit_snapshot(before, fl.clone(), fl);
+        Toast::success(format!("Saved {norm} to project palette"))
+    }
+
+    pub fn remove_palette_color(&mut self, hex: &str) -> Option<Toast> {
+        let pos = self.project.palette.iter().position(|c| c == hex)?;
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        self.project.palette.remove(pos);
+        self.commit_snapshot(before, fl.clone(), fl);
+        Some(Toast::info("Removed colour from palette"))
+    }
+
+    /// Assign a category (or None = uncategorized) to ALL selected rooms in one undo step.
+    pub fn apply_category_to_selection(&mut self, category_id: Option<&str>) -> Option<Toast> {
+        if let Some(cid) = category_id {
+            self.project.category(cid)?;
+        }
+        let fp_ids = self.selected_footprint_ids();
+        if fp_ids.is_empty() {
+            return None;
+        }
+        let target = category_id.map(str::to_string);
+        let any_changed = fp_ids.iter().any(|id| {
+            self.project
+                .footprint(id)
+                .is_some_and(|f| f.category_id != target)
+        });
+        if !any_changed {
+            return None;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        for id in &fp_ids {
+            if let Some(fp) = self.project.footprint_mut(id) {
+                fp.category_id = target.clone();
+            }
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+        let cat_name = category_id
+            .and_then(|cid| self.project.category(cid))
+            .map(|c| c.name.as_str())
+            .unwrap_or("No category");
+        if fp_ids.len() > 1 {
+            Some(Toast::info(format!(
+                "Assigned {} rooms to {cat_name}",
+                fp_ids.len()
+            )))
+        } else {
+            Some(Toast::info(format!("Category set to {cat_name}")))
+        }
+    }
+
+    pub fn add_category(&mut self, name: &str) -> Result<Toast, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Category name cannot be empty".into());
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        self.project.categories.push(Category::new(trimmed, None));
+        self.commit_snapshot(before, fl.clone(), fl);
+        Ok(Toast::success(format!(
+            "Added category '{trimmed}' — click its chip to assign a colour"
+        )))
+    }
+
+    pub fn rename_category(&mut self, cat_id: &str, new_name: &str) -> Result<(), String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Category name cannot be empty".into());
+        }
+        let Some(cat) = self.project.category(cat_id) else {
+            return Err("Category not found".into());
+        };
+        if cat.name == trimmed {
+            return Ok(());
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(cat) = self.project.category_mut(cat_id) {
+            cat.name = trimmed.to_string();
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+        Ok(())
+    }
+
+    pub fn recolor_category(&mut self, cat_id: &str, hex: Option<&str>) -> Result<(), String> {
+        let norm = match hex {
+            Some(h) => Some(normalize_hex(h).ok_or_else(|| "Invalid hex colour".to_string())?),
+            None => None,
+        };
+        let Some(cat) = self.project.category(cat_id) else {
+            return Err("Category not found".into());
+        };
+        if cat.hex == norm {
+            return Ok(());
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(cat) = self.project.category_mut(cat_id) {
+            cat.hex = norm;
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+        Ok(())
+    }
+
+    pub fn delete_category(&mut self, cat_id: &str) -> Option<Toast> {
+        let pos = self.project.categories.iter().position(|c| c.id == cat_id)?;
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let name = self.project.categories.remove(pos).name;
+        let mut affected = 0usize;
+        for fp in &mut self.project.footprints {
+            if fp.category_id.as_deref() == Some(cat_id) {
+                fp.category_id = None;
+                affected += 1;
+            }
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+        if affected > 0 {
+            Some(Toast::info(format!(
+                "Deleted '{name}' — {affected} room(s) fell back to No category"
+            )))
+        } else {
+            Some(Toast::info(format!("Deleted category '{name}'")))
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-floor Option B commands (strict add-only dedup + split delete + orphan guard)
+    // -------------------------------------------------------------------------
+
+    /// Floors that do NOT already host `fp_id` (used for the add-only floor picker).
+    pub fn available_other_floors(&self, fp_id: &str) -> Vec<(String, String)> {
+        self.project
+            .floors
+            .iter()
+            .filter(|f| !f.rooms.iter().any(|r| r.fp_id == fp_id))
+            .map(|f| (f.id.clone(), f.name.clone()))
+            .collect()
+    }
+
+    /// Add-only Show on other floors (invariant from `desktop-presence-ordering.md`):
+    /// filters unknown, current, already-present, and duplicate destination floor IDs.
+    /// No-op produces zero history and zero dirty flag.
+    pub fn show_on_other_floors(
+        &mut self,
+        fp_id: &str,
+        additions: &[(String, PresenceRole)],
+    ) -> Option<Toast> {
+        self.project.footprint(fp_id)?;
+        let mut seen_floors = HashSet::new();
+        let mut valid_adds: Vec<(String, PresenceRole)> = Vec::new();
+        for (fl_id, role) in additions {
+            if fl_id == &self.active_floor_id || !seen_floors.insert(fl_id.clone()) {
+                continue;
+            }
+            if let Some(floor) = self.project.floor(fl_id)
+                && !floor.rooms.iter().any(|r| r.fp_id == fp_id) {
+                    valid_adds.push((fl_id.clone(), *role));
+                }
+        }
+        if valid_adds.is_empty() {
+            return None;
+        }
+
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let count = valid_adds.len();
+        for (dest_fl_id, role) in valid_adds {
+            if let Some(floor) = self.project.floor_mut(&dest_fl_id) {
+                floor.rooms.push(Presence::new(fp_id, role));
+            }
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+        Some(Toast::success(format!(
+            "Room added to {count} other floor(s)"
+        )))
+    }
+
+    pub fn set_presence_role(
+        &mut self,
+        floor_id: &str,
+        presence_id: &str,
+        role: PresenceRole,
+    ) -> Option<Toast> {
+        let current = self
+            .project
+            .floor(floor_id)
+            .and_then(|f| f.rooms.iter().find(|r| r.id == presence_id))
+            .map(|r| r.role)?;
+        if current == role {
+            return None;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(pr) = self
+            .project
+            .floor_mut(floor_id)
+            .and_then(|f| f.rooms.iter_mut().find(|r| r.id == presence_id))
+        {
+            pr.role = role;
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+        Some(Toast::info(format!("Role changed to {}", role.label())))
+    }
+
+    pub fn presence_count_for_footprint(&self, fp_id: &str) -> usize {
+        self.project
+            .floors
+            .iter()
+            .filter(|f| f.rooms.iter().any(|r| r.fp_id == fp_id))
+            .count()
+    }
+
+    /// True if removing `fp_id` from `self.active_floor_id` would remove the last occupied
+    /// presence while one or more `OpenToBelow` openings still remain on other floors.
+    pub fn removing_from_current_floor_orphans_openings(&self, fp_id: &str) -> bool {
+        let mut remaining_occupied = 0usize;
+        let mut remaining_openings = 0usize;
+        for f in &self.project.floors {
+            if f.id == self.active_floor_id {
+                continue;
+            }
+            for r in &f.rooms {
+                if r.fp_id == fp_id {
+                    match r.role {
+                        PresenceRole::Occupied => remaining_occupied += 1,
+                        PresenceRole::OpenToBelow => remaining_openings += 1,
+                    }
+                }
+            }
+        }
+        remaining_occupied == 0 && remaining_openings > 0
+    }
+
+    pub fn remove_from_current_floor(&mut self, fp_id: &str) -> Option<Toast> {
+        if self.presence_count_for_footprint(fp_id) <= 1 {
+            return Some(Toast::warning(
+                "Room only appears on this floor — use Delete room everywhere",
+            ));
+        }
+        let orphans = self.removing_from_current_floor_orphans_openings(fp_id);
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            floor.rooms.retain(|r| r.fp_id != fp_id);
+        }
+        self.prune_stale_selection();
+        self.commit_snapshot(before, fl.clone(), fl);
+        if orphans {
+            Some(Toast::warning(
+                "Removed from this floor — openings on other floors no longer have an occupied room below",
+            ))
+        } else {
+            Some(Toast::info("Removed room from this floor"))
+        }
+    }
+
+    pub fn delete_room_everywhere(&mut self, fp_id: &str) -> Option<Toast> {
+        let pos = self.project.footprints.iter().position(|f| f.id == fp_id)?;
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let label = self.project.footprints.remove(pos).label;
+        for floor in &mut self.project.floors {
+            floor.rooms.retain(|r| r.fp_id != fp_id);
+        }
+        self.prune_stale_selection();
+        self.live_drift = None;
+        self.commit_snapshot(before, fl.clone(), fl);
+        Some(Toast::info(format!("Deleted '{label}' everywhere")))
+    }
+
+    /// Bulk delete (Delete/Backspace key): removes selected presences from current floor;
+    /// drops footprints left with zero presences; warns if openings were orphaned.
+    pub fn delete_selected(&mut self) -> Option<Toast> {
+        if self.selection.is_empty() {
+            return None;
+        }
+        let sel_set: HashSet<String> = self.selection.iter().cloned().collect();
+        let affected_fps: Vec<String> = self.selected_footprint_ids();
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+
+        let removed_count = if let Some(floor) = self.project.floor_mut(&fl) {
+            let before_len = floor.rooms.len();
+            floor.rooms.retain(|r| !sel_set.contains(&r.id));
+            before_len - floor.rooms.len()
+        } else {
+            0
+        };
+        if removed_count == 0 {
+            return None;
+        }
+
+        // Check orphaned openings and drop unreferenced footprints.
+        let mut orphaned_any = false;
+        for fp_id in &affected_fps {
+            let mut occ = 0usize;
+            let mut open = 0usize;
+            for floor in &self.project.floors {
+                for r in &floor.rooms {
+                    if &r.fp_id == fp_id {
+                        match r.role {
+                            PresenceRole::Occupied => occ += 1,
+                            PresenceRole::OpenToBelow => open += 1,
+                        }
+                    }
+                }
+            }
+            if occ == 0 && open == 0 {
+                self.project.footprints.retain(|f| &f.id != fp_id);
+            } else if occ == 0 && open > 0 {
+                orphaned_any = true;
+            }
+        }
+
+        self.selection.clear();
+        self.live_drift = None;
+        self.commit_snapshot(before, fl.clone(), fl);
+
+        if orphaned_any {
+            Some(Toast::warning(format!(
+                "Removed {removed_count} room(s) — some openings on other floors now lack an occupied room below"
+            )))
+        } else if removed_count == 1 {
+            Some(Toast::info("Room removed"))
+        } else {
+            Some(Toast::info(format!("Removed {removed_count} rooms")))
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Floor-local layer ordering (`desktop-presence-ordering.md`)
+    // -------------------------------------------------------------------------
+
+    pub fn reorder_selection(&mut self, action: LayerAction) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        let sel_set: HashSet<String> = self.selection.iter().cloned().collect();
+        let Some(floor) = self.active_floor() else {
+            return false;
+        };
+        let orig = floor.rooms.clone();
+        let mut reordered = orig.clone();
+
+        match action {
+            LayerAction::BringToFront => {
+                let mut unselected = Vec::new();
+                let mut selected = Vec::new();
+                for r in reordered {
+                    if sel_set.contains(&r.id) {
+                        selected.push(r);
+                    } else {
+                        unselected.push(r);
+                    }
+                }
+                unselected.extend(selected);
+                reordered = unselected;
+            }
+            LayerAction::SendToBack => {
+                let mut selected = Vec::new();
+                let mut unselected = Vec::new();
+                for r in reordered {
+                    if sel_set.contains(&r.id) {
+                        selected.push(r);
+                    } else {
+                        unselected.push(r);
+                    }
+                }
+                selected.extend(unselected);
+                reordered = selected;
+            }
+            LayerAction::BringForward => {
+                // Move each selected item forward one slot from front-to-back without jumping over another selected item.
+                if reordered.len() >= 2 {
+                    for i in (0..reordered.len() - 1).rev() {
+                        if sel_set.contains(&reordered[i].id) && !sel_set.contains(&reordered[i + 1].id) {
+                            reordered.swap(i, i + 1);
+                        }
+                    }
+                }
+            }
+            LayerAction::SendBackward => {
+                if reordered.len() >= 2 {
+                    for i in 1..reordered.len() {
+                        if sel_set.contains(&reordered[i].id) && !sel_set.contains(&reordered[i - 1].id) {
+                            reordered.swap(i - 1, i);
+                        }
+                    }
+                }
+            }
+        }
+
+        if reordered == orig {
+            return false;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            floor.rooms = reordered;
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+        true
+    }
+
+    // -------------------------------------------------------------------------
+    // Floor-aware Undo & Redo
+    // -------------------------------------------------------------------------
+
+    pub fn undo(&mut self) -> Option<Toast> {
+        self.cancel_gesture();
+        let current = self.project.clone();
+        let cur_fl = self.active_floor_id.clone();
+        let (restored, target_floor) = self.history.undo(current, &cur_fl)?;
+        self.project = restored;
+        self.active_floor_id = target_floor;
+        self.prune_stale_selection();
+        self.live_drift = None;
+        self.preview_fill_hex = None;
+        self.dirty = true;
+        self.revision = self.revision.saturating_add(1);
+        Some(Toast::info("Undone"))
+    }
+
+    pub fn redo(&mut self) -> Option<Toast> {
+        self.cancel_gesture();
+        let current = self.project.clone();
+        let cur_fl = self.active_floor_id.clone();
+        let (restored, target_floor) = self.history.redo(current, &cur_fl)?;
+        self.project = restored;
+        self.active_floor_id = target_floor;
+        self.prune_stale_selection();
+        self.live_drift = None;
+        self.preview_fill_hex = None;
+        self.dirty = true;
+        self.revision = self.revision.saturating_add(1);
+        Some(Toast::info("Redone"))
+    }
+}
+
+fn push_recent(recents: &mut Vec<String>, hex: &str) {
+    recents.retain(|c| c != hex);
+    recents.insert(0, hex.to_string());
+    recents.truncate(MAX_RECENTS);
+}
