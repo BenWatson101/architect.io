@@ -110,6 +110,7 @@ pub enum ShapeKind {
     Circle,
     Tri,
     L,
+    Poly,
 }
 
 impl ShapeKind {
@@ -119,6 +120,7 @@ impl ShapeKind {
             ShapeKind::Circle => "Circle",
             ShapeKind::Tri => "Triangle",
             ShapeKind::L => "L-Room",
+            ShapeKind::Poly => "Free-draw",
         }
     }
 }
@@ -131,6 +133,8 @@ pub enum ShapeGeometry {
         y: f64,
         w: f64,
         h: f64,
+        #[serde(default)]
+        rotation: f64,
     },
     Circle {
         cx: f64,
@@ -140,8 +144,8 @@ pub enum ShapeGeometry {
     Tri {
         v: [Vec2; 3],
     },
-    /// Axis-aligned L-shaped room: vertical arm on the left, horizontal arm on the bottom,
-    /// notch at upper right. Every arm and both notch spans >= MIN_DIM.
+    /// L-shaped room: vertical arm on the left, horizontal arm on the bottom,
+    /// notch at upper right (in local unrotated coordinates). Every arm and both notch spans >= MIN_DIM.
     L {
         x: f64,
         y: f64,
@@ -149,7 +153,376 @@ pub enum ShapeGeometry {
         h: f64,
         leg_w: f64,
         leg_h: f64,
+        #[serde(default)]
+        rotation: f64,
     },
+    /// Arbitrary non-self-intersecting simple polygon drawn with the Free-Draw boundary sketch tool.
+    Poly {
+        pts: Vec<Vec2>,
+    },
+}
+
+// -----------------------------------------------------------------------------
+// Per-Floor Annotations (Lines/Arrows, Text, Scribble/Highlighter, Symbols)
+// -----------------------------------------------------------------------------
+
+pub const ANNOTATION_SWATCHES: &[(&str, &str)] = &[
+    ("Ink", "#1B2530"),
+    ("Red", "#DC2626"),
+    ("Blue", "#2563EB"),
+    ("Green", "#16A34A"),
+    ("Amber", "#D97706"),
+    ("Purple", "#7C3AED"),
+    ("Teal", "#0D9488"),
+    ("Yellow", "#FDE047"),
+    ("Pink", "#EC4899"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrowEnd {
+    #[default]
+    None,
+    FilledArrow,
+    OpenArrow,
+    Dot,
+    Tick,
+}
+
+impl ArrowEnd {
+    pub const ALL: &'static [ArrowEnd] = &[
+        ArrowEnd::None,
+        ArrowEnd::FilledArrow,
+        ArrowEnd::OpenArrow,
+        ArrowEnd::Dot,
+        ArrowEnd::Tick,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ArrowEnd::None => "None",
+            ArrowEnd::FilledArrow => "Arrow",
+            ArrowEnd::OpenArrow => "Open arrow",
+            ArrowEnd::Dot => "Dot",
+            ArrowEnd::Tick => "Tick",
+        }
+    }
+}
+
+impl std::fmt::Display for ArrowEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolKind {
+    #[default]
+    BreakArrow,
+    Triangle,
+    Circle,
+    Square,
+    Diamond,
+    Star,
+    Cross,
+    NorthArrow,
+}
+
+impl SymbolKind {
+    pub const ALL: &'static [SymbolKind] = &[
+        SymbolKind::BreakArrow,
+        SymbolKind::Triangle,
+        SymbolKind::Circle,
+        SymbolKind::Square,
+        SymbolKind::Diamond,
+        SymbolKind::Star,
+        SymbolKind::Cross,
+        SymbolKind::NorthArrow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SymbolKind::BreakArrow => "Break arrow",
+            SymbolKind::Triangle => "Triangle",
+            SymbolKind::Circle => "Circle",
+            SymbolKind::Square => "Square",
+            SymbolKind::Diamond => "Diamond",
+            SymbolKind::Star => "Star",
+            SymbolKind::Cross => "Cross",
+            SymbolKind::NorthArrow => "North arrow",
+        }
+    }
+
+    /// True for enclosed area-bearing symbols that support an interior Fill toggle.
+    pub fn is_enclosed(self) -> bool {
+        matches!(
+            self,
+            SymbolKind::Triangle
+                | SymbolKind::Circle
+                | SymbolKind::Square
+                | SymbolKind::Diamond
+                | SymbolKind::Star
+        )
+    }
+}
+
+impl std::fmt::Display for SymbolKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AnnotationKind {
+    Line {
+        start: Vec2,
+        end: Vec2,
+        #[serde(default)]
+        start_arrow: ArrowEnd,
+        #[serde(default)]
+        end_arrow: ArrowEnd,
+        #[serde(default)]
+        dashed: bool,
+    },
+    Text {
+        pos: Vec2,
+        content: String,
+        #[serde(default = "default_annot_font_size")]
+        font_size: f64,
+        #[serde(default)]
+        bold: bool,
+    },
+    Scribble {
+        pts: Vec<Vec2>,
+        #[serde(default)]
+        highlighter: bool,
+    },
+    Symbol {
+        symbol: SymbolKind,
+        cx: f64,
+        cy: f64,
+        w: f64,
+        h: f64,
+        #[serde(default)]
+        rotation: f64,
+        #[serde(default)]
+        filled: bool,
+    },
+}
+
+fn default_annot_font_size() -> f64 {
+    14.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Annotation {
+    pub id: String,
+    pub color: String,
+    #[serde(default = "default_annot_stroke")]
+    pub stroke_width: f64,
+    pub kind: AnnotationKind,
+}
+
+fn default_annot_stroke() -> f64 {
+    2.2
+}
+
+impl Annotation {
+    pub fn new(color: impl Into<String>, stroke_width: f64, kind: AnnotationKind) -> Self {
+        let col = color.into();
+        let norm = normalize_hex(&col).unwrap_or_else(|| "#1B2530".into());
+        Self {
+            id: new_id("an"),
+            color: norm,
+            stroke_width: stroke_width.clamp(0.5, 48.0),
+            kind,
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match &self.kind {
+            AnnotationKind::Line { .. } => "Line / Arrow",
+            AnnotationKind::Text { .. } => "Text Note",
+            AnnotationKind::Scribble { highlighter: true, .. } => "Highlighter",
+            AnnotationKind::Scribble { highlighter: false, .. } => "Scribble",
+            AnnotationKind::Symbol { symbol, .. } => symbol.label(),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        if self.id.trim().is_empty()
+            || normalize_hex(&self.color).is_none()
+            || !self.stroke_width.is_finite()
+            || self.stroke_width <= 0.0
+        {
+            return false;
+        }
+        match &self.kind {
+            AnnotationKind::Line { start, end, .. } => start.is_finite() && end.is_finite(),
+            AnnotationKind::Text { pos, font_size, .. } => {
+                pos.is_finite() && font_size.is_finite() && *font_size >= 6.0 && *font_size <= 96.0
+            }
+            AnnotationKind::Scribble { pts, .. } => {
+                !pts.is_empty() && pts.iter().all(|p| p.is_finite())
+            }
+            AnnotationKind::Symbol {
+                cx,
+                cy,
+                w,
+                h,
+                rotation,
+                ..
+            } => {
+                cx.is_finite()
+                    && cy.is_finite()
+                    && w.is_finite()
+                    && h.is_finite()
+                    && rotation.is_finite()
+                    && *w > 0.05
+                    && *h > 0.05
+            }
+        }
+    }
+
+    pub fn bbox(&self) -> BBox {
+        match &self.kind {
+            AnnotationKind::Line { start, end, .. } => BBox::from_points(*start, *end),
+            AnnotationKind::Text { pos, .. } => BBox {
+                x: pos.x - 0.5,
+                y: pos.y - 0.25,
+                w: 1.0,
+                h: 0.5,
+            },
+            AnnotationKind::Scribble { pts, .. } => {
+                if let Some(&first) = pts.first() {
+                    let mut x0 = first.x;
+                    let mut x1 = first.x;
+                    let mut y0 = first.y;
+                    let mut y1 = first.y;
+                    for p in &pts[1..] {
+                        x0 = x0.min(p.x);
+                        x1 = x1.max(p.x);
+                        y0 = y0.min(p.y);
+                        y1 = y1.max(p.y);
+                    }
+                    BBox {
+                        x: x0,
+                        y: y0,
+                        w: (x1 - x0).max(0.1),
+                        h: (y1 - y0).max(0.1),
+                    }
+                } else {
+                    BBox { x: 0.0, y: 0.0, w: 0.1, h: 0.1 }
+                }
+            }
+            AnnotationKind::Symbol {
+                cx,
+                cy,
+                w,
+                h,
+                rotation,
+                ..
+            } => {
+                let hw = w * 0.5;
+                let hh = h * 0.5;
+                let pivot = Vec2::new(*cx, *cy);
+                let corners = [
+                    crate::geometry::rotate_pt(Vec2::new(cx - hw, cy - hh), pivot, *rotation),
+                    crate::geometry::rotate_pt(Vec2::new(cx + hw, cy - hh), pivot, *rotation),
+                    crate::geometry::rotate_pt(Vec2::new(cx + hw, cy + hh), pivot, *rotation),
+                    crate::geometry::rotate_pt(Vec2::new(cx - hw, cy + hh), pivot, *rotation),
+                ];
+                let mut x0 = corners[0].x;
+                let mut x1 = corners[0].x;
+                let mut y0 = corners[0].y;
+                let mut y1 = corners[0].y;
+                for c in &corners[1..] {
+                    x0 = x0.min(c.x);
+                    x1 = x1.max(c.x);
+                    y0 = y0.min(c.y);
+                    y1 = y1.max(c.y);
+                }
+                BBox {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                }
+            }
+        }
+    }
+
+    pub fn translate(&mut self, dx: f64, dy: f64) {
+        match &mut self.kind {
+            AnnotationKind::Line { start, end, .. } => {
+                start.x += dx;
+                start.y += dy;
+                end.x += dx;
+                end.y += dy;
+            }
+            AnnotationKind::Text { pos, .. } => {
+                pos.x += dx;
+                pos.y += dy;
+            }
+            AnnotationKind::Scribble { pts, .. } => {
+                for p in pts {
+                    p.x += dx;
+                    p.y += dy;
+                }
+            }
+            AnnotationKind::Symbol { cx, cy, .. } => {
+                *cx += dx;
+                *cy += dy;
+            }
+        }
+    }
+
+    pub fn hit_test(&self, pt: Vec2, tol_world: f64, zoom_px_per_m: f64) -> bool {
+        let z = zoom_px_per_m.max(1e-3);
+        let sw_world = (self.stroke_width * 0.5) / z;
+        match &self.kind {
+            AnnotationKind::Line { start, end, .. } => {
+                crate::geometry::dist_to_segment(pt, *start, *end) <= tol_world + sw_world
+            }
+            AnnotationKind::Text {
+                pos,
+                content,
+                font_size,
+                ..
+            } => {
+                let chars = content.chars().count().max(4) as f64;
+                let half_w = ((chars * font_size * 0.62) * 0.5 / z).max(tol_world * 2.0);
+                let half_h = ((font_size * 1.35) * 0.5 / z).max(tol_world * 1.4);
+                (pt.x - pos.x).abs() <= half_w + tol_world
+                    && (pt.y - pos.y).abs() <= half_h + tol_world
+            }
+            AnnotationKind::Scribble { pts, .. } => {
+                if pts.len() == 1 {
+                    return pt.dist(pts[0]) <= tol_world + sw_world;
+                }
+                for w in pts.windows(2) {
+                    if crate::geometry::dist_to_segment(pt, w[0], w[1]) <= tol_world + sw_world {
+                        return true;
+                    }
+                }
+                false
+            }
+            AnnotationKind::Symbol {
+                cx,
+                cy,
+                w,
+                h,
+                rotation,
+                ..
+            } => {
+                let local = crate::geometry::rotate_pt(pt, Vec2::new(*cx, *cy), -*rotation);
+                (local.x - cx).abs() <= w * 0.5 + tol_world
+                    && (local.y - cy).abs() <= h * 0.5 + tol_world
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -225,6 +598,8 @@ pub struct Footprint {
     pub area_target: Option<f64>,
     pub show_label: bool,
     pub show_dims: bool,
+    #[serde(default = "default_true")]
+    pub show_area: bool,
 }
 
 impl Footprint {
@@ -239,16 +614,19 @@ impl Footprint {
             area_target: None,
             show_label: true,
             show_dims: true,
+            show_area: true,
         }
     }
 }
 
-/// Floor containing a back-to-front ordered list of room Presences.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Floor containing a back-to-front ordered list of room Presences and per-floor Annotations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Floor {
     pub id: String,
     pub name: String,
     pub rooms: Vec<Presence>,
+    #[serde(default)]
+    pub annotations: Vec<Annotation>,
 }
 
 impl Floor {
@@ -257,6 +635,7 @@ impl Floor {
             id: new_id("fl"),
             name: name.into(),
             rooms: Vec::new(),
+            annotations: Vec::new(),
         }
     }
 }
@@ -497,6 +876,7 @@ impl Project {
 
         let mut floor_ids = HashSet::new();
         let mut presence_ids = HashSet::new();
+        let mut annot_ids = HashSet::new();
         for floor in &self.floors {
             if floor.id.trim().is_empty() || !floor_ids.insert(floor.id.as_str()) {
                 return Err(format!("Invalid or duplicate floor id: {}", floor.id));
@@ -517,6 +897,11 @@ impl Project {
                         "Duplicate presence for footprint '{}' on floor '{}'",
                         pr.fp_id, floor.name
                     ));
+                }
+            }
+            for an in &floor.annotations {
+                if !annot_ids.insert(an.id.as_str()) || !an.is_valid() {
+                    return Err(format!("Invalid or duplicate annotation '{}' on floor '{}'", an.id, floor.name));
                 }
             }
         }
@@ -547,6 +932,8 @@ pub struct AppSettings {
     pub show_labels: bool,
     #[serde(default = "default_true")]
     pub show_dims: bool,
+    #[serde(default = "default_true")]
+    pub show_annotations: bool,
 }
 
 fn default_true() -> bool {
@@ -566,6 +953,7 @@ impl Default for AppSettings {
             grid_step_m: 0.5,
             show_labels: true,
             show_dims: true,
+            show_annotations: true,
         }
     }
 }
@@ -618,6 +1006,7 @@ pub fn demo_projects() -> Vec<Project> {
             y: 2.0,
             w: 6.4,
             h: 4.8,
+            rotation: 0.0,
         },
     );
     living.category_id = Some(c_living.clone());
@@ -629,6 +1018,7 @@ pub fn demo_projects() -> Vec<Project> {
             y: 2.0,
             w: 4.3,
             h: 3.0,
+            rotation: 0.0,
         },
     );
     kitchen.area_lock = true;
@@ -644,6 +1034,7 @@ pub fn demo_projects() -> Vec<Project> {
             h: 4.2,
             leg_w: 2.4,
             leg_h: 2.0,
+            rotation: 0.0,
         },
     );
     study.category_id = Some(c_circ.clone());
@@ -675,6 +1066,7 @@ pub fn demo_projects() -> Vec<Project> {
             y: 2.0,
             w: 5.0,
             h: 4.0,
+            rotation: 0.0,
         },
     );
     bedroom.category_id = Some(c_sleep.clone());
@@ -686,6 +1078,7 @@ pub fn demo_projects() -> Vec<Project> {
             y: 6.4,
             w: 2.8,
             h: 2.4,
+            rotation: 0.0,
         },
     );
     bath.category_id = Some(c_wet.clone());
@@ -721,6 +1114,7 @@ pub fn demo_projects() -> Vec<Project> {
             Presence::new(&reading.id, PresenceRole::Occupied),
             Presence::new(&canopy.id, PresenceRole::Occupied),
         ],
+        annotations: Vec::new(),
     };
 
     let first_floor = Floor {
@@ -733,12 +1127,14 @@ pub fn demo_projects() -> Vec<Project> {
             Presence::new(&bath.id, PresenceRole::Occupied),
             Presence::new(&landing.id, PresenceRole::Occupied),
         ],
+        annotations: Vec::new(),
     };
 
     let roof_floor = Floor {
         id: new_id("fl"),
         name: "Roof terrace".into(),
         rooms: vec![Presence::new(&roof_garden.id, PresenceRole::Occupied)],
+        annotations: Vec::new(),
     };
 
     let hillside = Project {
@@ -771,6 +1167,7 @@ pub fn demo_projects() -> Vec<Project> {
             y: 1.5,
             w: 6.0,
             h: 4.0,
+            rotation: 0.0,
         },
     );
     let loft = Footprint::new(
@@ -790,6 +1187,7 @@ pub fn demo_projects() -> Vec<Project> {
             Presence::new(&workshop.id, PresenceRole::Occupied),
             Presence::new(&loft.id, PresenceRole::Occupied),
         ],
+        annotations: Vec::new(),
     };
     let annex = Project {
         id: "demo_annex".into(),
@@ -812,6 +1210,7 @@ pub fn demo_projects() -> Vec<Project> {
             y: 2.0,
             w: 8.0,
             h: 3.4,
+            rotation: 0.0,
         },
     );
     boathall.category_id = Some(storage_cat.id.clone());
@@ -819,6 +1218,7 @@ pub fn demo_projects() -> Vec<Project> {
         id: new_id("fl"),
         name: "Ground floor".into(),
         rooms: vec![Presence::new(&boathall.id, PresenceRole::Occupied)],
+        annotations: Vec::new(),
     };
     let boathouse = Project {
         id: "demo_boathouse".into(),

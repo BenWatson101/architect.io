@@ -40,11 +40,9 @@ pub const SELECTION_WASH: Color = Color::from_rgba(0.243, 0.435, 0.659, 0.14);
 
 pub const LOCK_GREEN: Color = Color::from_rgb(0.184, 0.420, 0.310); // #2F6B4F
 pub const LOCK_GREEN_LIGHT: Color = Color::from_rgb(0.353, 0.741, 0.553); // #5ABD8D
-pub const LOCK_GREEN_BG: Color = Color::from_rgb(0.894, 0.941, 0.918); // #E4F0EA
 
 pub const DRIFT_AMBER: Color = Color::from_rgb(0.604, 0.392, 0.063); // #9A6410
 pub const DRIFT_AMBER_LIGHT: Color = Color::from_rgb(0.910, 0.698, 0.290); // #E8B24A
-pub const DRIFT_AMBER_BG: Color = Color::from_rgb(0.973, 0.933, 0.847); // #F8EED8
 
 pub const SNAP_TEAL: Color = Color::from_rgb(0.059, 0.435, 0.494); // #0F6F7E
 

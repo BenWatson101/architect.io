@@ -160,13 +160,17 @@ pub fn view_register<'a>(
         }
     }
 
-    // Footer
+    // Footer with developer credits
     let footer = container(
         row![
             text(format!("Local-only storage: {storage_dir_display}"))
                 .size(11)
                 .font(Font::MONOSPACE)
                 .color(theme::TEXT_MUTED),
+            space::horizontal(),
+            text("Developed by Angus Lee and Benjamin Watson")
+                .size(11.5)
+                .color(theme::TEXT_SECONDARY),
             space::horizontal(),
             button(text("Reset demo projects").size(11).color(theme::TEXT_SECONDARY))
                 .padding([4, 8])

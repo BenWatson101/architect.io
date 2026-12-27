@@ -100,6 +100,41 @@ pub fn export<'a>(size: f32, color: Color) -> svg::Svg<'a> {
     icon_widget(SVG, size, color)
 }
 
+pub fn free_draw<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 18L4 7l9-3 7 6-4 9z"/><circle cx="4" cy="7" r="1.6" fill="currentColor"/><circle cx="13" cy="4" r="1.6" fill="currentColor"/><circle cx="20" cy="10" r="1.6" fill="currentColor"/><circle cx="16" cy="19" r="1.6" fill="currentColor"/><circle cx="5" cy="18" r="1.6" fill="currentColor"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn annot_line<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19L19 5"/><path d="M12 5h7v7"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn annot_text<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6V4h14v2"/><path d="M12 4v16"/><path d="M9 20h6"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn annot_scribble<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 16c2-5 4-5 6 0s4 5 6-2 4-8 6-4"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn annot_highlighter<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l-5 5v3h3l5-5"/><path d="M14 4l6 6-7 7-6-6z"/><path d="M3 20h18" stroke-opacity="0.55"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn annot_symbol<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12h-5l-1.3 3.2-1.8-6.4-2.2 8.2-2.2-8.2-1.6 3.2H4"/><path d="M7.5 9L3.5 12l4 3"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn eye<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
 pub fn app_brand<'a>(size: f32) -> svg::Svg<'a> {
     const BRAND_SVG: &[u8] = include_bytes!("../assets/architect-io.svg");
     svg(svg::Handle::from_memory(BRAND_SVG))

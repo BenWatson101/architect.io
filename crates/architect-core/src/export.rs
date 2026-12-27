@@ -5,10 +5,13 @@
 //! (SVG/PNG at a unified true scale), and batch per-floor file export to a folder.
 
 use crate::color::hex_to_rgb;
-use crate::geometry::AREA_EPS;
-use crate::model::{AppSettings, BBox, Floor, Footprint, PresenceRole, Project, ShapeGeometry, Vec2};
+use crate::geometry::{symbol_primitives, SymbolPrimitive, AREA_EPS};
+use crate::model::{
+    Annotation, AnnotationKind, AppSettings, ArrowEnd, BBox, Floor, Footprint, PresenceRole,
+    Project, ShapeGeometry, Vec2,
+};
 use crate::units::{format_area, format_length, UnitSystem, METERS_PER_FOOT};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -16,6 +19,8 @@ use std::sync::{Arc, OnceLock};
 
 const SVG_SHEET_W: f64 = 1200.0;
 const SVG_SHEET_H: f64 = 850.0;
+const SVG_SINGLE_MARGIN: f64 = 28.0;
+const SVG_SINGLE_TITLE_H: f64 = 66.0;
 
 const COMBINED_MARGIN: f64 = 28.0;
 const COMBINED_GAP: f64 = 20.0;
@@ -26,10 +31,464 @@ const COMBINED_PANEL_HEADER_H: f64 = 34.0;
 const COMBINED_TITLE_H: f64 = 68.0;
 const MAX_PNG_EDGE_PX: f64 = 4800.0;
 
-// ISO A4 Landscape in PDF points (1 pt = 1/72 inch = 0.3527778 mm).
-const PDF_PAGE_W: f64 = 841.89;
-const PDF_PAGE_H: f64 = 595.28;
-const METERS_PER_PT: f64 = 0.0254 / 72.0;
+/// PDF points per real-world meter at 1:1 scale (1 in = 25.4 mm = 72 pt).
+pub const PDF_PT_PER_M_AT_1_1: f64 = 72_000.0 / 25.4;
+/// CSS SVG pixels per real-world meter at 1:1 scale (96 DPI: 1 in = 25.4 mm = 96 px).
+pub const SVG_PX_PER_M_AT_1_1: f64 = 96_000.0 / 25.4;
+const MIN_PDF_PAGE_PT: f64 = 144.0; // 2 in (50.8 mm)
+const MAX_PDF_PAGE_PT: f64 = 14_400.0; // 200 in (5080 mm, PDF 1.4 limit)
+const MIN_CUSTOM_SCALE_DENOM: f64 = 0.1;
+const MAX_CUSTOM_SCALE_DENOM: f64 = 100_000.0;
+
+/// Standard architectural scale denominators (`1:N`) offered in the Export dialog.
+/// Beyond `1:350` (and beyond `1:500` in Auto mode), standard scales increase in steps of 50.
+pub const STANDARD_EXPORT_SCALES: &[u32] = &[
+    5, 10, 25, 50, 75, 100, 150, 200, 250, 300, 350, 400, 450, 500,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaperUnit {
+    Millimeters,
+    Centimeters,
+    Inches,
+    Feet,
+    Meters,
+    Points,
+}
+
+impl PaperUnit {
+    pub const ALL: &'static [PaperUnit] = &[
+        PaperUnit::Millimeters,
+        PaperUnit::Centimeters,
+        PaperUnit::Inches,
+        PaperUnit::Feet,
+        PaperUnit::Meters,
+        PaperUnit::Points,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            PaperUnit::Millimeters => "mm",
+            PaperUnit::Centimeters => "cm",
+            PaperUnit::Inches => "in",
+            PaperUnit::Feet => "ft",
+            PaperUnit::Meters => "m",
+            PaperUnit::Points => "pt",
+        }
+    }
+
+    pub fn to_points(self, value: f64) -> f64 {
+        match self {
+            PaperUnit::Millimeters => value * (72.0 / 25.4),
+            PaperUnit::Centimeters => value * (720.0 / 25.4),
+            PaperUnit::Inches => value * 72.0,
+            PaperUnit::Feet => value * 864.0,
+            PaperUnit::Meters => value * (72_000.0 / 25.4),
+            PaperUnit::Points => value,
+        }
+    }
+
+    pub fn from_points(self, pt: f64) -> f64 {
+        match self {
+            PaperUnit::Millimeters => pt * (25.4 / 72.0),
+            PaperUnit::Centimeters => pt * (25.4 / 720.0),
+            PaperUnit::Inches => pt / 72.0,
+            PaperUnit::Feet => pt / 864.0,
+            PaperUnit::Meters => pt * (25.4 / 72_000.0),
+            PaperUnit::Points => pt,
+        }
+    }
+
+    pub fn format_dimension(self, value: f64) -> String {
+        let dec = match self {
+            PaperUnit::Millimeters | PaperUnit::Points => 1,
+            PaperUnit::Centimeters | PaperUnit::Inches => 2,
+            PaperUnit::Feet | PaperUnit::Meters => 3,
+        };
+        format_trimmed(value, dec)
+    }
+}
+
+impl fmt::Display for PaperUnit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PaperUnit::Millimeters => f.write_str("Millimetres (mm)"),
+            PaperUnit::Centimeters => f.write_str("Centimetres (cm)"),
+            PaperUnit::Inches => f.write_str("Inches (in)"),
+            PaperUnit::Feet => f.write_str("Feet (ft)"),
+            PaperUnit::Meters => f.write_str("Metres (m)"),
+            PaperUnit::Points => f.write_str("Points (pt)"),
+        }
+    }
+}
+
+fn format_trimmed(v: f64, decimals: usize) -> String {
+    let s = format!("{v:.decimals$}");
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageOrientation {
+    Landscape,
+    Portrait,
+}
+
+impl PageOrientation {
+    pub fn label(self) -> &'static str {
+        match self {
+            PageOrientation::Landscape => "Landscape",
+            PageOrientation::Portrait => "Portrait",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageSizePreset {
+    AnsiA,
+    AnsiB,
+    AnsiC,
+    AnsiD,
+    AnsiE,
+    IsoA4,
+    IsoA3,
+    IsoA2,
+    IsoA1,
+    IsoA0,
+    IsoB4,
+    IsoB3,
+    IsoB2,
+    IsoB1,
+    ArchA,
+    ArchB,
+    ArchC,
+    ArchD,
+    ArchE,
+    ArchE1,
+    ArchE2,
+    ArchE3,
+    Custom,
+}
+
+impl PageSizePreset {
+    pub const ALL: &'static [PageSizePreset] = &[
+        PageSizePreset::AnsiA,
+        PageSizePreset::AnsiB,
+        PageSizePreset::AnsiC,
+        PageSizePreset::AnsiD,
+        PageSizePreset::AnsiE,
+        PageSizePreset::IsoA4,
+        PageSizePreset::IsoA3,
+        PageSizePreset::IsoA2,
+        PageSizePreset::IsoA1,
+        PageSizePreset::IsoA0,
+        PageSizePreset::IsoB4,
+        PageSizePreset::IsoB3,
+        PageSizePreset::IsoB2,
+        PageSizePreset::IsoB1,
+        PageSizePreset::ArchA,
+        PageSizePreset::ArchB,
+        PageSizePreset::ArchC,
+        PageSizePreset::ArchD,
+        PageSizePreset::ArchE,
+        PageSizePreset::ArchE1,
+        PageSizePreset::ArchE2,
+        PageSizePreset::ArchE3,
+        PageSizePreset::Custom,
+    ];
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            PageSizePreset::AnsiA => "ANSI A",
+            PageSizePreset::AnsiB => "ANSI B",
+            PageSizePreset::AnsiC => "ANSI C",
+            PageSizePreset::AnsiD => "ANSI D",
+            PageSizePreset::AnsiE => "ANSI E",
+            PageSizePreset::IsoA4 => "ISO A4",
+            PageSizePreset::IsoA3 => "ISO A3",
+            PageSizePreset::IsoA2 => "ISO A2",
+            PageSizePreset::IsoA1 => "ISO A1",
+            PageSizePreset::IsoA0 => "ISO A0",
+            PageSizePreset::IsoB4 => "ISO B4",
+            PageSizePreset::IsoB3 => "ISO B3",
+            PageSizePreset::IsoB2 => "ISO B2",
+            PageSizePreset::IsoB1 => "ISO B1",
+            PageSizePreset::ArchA => "ARCH A",
+            PageSizePreset::ArchB => "ARCH B",
+            PageSizePreset::ArchC => "ARCH C",
+            PageSizePreset::ArchD => "ARCH D",
+            PageSizePreset::ArchE => "ARCH E",
+            PageSizePreset::ArchE1 => "ARCH E1",
+            PageSizePreset::ArchE2 => "ARCH E2",
+            PageSizePreset::ArchE3 => "ARCH E3",
+            PageSizePreset::Custom => "Custom",
+        }
+    }
+
+    /// Portrait `(short_edge_pt, long_edge_pt)` for standard sheets, or `None` for `Custom`.
+    pub fn portrait_dimensions_pt(self) -> Option<(f64, f64)> {
+        let mm = |w: f64, h: f64| {
+            (
+                PaperUnit::Millimeters.to_points(w),
+                PaperUnit::Millimeters.to_points(h),
+            )
+        };
+        let inch = |w: f64, h: f64| {
+            (
+                PaperUnit::Inches.to_points(w),
+                PaperUnit::Inches.to_points(h),
+            )
+        };
+        match self {
+            PageSizePreset::AnsiA => Some(inch(8.5, 11.0)),
+            PageSizePreset::AnsiB => Some(inch(11.0, 17.0)),
+            PageSizePreset::AnsiC => Some(inch(17.0, 22.0)),
+            PageSizePreset::AnsiD => Some(inch(22.0, 34.0)),
+            PageSizePreset::AnsiE => Some(inch(34.0, 44.0)),
+            PageSizePreset::IsoA4 => Some(mm(210.0, 297.0)),
+            PageSizePreset::IsoA3 => Some(mm(297.0, 420.0)),
+            PageSizePreset::IsoA2 => Some(mm(420.0, 594.0)),
+            PageSizePreset::IsoA1 => Some(mm(594.0, 841.0)),
+            PageSizePreset::IsoA0 => Some(mm(841.0, 1189.0)),
+            PageSizePreset::IsoB4 => Some(mm(250.0, 353.0)),
+            PageSizePreset::IsoB3 => Some(mm(353.0, 500.0)),
+            PageSizePreset::IsoB2 => Some(mm(500.0, 707.0)),
+            PageSizePreset::IsoB1 => Some(mm(707.0, 1000.0)),
+            PageSizePreset::ArchA => Some(inch(9.0, 12.0)),
+            PageSizePreset::ArchB => Some(inch(12.0, 18.0)),
+            PageSizePreset::ArchC => Some(inch(18.0, 24.0)),
+            PageSizePreset::ArchD => Some(inch(24.0, 36.0)),
+            PageSizePreset::ArchE => Some(inch(36.0, 48.0)),
+            PageSizePreset::ArchE1 => Some(inch(30.0, 42.0)),
+            PageSizePreset::ArchE2 => Some(inch(26.0, 38.0)),
+            PageSizePreset::ArchE3 => Some(inch(27.0, 39.0)),
+            PageSizePreset::Custom => None,
+        }
+    }
+}
+
+impl fmt::Display for PageSizePreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PageSizePreset::AnsiA => f.write_str("ANSI A : 8.5 × 11 in"),
+            PageSizePreset::AnsiB => f.write_str("ANSI B : 11 × 17 in"),
+            PageSizePreset::AnsiC => f.write_str("ANSI C : 17 × 22 in"),
+            PageSizePreset::AnsiD => f.write_str("ANSI D : 22 × 34 in"),
+            PageSizePreset::AnsiE => f.write_str("ANSI E : 34 × 44 in"),
+            PageSizePreset::IsoA4 => f.write_str("ISO A4 : 210 × 297 mm"),
+            PageSizePreset::IsoA3 => f.write_str("ISO A3 : 297 × 420 mm"),
+            PageSizePreset::IsoA2 => f.write_str("ISO A2 : 420 × 594 mm"),
+            PageSizePreset::IsoA1 => f.write_str("ISO A1 : 594 × 841 mm"),
+            PageSizePreset::IsoA0 => f.write_str("ISO A0 : 841 × 1189 mm"),
+            PageSizePreset::IsoB4 => f.write_str("ISO B4 : 250 × 353 mm"),
+            PageSizePreset::IsoB3 => f.write_str("ISO B3 : 353 × 500 mm"),
+            PageSizePreset::IsoB2 => f.write_str("ISO B2 : 500 × 707 mm"),
+            PageSizePreset::IsoB1 => f.write_str("ISO B1 : 707 × 1000 mm"),
+            PageSizePreset::ArchA => f.write_str("ARCH A : 9 × 12 in"),
+            PageSizePreset::ArchB => f.write_str("ARCH B : 12 × 18 in"),
+            PageSizePreset::ArchC => f.write_str("ARCH C : 18 × 24 in"),
+            PageSizePreset::ArchD => f.write_str("ARCH D : 24 × 36 in"),
+            PageSizePreset::ArchE => f.write_str("ARCH E : 36 × 48 in"),
+            PageSizePreset::ArchE1 => f.write_str("ARCH E1 : 30 × 42 in"),
+            PageSizePreset::ArchE2 => f.write_str("ARCH E2 : 26 × 38 in"),
+            PageSizePreset::ArchE3 => f.write_str("ARCH E3 : 27 × 39 in"),
+            PageSizePreset::Custom => f.write_str("Custom…"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageSizeSpec {
+    pub preset: PageSizePreset,
+    pub orientation: PageOrientation,
+    pub custom_w: f64,
+    pub custom_h: f64,
+    pub custom_unit: PaperUnit,
+}
+
+impl Default for PageSizeSpec {
+    fn default() -> Self {
+        Self {
+            preset: PageSizePreset::IsoA4,
+            orientation: PageOrientation::Landscape,
+            custom_w: 29.7,
+            custom_h: 21.0,
+            custom_unit: PaperUnit::Centimeters,
+        }
+    }
+}
+
+impl PageSizeSpec {
+    /// Resolve page dimensions `(width_pt, height_pt)` in PDF points (1/72 inch).
+    pub fn dimensions_pt(&self) -> Result<(f64, f64), String> {
+        if let Some((short, long)) = self.preset.portrait_dimensions_pt() {
+            return Ok(match self.orientation {
+                PageOrientation::Landscape => (long, short),
+                PageOrientation::Portrait => (short, long),
+            });
+        }
+        if !self.custom_w.is_finite()
+            || !self.custom_h.is_finite()
+            || self.custom_w <= 0.0
+            || self.custom_h <= 0.0
+        {
+            return Err("Custom page width and height must be positive numbers".into());
+        }
+        let w_pt = self.custom_unit.to_points(self.custom_w);
+        let h_pt = self.custom_unit.to_points(self.custom_h);
+        if w_pt < MIN_PDF_PAGE_PT || h_pt < MIN_PDF_PAGE_PT {
+            let min_val = self.custom_unit.format_dimension(self.custom_unit.from_points(MIN_PDF_PAGE_PT));
+            return Err(format!(
+                "Custom page dimensions must be at least {min_val} {}",
+                self.custom_unit.short_label()
+            ));
+        }
+        if w_pt > MAX_PDF_PAGE_PT || h_pt > MAX_PDF_PAGE_PT {
+            let max_val = self.custom_unit.format_dimension(self.custom_unit.from_points(MAX_PDF_PAGE_PT));
+            return Err(format!(
+                "Custom page dimensions cannot exceed {max_val} {} (PDF 1.4 limit)",
+                self.custom_unit.short_label()
+            ));
+        }
+        Ok((w_pt, h_pt))
+    }
+
+    /// Compact human-readable sheet label for the spec bar and PDF title block footer.
+    pub fn summary_label(&self) -> String {
+        if self.preset == PageSizePreset::Custom {
+            format!(
+                "Custom {} × {} {}",
+                self.custom_unit.format_dimension(self.custom_w),
+                self.custom_unit.format_dimension(self.custom_h),
+                self.custom_unit.short_label()
+            )
+        } else {
+            format!("{} {}", self.preset.short_name(), self.orientation.label())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExportScale {
+    /// Automatically choose the smallest standard scale (`1:5, 1:10, 1:25, 1:50, 1:75, 1:100, 1:150, ... +50`)
+    /// that fits every floor cleanly on the sheet at one uniform scale.
+    Auto,
+    /// Fixed standard architectural scale `1:N`.
+    Preset(u32),
+    /// User-entered custom architectural scale `1:N`.
+    Custom(f64),
+}
+
+impl ExportScale {
+    pub fn is_auto(self) -> bool {
+        matches!(self, ExportScale::Auto)
+    }
+
+    pub fn manual_denominator(self) -> Option<f64> {
+        match self {
+            ExportScale::Auto => None,
+            ExportScale::Preset(n) => Some(f64::from(n)),
+            ExportScale::Custom(n) => Some(n),
+        }
+    }
+}
+
+/// Choose the smallest standard scale denominator (`5, 10, 25, 50, 75, 100, 150, 200, 250, 300, 350, ... +50`)
+/// that is `>= min_ratio`.
+pub fn pick_auto_scale_denom(min_ratio: f64) -> f64 {
+    let target = if min_ratio.is_finite() && min_ratio > 0.0 {
+        min_ratio
+    } else {
+        5.0
+    };
+    for &s in STANDARD_EXPORT_SCALES {
+        if f64::from(s) >= target - 1e-6 {
+            return f64::from(s);
+        }
+    }
+    let last = f64::from(*STANDARD_EXPORT_SCALES.last().unwrap_or(&500));
+    let steps = ((target - last).max(0.0) / 50.0).ceil();
+    last + steps * 50.0
+}
+
+/// Parse a user-typed custom scale denominator such as `"50"`, `"1:50"`, `"1 : 12.5"`, or `"48"`.
+pub fn parse_scale_denominator(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a custom scale denominator (e.g. 50 or 1:50)".into());
+    }
+    let num_part = if let Some((lhs, rhs)) = trimmed.split_once(':') {
+        let lhs_num: f64 = lhs
+            .trim()
+            .parse()
+            .map_err(|_| "Scale format must be 1:N or a positive number N".to_string())?;
+        if (lhs_num - 1.0).abs() > 1e-6 {
+            return Err("Custom scale must start with 1: (e.g. 1:40 or 40)".into());
+        }
+        rhs.trim()
+    } else {
+        trimmed
+    };
+    let val: f64 = num_part
+        .parse()
+        .map_err(|_| "Custom scale must be a positive number (e.g. 40 or 1:40)".to_string())?;
+    if !val.is_finite() || val < MIN_CUSTOM_SCALE_DENOM || val > MAX_CUSTOM_SCALE_DENOM {
+        return Err(format!(
+            "Custom scale denominator must be between {MIN_CUSTOM_SCALE_DENOM} and {MAX_CUSTOM_SCALE_DENOM:.0}"
+        ));
+    }
+    Ok(val)
+}
+
+/// Format an architectural scale ratio `1:N` cleanly (`1:50`, `1:12.5`, etc.).
+pub fn format_scale_ratio(denom: f64) -> String {
+    if !denom.is_finite() || denom <= 0.0 {
+        return "1:100".to_string();
+    }
+    if (denom - denom.round()).abs() < 1e-4 {
+        format!("1:{}", denom.round() as u64)
+    } else if ((denom * 10.0) - (denom * 10.0).round()).abs() < 1e-4 {
+        format!("1:{denom:.1}")
+    } else {
+        format!("1:{denom:.2}")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FloorOverflowInfo {
+    pub floor_name: String,
+    pub floor_w_m: f64,
+    pub floor_h_m: f64,
+    pub needed_w_mm: f64,
+    pub needed_h_mm: f64,
+    pub avail_w_mm: f64,
+    pub avail_h_mm: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportLayoutReport {
+    /// Final scale denominator `1:N` used across every exported floor.
+    pub resolved_scale_denom: f64,
+    /// Smallest standard scale denominator (`1:5, 1:10, ..., +50`) that fits all project floors uniformly.
+    pub auto_fit_scale_denom: f64,
+    /// Smallest standard scale denominator that fits the currently exported floor(s) without clipping.
+    pub suggested_fit_scale_denom: f64,
+    /// True when user selected a non-automatic scale (`Preset` or `Custom`).
+    pub is_manual_scale: bool,
+    /// Exported floors that exceed the printable area at `resolved_scale_denom`.
+    pub overflowing_floors: Vec<FloorOverflowInfo>,
+    /// Validation error (e.g. invalid custom page dimensions or custom scale).
+    pub validation_error: Option<String>,
+}
+
+impl ExportLayoutReport {
+    pub fn has_overflow(&self) -> bool {
+        self.is_manual_scale && !self.overflowing_floors.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -104,9 +563,15 @@ pub struct ExportOptions {
     pub include_grid: bool,
     pub include_title_block: bool,
     pub include_trace_below: bool,
-    /// Editor area-lock chips (`LOCK 12.90 m²`) are OFF by default on exported drawings.
+    /// Highlight locked room area numbers in bold green inside the room description.
     pub include_lock_badges: bool,
+    /// Include per-floor markup annotations (lines, text, scribbles, highlighters, symbols).
+    pub include_annotations: bool,
     pub png_scale: PngScale,
+    /// Sheet paper size & orientation for PDF exports (presets + custom dimensions/units).
+    pub page_size: PageSizeSpec,
+    /// Architectural drawing scale (`Auto` fits all floors uniformly, or fixed `Preset`/`Custom`).
+    pub scale: ExportScale,
 }
 
 impl Default for ExportOptions {
@@ -118,7 +583,10 @@ impl Default for ExportOptions {
             include_title_block: true,
             include_trace_below: false,
             include_lock_badges: false,
+            include_annotations: true,
             png_scale: PngScale::X2,
+            page_size: PageSizeSpec::default(),
+            scale: ExportScale::Auto,
         }
     }
 }
@@ -176,23 +644,263 @@ fn combined_sheet_dimensions(floor_count: usize, include_title_block: bool) -> (
     (w, h)
 }
 
-fn floor_bbox_or_default(project: &Project, floor: &Floor) -> BBox {
+fn floor_content_bbox(
+    project: &Project,
+    floor: &Floor,
+    include_annotations: bool,
+    include_trace_below: bool,
+) -> Option<BBox> {
     let mut bounds: Option<BBox> = None;
+    let mut push = |bb: BBox| {
+        bounds = Some(match bounds {
+            None => bb,
+            Some(prev) => prev.union(bb),
+        });
+    };
     for pr in &floor.rooms {
         if let Some(fp) = project.footprint(&pr.fp_id) {
-            let bb = fp.geometry.bbox();
-            bounds = Some(match bounds {
-                None => bb,
-                Some(prev) => prev.union(bb),
-            });
+            push(fp.geometry.bbox());
         }
     }
-    bounds.unwrap_or(BBox {
+    if include_annotations {
+        for an in &floor.annotations {
+            push(an.bbox());
+        }
+    }
+    if include_trace_below
+        && let Some(below) = project.floor_below(&floor.id)
+    {
+        for pr in &below.rooms {
+            if let Some(fp) = project.footprint(&pr.fp_id) {
+                push(fp.geometry.bbox());
+            }
+        }
+    }
+    bounds
+}
+
+fn floor_bbox_or_default(
+    project: &Project,
+    floor: &Floor,
+    include_annotations: bool,
+    include_trace_below: bool,
+) -> BBox {
+    floor_content_bbox(project, floor, include_annotations, include_trace_below).unwrap_or(BBox {
         x: -5.0,
         y: -3.5,
         w: 10.0,
         h: 7.0,
     })
+}
+
+/// Compute `(max_w_m, max_h_m)` across all non-empty floors in `indices`, falling back to `10 × 7 m`.
+fn max_floor_envelope(
+    project: &Project,
+    indices: &[usize],
+    include_annotations: bool,
+    include_trace_below: bool,
+) -> (f64, f64) {
+    let mut max_w = 0.0_f64;
+    let mut max_h = 0.0_f64;
+    let mut any = false;
+    for &idx in indices {
+        if let Some(fl) = project.floors.get(idx)
+            && let Some(bb) = floor_content_bbox(project, fl, include_annotations, include_trace_below)
+        {
+            max_w = max_w.max(bb.w);
+            max_h = max_h.max(bb.h);
+            any = true;
+        }
+    }
+    if any {
+        (max_w.max(0.5), max_h.max(0.5))
+    } else {
+        (10.0, 7.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PdfPageMetrics {
+    page_w: f64,
+    page_h: f64,
+    margin: f64,
+    title_h: f64,
+    view_w: f64,
+    view_h: f64,
+}
+
+fn pdf_page_metrics(page_w: f64, page_h: f64, include_title_block: bool) -> PdfPageMetrics {
+    let min_dim = page_w.min(page_h);
+    let margin = (min_dim * 0.037).clamp(12.0, 28.0);
+    let title_h = if include_title_block {
+        (min_dim * 0.08).clamp(36.0, 56.0)
+    } else {
+        0.0
+    };
+    let view_w = (page_w - 2.0 * margin).max(40.0);
+    let view_h = (page_h - 2.0 * margin - title_h).max(40.0);
+    PdfPageMetrics {
+        page_w,
+        page_h,
+        margin,
+        title_h,
+        view_w,
+        view_h,
+    }
+}
+
+/// Drawing viewport dimensions `(view_w, view_h, units_per_m_at_1_1, units_per_mm)` for a single floor panel
+/// in the selected export format.
+fn format_panel_geometry(
+    options: &ExportOptions,
+    floor_count: usize,
+) -> Result<(f64, f64, f64, f64), String> {
+    match options.format {
+        ExportFormat::Pdf => {
+            let (pw, ph) = options.page_size.dimensions_pt()?;
+            let m = pdf_page_metrics(pw, ph, options.include_title_block);
+            Ok((m.view_w, m.view_h, PDF_PT_PER_M_AT_1_1, 72.0 / 25.4))
+        }
+        ExportFormat::Svg | ExportFormat::Png => {
+            if options.scope == ExportScope::AllFloorsCombined && floor_count > 1 {
+                let (_cols, _rows, cell_h) = combined_grid_layout(floor_count);
+                let inner_h = cell_h - COMBINED_PANEL_HEADER_H;
+                Ok((COMBINED_CELL_W, inner_h, SVG_PX_PER_M_AT_1_1, 96.0 / 25.4))
+            } else {
+                let title_h = if options.include_title_block {
+                    SVG_SINGLE_TITLE_H
+                } else {
+                    0.0
+                };
+                let view_w = SVG_SHEET_W - 2.0 * SVG_SINGLE_MARGIN;
+                let view_h = SVG_SHEET_H - 2.0 * SVG_SINGLE_MARGIN - title_h;
+                Ok((view_w, view_h, SVG_PX_PER_M_AT_1_1, 96.0 / 25.4))
+            }
+        }
+    }
+}
+
+fn auto_scale_for_envelope(
+    max_w_m: f64,
+    max_h_m: f64,
+    view_w: f64,
+    view_h: f64,
+    units_per_m_1_1: f64,
+) -> f64 {
+    let pad = (view_w.min(view_h) * 0.06).clamp(16.0, 42.0);
+    let avail_w = (view_w - 2.0 * pad).max(40.0);
+    let avail_h = (view_h - 2.0 * pad).max(40.0);
+    let min_ratio = (max_w_m * units_per_m_1_1 / avail_w).max(max_h_m * units_per_m_1_1 / avail_h);
+    pick_auto_scale_denom(min_ratio)
+}
+
+/// Analyze export scale, uniform floor sizing, and potential page-overflow warnings.
+/// Used identically by both the Export modal UI and the actual PDF/SVG/PNG renderers.
+pub fn analyze_export_layout(
+    project: &Project,
+    active_floor_id: &str,
+    options: &ExportOptions,
+) -> ExportLayoutReport {
+    let all_indices: Vec<usize> = (0..project.floors.len()).collect();
+    let target_indices: Vec<usize> = match options.scope {
+        ExportScope::CurrentFloor => project
+            .floor_index(active_floor_id)
+            .map(|i| vec![i])
+            .unwrap_or_default(),
+        ExportScope::AllFloorsCombined | ExportScope::AllFloorsSeparate => all_indices.clone(),
+    };
+
+    let (view_w, view_h, units_per_m_1_1, units_per_mm, validation_error) =
+        match format_panel_geometry(options, project.floors.len()) {
+            Ok((vw, vh, upm, upmm)) => (vw, vh, upm, upmm, None),
+            Err(err) => {
+                // Fallback metrics for report fields when custom page dimensions are invalid
+                let m = pdf_page_metrics(841.89, 595.28, options.include_title_block);
+                (m.view_w, m.view_h, PDF_PT_PER_M_AT_1_1, 72.0 / 25.4, Some(err))
+            }
+        };
+
+    // Uniform Auto scale fits ALL non-empty floors in the project at one consistent architectural scale.
+    let (all_w_m, all_h_m) = max_floor_envelope(
+        project,
+        &all_indices,
+        options.include_annotations,
+        options.include_trace_below,
+    );
+    let auto_fit_scale_denom =
+        auto_scale_for_envelope(all_w_m, all_h_m, view_w, view_h, units_per_m_1_1);
+
+    // Suggested scale specifically fits the floor(s) being exported right now.
+    let (target_w_m, target_h_m) = max_floor_envelope(
+        project,
+        &target_indices,
+        options.include_annotations,
+        options.include_trace_below,
+    );
+    let suggested_fit_scale_denom =
+        auto_scale_for_envelope(target_w_m, target_h_m, view_w, view_h, units_per_m_1_1);
+
+    let (resolved_scale_denom, scale_err) = match options.scale {
+        ExportScale::Auto => (auto_fit_scale_denom, None),
+        ExportScale::Preset(n) => (f64::from(n.max(1)), None),
+        ExportScale::Custom(n) => {
+            if n.is_finite() && (MIN_CUSTOM_SCALE_DENOM..=MAX_CUSTOM_SCALE_DENOM).contains(&n) {
+                (n, None)
+            } else {
+                (
+                    auto_fit_scale_denom,
+                    Some(format!(
+                        "Custom scale denominator must be between {MIN_CUSTOM_SCALE_DENOM} and {MAX_CUSTOM_SCALE_DENOM:.0}"
+                    )),
+                )
+            }
+        }
+    };
+
+    let combined_err = validation_error.or(scale_err);
+    let is_manual_scale = !options.scale.is_auto();
+
+    let mut overflowing_floors = Vec::new();
+    if combined_err.is_none() && is_manual_scale {
+        let usable_w = (view_w - 4.0).max(1.0);
+        let usable_h = (view_h - 4.0).max(1.0);
+        let avail_w_mm = usable_w / units_per_mm;
+        let avail_h_mm = usable_h / units_per_mm;
+        let units_per_m = units_per_m_1_1 / resolved_scale_denom;
+        for &idx in &target_indices {
+            if let Some(fl) = project.floors.get(idx)
+                && let Some(bb) = floor_content_bbox(
+                    project,
+                    fl,
+                    options.include_annotations,
+                    options.include_trace_below,
+                )
+            {
+                let req_w = bb.w * units_per_m;
+                let req_h = bb.h * units_per_m;
+                if req_w > usable_w + 0.5 || req_h > usable_h + 0.5 {
+                    overflowing_floors.push(FloorOverflowInfo {
+                        floor_name: fl.name.clone(),
+                        floor_w_m: bb.w,
+                        floor_h_m: bb.h,
+                        needed_w_mm: req_w / units_per_mm,
+                        needed_h_mm: req_h / units_per_mm,
+                        avail_w_mm,
+                        avail_h_mm,
+                    });
+                }
+            }
+        }
+    }
+
+    ExportLayoutReport {
+        resolved_scale_denom,
+        auto_fit_scale_denom,
+        suggested_fit_scale_denom,
+        is_manual_scale,
+        overflowing_floors,
+        validation_error: combined_err,
+    }
 }
 
 struct ViewportTransform {
@@ -206,6 +914,7 @@ struct ViewportTransform {
 }
 
 impl ViewportTransform {
+    #[allow(clippy::too_many_arguments)]
     fn fit_floor(
         project: &Project,
         floor: &Floor,
@@ -213,23 +922,20 @@ impl ViewportTransform {
         view_y: f64,
         view_w: f64,
         view_h: f64,
-        forced_scale: Option<f64>,
+        forced_scale: f64,
+        include_annotations: bool,
+        include_trace_below: bool,
     ) -> Self {
-        let bb = floor_bbox_or_default(project, floor);
-        let pad = (view_w.min(view_h) * 0.08).max(28.0);
-        let avail_w = (view_w - 2.0 * pad).max(40.0);
-        let avail_h = (view_h - 2.0 * pad).max(40.0);
-        let scale = forced_scale
-            .unwrap_or_else(|| (avail_w / bb.w.max(1.0)).min(avail_h / bb.h.max(1.0)));
+        let bb = floor_bbox_or_default(project, floor, include_annotations, include_trace_below);
         let center = bb.center();
-        let pan_x = view_x + view_w * 0.5 - center.x * scale;
-        let pan_y = view_y + view_h * 0.5 - center.y * scale;
+        let pan_x = view_x + view_w * 0.5 - center.x * forced_scale;
+        let pan_y = view_y + view_h * 0.5 - center.y * forced_scale;
         Self {
             view_x,
             view_y,
             view_w,
             view_h,
-            scale,
+            scale: forced_scale,
             pan_x,
             pan_y,
         }
@@ -248,19 +954,28 @@ impl ViewportTransform {
 fn choose_scale_bar(scale_units_per_m: f64, max_bar_units: f64, unit: UnitSystem) -> (f64, String) {
     match unit {
         UnitSystem::FeetInches => {
-            let candidates_ft = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
-            let mut chosen = 5.0;
+            let candidates_ft = [
+                0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0,
+            ];
+            let mut chosen = candidates_ft[0];
             for &ft in &candidates_ft {
                 let len_units = ft * METERS_PER_FOOT * scale_units_per_m;
                 if len_units <= max_bar_units {
                     chosen = ft;
                 }
             }
-            (chosen * METERS_PER_FOOT, format!("{chosen:.0} ft"))
+            let lbl = if chosen < 1.0 {
+                format!("{:.0} in", chosen * 12.0)
+            } else {
+                format!("{chosen:.0} ft")
+            };
+            (chosen * METERS_PER_FOOT, lbl)
         }
         _ => {
-            let candidates_m = [0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
-            let mut chosen = 2.0;
+            let candidates_m = [
+                0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0,
+            ];
+            let mut chosen = candidates_m[0];
             for &m in &candidates_m {
                 if m * scale_units_per_m <= max_bar_units {
                     chosen = m;
@@ -276,7 +991,7 @@ fn choose_scale_bar(scale_units_per_m: f64, max_bar_units: f64, unit: UnitSystem
     }
 }
 
-fn export_grid_step(base_step_m: f64, units_per_m: f64, min_cell_units: f64) -> Option<f64> {
+pub fn export_grid_step(base_step_m: f64, units_per_m: f64, min_cell_units: f64) -> Option<f64> {
     if !base_step_m.is_finite() || base_step_m <= 0.0 || units_per_m <= 0.0 {
         return None;
     }
@@ -290,11 +1005,418 @@ fn export_grid_step(base_step_m: f64, units_per_m: f64, min_cell_units: f64) -> 
     (step * units_per_m >= min_cell_units * 0.5).then_some(step)
 }
 
-fn is_drifted(fp: &Footprint) -> bool {
+pub fn is_drifted(fp: &Footprint) -> bool {
     fp.area_lock
         && fp
             .area_target
             .is_some_and(|t| (fp.geometry.area() - t).abs() > AREA_EPS)
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportPanelHeader {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub title: String,
+    pub stats_line: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportPanelLayout {
+    pub floor_idx: usize,
+    pub floor_id: String,
+    pub floor_name: String,
+    pub view_x: f64,
+    pub view_y: f64,
+    pub view_w: f64,
+    pub view_h: f64,
+    /// Sheet units (PDF pt or SVG px) per real-world meter.
+    pub world_scale: f64,
+    pub pan_x: f64,
+    pub pan_y: f64,
+    pub min_grid_cell: f64,
+    pub is_pdf_style: bool,
+    pub header: Option<ExportPanelHeader>,
+    /// Optional panel frame border `(x, y, w, h)` (used on combined multi-floor SVG/PNG boards).
+    pub panel_border: Option<(f64, f64, f64, f64)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportTitleBlockLayout {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub title: String,
+    pub subtitle: String,
+    pub stats_line: String,
+    pub footer_meta: String,
+    pub scale_caption: String,
+    pub bar_label: String,
+    pub bar_units: f64,
+    pub show_bar: bool,
+    pub is_pdf_style: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportSheetLayout {
+    pub sheet_label: String,
+    pub spec_badge: String,
+    pub sheet_w: f64,
+    pub sheet_h: f64,
+    pub scale_denom: f64,
+    pub outer_border: Option<(f64, f64, f64, f64)>,
+    pub panels: Vec<ExportPanelLayout>,
+    pub title_block: Option<ExportTitleBlockLayout>,
+}
+
+/// Build WYSIWYG sheet layouts for the interactive Export Preview across PDF, PNG, and SVG.
+/// Uses the exact same sheet dimensions, margins, viewports, clipping rects, scale bar, and
+/// unified floor scale as the actual exporters.
+pub fn build_export_preview_sheets(
+    project: &Project,
+    active_floor_id: &str,
+    settings: &AppSettings,
+    options: &ExportOptions,
+) -> Result<Vec<ExportSheetLayout>, String> {
+    if project.floors.is_empty() {
+        return Err("Project has no floors to preview".into());
+    }
+    let report = analyze_export_layout(project, active_floor_id, options);
+    if let Some(err) = report.validation_error {
+        return Err(err);
+    }
+    let scale_denom = report.resolved_scale_denom;
+    let scale_ratio_str = format_scale_ratio(scale_denom);
+
+    match options.format {
+        ExportFormat::Pdf => {
+            let (page_w, page_h) = options.page_size.dimensions_pt()?;
+            let metrics = pdf_page_metrics(page_w, page_h, options.include_title_block);
+            let pt_per_m = PDF_PT_PER_M_AT_1_1 / scale_denom;
+            let sheet_summary = options.page_size.summary_label();
+            let target_indices: Vec<usize> = match options.scope {
+                ExportScope::CurrentFloor => vec![project
+                    .floor_index(active_floor_id)
+                    .ok_or_else(|| "Active floor not found".to_string())?],
+                ExportScope::AllFloorsCombined | ExportScope::AllFloorsSeparate => {
+                    (0..project.floors.len()).collect()
+                }
+            };
+            let total = target_indices.len();
+            let mut sheets = Vec::with_capacity(total);
+            for (sheet_idx, &floor_idx) in target_indices.iter().enumerate() {
+                let floor = &project.floors[floor_idx];
+                let vp = ViewportTransform::fit_floor(
+                    project,
+                    floor,
+                    metrics.margin,
+                    metrics.margin,
+                    metrics.view_w,
+                    metrics.view_h,
+                    pt_per_m,
+                    options.include_annotations,
+                    options.include_trace_below,
+                );
+                let sheet_label = if total > 1 {
+                    match options.scope {
+                        ExportScope::AllFloorsSeparate => {
+                            format!(
+                                "File {} of {} — {}",
+                                sheet_idx + 1,
+                                total,
+                                floor.name
+                            )
+                        }
+                        _ => format!(
+                            "Page {} of {} — {}",
+                            sheet_idx + 1,
+                            total,
+                            floor.name
+                        ),
+                    }
+                } else {
+                    floor.name.clone()
+                };
+                let subtitle = if total > 1 && options.scope == ExportScope::AllFloorsCombined {
+                    format!("{}  (Sheet {} of {})", floor.name, sheet_idx + 1, total)
+                } else {
+                    floor.name.clone()
+                };
+                let title_block = options.include_title_block.then(|| {
+                    let max_bar_pt = (metrics.view_w * 0.24).clamp(40.0, 140.0);
+                    let (bar_m, bar_label) = choose_scale_bar(vp.scale, max_bar_pt, settings.unit);
+                    let bar_pt = (bar_m * vp.scale).min(max_bar_pt);
+                    let stats = project.floor_stats(&floor.id);
+                    ExportTitleBlockLayout {
+                        x: metrics.margin,
+                        y: metrics.margin + metrics.view_h,
+                        w: metrics.view_w,
+                        h: metrics.title_h,
+                        title: project.name.clone(),
+                        subtitle,
+                        stats_line: format_floor_stats_line(stats, settings.unit),
+                        footer_meta: format!(
+                            "{sheet_summary} · Units: {} · Architect.io",
+                            settings.unit.label()
+                        ),
+                        scale_caption: format!("SCALE {scale_ratio_str}"),
+                        bar_label,
+                        bar_units: bar_pt,
+                        show_bar: metrics.view_w >= 380.0 && bar_pt >= 34.0,
+                        is_pdf_style: true,
+                    }
+                });
+                sheets.push(ExportSheetLayout {
+                    sheet_label,
+                    spec_badge: format!("{sheet_summary} · {scale_ratio_str}"),
+                    sheet_w: page_w,
+                    sheet_h: page_h,
+                    scale_denom,
+                    outer_border: Some((
+                        metrics.margin,
+                        metrics.margin,
+                        metrics.view_w,
+                        metrics.view_h + metrics.title_h,
+                    )),
+                    panels: vec![ExportPanelLayout {
+                        floor_idx,
+                        floor_id: floor.id.clone(),
+                        floor_name: floor.name.clone(),
+                        view_x: vp.view_x,
+                        view_y: vp.view_y,
+                        view_w: vp.view_w,
+                        view_h: vp.view_h,
+                        world_scale: vp.scale,
+                        pan_x: vp.pan_x,
+                        pan_y: vp.pan_y,
+                        min_grid_cell: 10.0,
+                        is_pdf_style: true,
+                        header: None,
+                        panel_border: None,
+                    }],
+                    title_block,
+                });
+            }
+            Ok(sheets)
+        }
+        ExportFormat::Svg | ExportFormat::Png => {
+            let px_per_m = SVG_PX_PER_M_AT_1_1 / scale_denom;
+            if options.scope == ExportScope::AllFloorsCombined && project.floors.len() > 1 {
+                let n = project.floors.len();
+                let (cols, rows, cell_h) = combined_grid_layout(n);
+                let (sheet_w, sheet_h) = combined_sheet_dimensions(n, options.include_title_block);
+                let inner_h = cell_h - COMBINED_PANEL_HEADER_H;
+                let mut panels = Vec::with_capacity(n);
+                for (i, fl) in project.floors.iter().enumerate() {
+                    let col = i % cols;
+                    let row = i / cols;
+                    let is_solo_last = i == n - 1 && col == 0 && cols == 2 && rows > 1;
+                    let px = if is_solo_last {
+                        (sheet_w - COMBINED_CELL_W) * 0.5
+                    } else {
+                        COMBINED_MARGIN + col as f64 * (COMBINED_CELL_W + COMBINED_GAP)
+                    };
+                    let py = COMBINED_MARGIN + row as f64 * (cell_h + COMBINED_GAP);
+                    let vp = ViewportTransform::fit_floor(
+                        project,
+                        fl,
+                        px,
+                        py + COMBINED_PANEL_HEADER_H,
+                        COMBINED_CELL_W,
+                        inner_h,
+                        px_per_m,
+                        options.include_annotations,
+                        options.include_trace_below,
+                    );
+                    let stats = project.floor_stats(&fl.id);
+                    panels.push(ExportPanelLayout {
+                        floor_idx: i,
+                        floor_id: fl.id.clone(),
+                        floor_name: fl.name.clone(),
+                        view_x: vp.view_x,
+                        view_y: vp.view_y,
+                        view_w: vp.view_w,
+                        view_h: vp.view_h,
+                        world_scale: vp.scale,
+                        pan_x: vp.pan_x,
+                        pan_y: vp.pan_y,
+                        min_grid_cell: 14.0,
+                        is_pdf_style: false,
+                        header: Some(ExportPanelHeader {
+                            x: px,
+                            y: py,
+                            w: COMBINED_CELL_W,
+                            h: COMBINED_PANEL_HEADER_H,
+                            title: fl.name.clone(),
+                            stats_line: format_floor_stats_line(stats, settings.unit),
+                        }),
+                        panel_border: Some((px, py, COMBINED_CELL_W, cell_h)),
+                    });
+                }
+                let title_block = options.include_title_block.then(|| {
+                    let pstats = project.project_stats();
+                    let room_word = if pstats.total_occupied_presences == 1 {
+                        "room"
+                    } else {
+                        "rooms"
+                    };
+                    let open_note = if pstats.total_openings > 0 {
+                        format!(
+                            " · {} {} (not counted)",
+                            pstats.total_openings,
+                            if pstats.total_openings == 1 {
+                                "opening"
+                            } else {
+                                "openings"
+                            }
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let total_line = format!(
+                        "{} floors · {} {room_word} · {}{open_note}",
+                        pstats.floor_count,
+                        pstats.total_occupied_presences,
+                        format_area(pstats.total_occupied_area, settings.unit)
+                    );
+                    let (bar_m, bar_label) = choose_scale_bar(px_per_m, 180.0, settings.unit);
+                    let bar_px = (bar_m * px_per_m).min(180.0);
+                    ExportTitleBlockLayout {
+                        x: COMBINED_MARGIN,
+                        y: sheet_h - COMBINED_MARGIN - COMBINED_TITLE_H,
+                        w: sheet_w - 2.0 * COMBINED_MARGIN,
+                        h: COMBINED_TITLE_H,
+                        title: project.name.clone(),
+                        subtitle: format!(
+                            "All {} floors · Unified scale ({scale_ratio_str})",
+                            pstats.floor_count
+                        ),
+                        stats_line: total_line,
+                        footer_meta: format!("Units: {} · Architect.io", settings.unit.label()),
+                        scale_caption: format!("SCALE {scale_ratio_str}"),
+                        bar_label,
+                        bar_units: bar_px,
+                        show_bar: bar_px >= 40.0,
+                        is_pdf_style: false,
+                    }
+                });
+                let spec_badge = match options.format {
+                    ExportFormat::Png => {
+                        let (pw, ph, _) = options.png_pixel_dimensions(n);
+                        format!("{pw} × {ph} px · {scale_ratio_str}")
+                    }
+                    _ => format!("{sheet_w:.0} × {sheet_h:.0} SVG · {scale_ratio_str}"),
+                };
+                return Ok(vec![ExportSheetLayout {
+                    sheet_label: format!("Combined Sheet ({n} floors)"),
+                    spec_badge,
+                    sheet_w,
+                    sheet_h,
+                    scale_denom,
+                    outer_border: None,
+                    panels,
+                    title_block,
+                }]);
+            }
+
+            let target_indices: Vec<usize> = match options.scope {
+                ExportScope::CurrentFloor => vec![project
+                    .floor_index(active_floor_id)
+                    .ok_or_else(|| "Active floor not found".to_string())?],
+                ExportScope::AllFloorsCombined | ExportScope::AllFloorsSeparate => {
+                    (0..project.floors.len()).collect()
+                }
+            };
+            let title_h = if options.include_title_block {
+                SVG_SINGLE_TITLE_H
+            } else {
+                0.0
+            };
+            let view_w = SVG_SHEET_W - 2.0 * SVG_SINGLE_MARGIN;
+            let view_h = SVG_SHEET_H - 2.0 * SVG_SINGLE_MARGIN - title_h;
+            let spec_badge = match options.format {
+                ExportFormat::Png => {
+                    let (pw, ph, _) = options.png_pixel_dimensions(1);
+                    format!("{pw} × {ph} px · {scale_ratio_str}")
+                }
+                _ => format!("{SVG_SHEET_W:.0} × {SVG_SHEET_H:.0} SVG · {scale_ratio_str}"),
+            };
+            let total = target_indices.len();
+            let mut sheets = Vec::with_capacity(total);
+            for (idx, &floor_idx) in target_indices.iter().enumerate() {
+                let floor = &project.floors[floor_idx];
+                let vp = ViewportTransform::fit_floor(
+                    project,
+                    floor,
+                    SVG_SINGLE_MARGIN,
+                    SVG_SINGLE_MARGIN,
+                    view_w,
+                    view_h,
+                    px_per_m,
+                    options.include_annotations,
+                    options.include_trace_below,
+                );
+                let title_block = options.include_title_block.then(|| {
+                    let stats = project.floor_stats(&floor.id);
+                    let (bar_m, bar_label) = choose_scale_bar(px_per_m, 180.0, settings.unit);
+                    let bar_px = (bar_m * px_per_m).min(180.0);
+                    ExportTitleBlockLayout {
+                        x: SVG_SINGLE_MARGIN,
+                        y: SVG_SINGLE_MARGIN + view_h,
+                        w: view_w,
+                        h: title_h,
+                        title: project.name.clone(),
+                        subtitle: floor.name.clone(),
+                        stats_line: format_floor_stats_line(stats, settings.unit),
+                        footer_meta: format!("Units: {} · Architect.io", settings.unit.label()),
+                        scale_caption: format!("SCALE {scale_ratio_str}"),
+                        bar_label,
+                        bar_units: bar_px,
+                        show_bar: bar_px >= 40.0,
+                        is_pdf_style: false,
+                    }
+                });
+                let sheet_label = if total > 1 {
+                    format!("File {} of {} — {}", idx + 1, total, floor.name)
+                } else {
+                    floor.name.clone()
+                };
+                sheets.push(ExportSheetLayout {
+                    sheet_label,
+                    spec_badge: spec_badge.clone(),
+                    sheet_w: SVG_SHEET_W,
+                    sheet_h: SVG_SHEET_H,
+                    scale_denom,
+                    outer_border: Some((
+                        SVG_SINGLE_MARGIN,
+                        SVG_SINGLE_MARGIN,
+                        view_w,
+                        view_h + title_h,
+                    )),
+                    panels: vec![ExportPanelLayout {
+                        floor_idx,
+                        floor_id: floor.id.clone(),
+                        floor_name: floor.name.clone(),
+                        view_x: vp.view_x,
+                        view_y: vp.view_y,
+                        view_w: vp.view_w,
+                        view_h: vp.view_h,
+                        world_scale: vp.scale,
+                        pan_x: vp.pan_x,
+                        pan_y: vp.pan_y,
+                        min_grid_cell: 14.0,
+                        is_pdf_style: false,
+                        header: None,
+                        panel_border: None,
+                    }],
+                    title_block,
+                });
+            }
+            Ok(sheets)
+        }
+    }
 }
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -413,11 +1535,32 @@ fn render_single_floor_svg(
         .floor_index(floor_id)
         .ok_or_else(|| "Active floor not found".to_string())?;
     let floor = &project.floors[floor_idx];
-    let margin = 28.0;
-    let title_h = if options.include_title_block { 66.0 } else { 0.0 };
+    let report = analyze_export_layout(project, floor_id, options);
+    if let Some(err) = report.validation_error {
+        return Err(err);
+    }
+    let scale_denom = report.resolved_scale_denom;
+    let shared_scale = SVG_PX_PER_M_AT_1_1 / scale_denom;
+
+    let margin = SVG_SINGLE_MARGIN;
+    let title_h = if options.include_title_block {
+        SVG_SINGLE_TITLE_H
+    } else {
+        0.0
+    };
     let view_w = SVG_SHEET_W - 2.0 * margin;
     let view_h = SVG_SHEET_H - 2.0 * margin - title_h;
-    let vp = ViewportTransform::fit_floor(project, floor, margin, margin, view_w, view_h, None);
+    let vp = ViewportTransform::fit_floor(
+        project,
+        floor,
+        margin,
+        margin,
+        view_w,
+        view_h,
+        shared_scale,
+        options.include_annotations,
+        options.include_trace_below,
+    );
 
     let mut out = String::with_capacity(16 * 1024);
     let _ = writeln!(
@@ -460,6 +1603,7 @@ fn render_single_floor_svg(
             &floor.name,
             &stats_line,
             vp.scale,
+            scale_denom,
             settings.unit,
         );
     }
@@ -479,21 +1623,17 @@ fn render_combined_svg(
     if n == 0 {
         return Err("Project has no floors to export".into());
     }
+    let first_id = &project.floors[0].id;
+    let report = analyze_export_layout(project, first_id, options);
+    if let Some(err) = report.validation_error {
+        return Err(err);
+    }
+    let scale_denom = report.resolved_scale_denom;
+    let shared_scale = SVG_PX_PER_M_AT_1_1 / scale_denom;
+
     let (cols, rows, cell_h) = combined_grid_layout(n);
     let (sheet_w, sheet_h) = combined_sheet_dimensions(n, options.include_title_block);
     let inner_h = cell_h - COMBINED_PANEL_HEADER_H;
-
-    // Compute ONE unified scale across all floors so relative sizes remain true across panels.
-    let mut max_w = 1.0_f64;
-    let mut max_h = 1.0_f64;
-    for fl in &project.floors {
-        let bb = floor_bbox_or_default(project, fl);
-        max_w = max_w.max(bb.w);
-        max_h = max_h.max(bb.h);
-    }
-    let pad = (COMBINED_CELL_W.min(inner_h) * 0.08).max(28.0);
-    let shared_scale = ((COMBINED_CELL_W - 2.0 * pad) / max_w)
-        .min((inner_h - 2.0 * pad) / max_h);
 
     let mut out = String::with_capacity(32 * 1024);
     let _ = writeln!(
@@ -522,7 +1662,9 @@ fn render_combined_svg(
             py + COMBINED_PANEL_HEADER_H,
             COMBINED_CELL_W,
             inner_h,
-            Some(shared_scale),
+            shared_scale,
+            options.include_annotations,
+            options.include_trace_below,
         );
         let _ = writeln!(
             out,
@@ -592,7 +1734,11 @@ fn render_combined_svg(
             pstats.total_occupied_presences,
             format_area(pstats.total_occupied_area, settings.unit)
         );
-        let subtitle = format!("All {} floors · Unified scale", pstats.floor_count);
+        let subtitle = format!(
+            "All {} floors · Unified scale ({})",
+            pstats.floor_count,
+            format_scale_ratio(scale_denom)
+        );
         let ty = sheet_h - COMBINED_MARGIN - COMBINED_TITLE_H;
         write_svg_title_block(
             &mut out,
@@ -604,6 +1750,7 @@ fn render_combined_svg(
             &subtitle,
             &total_line,
             shared_scale,
+            scale_denom,
             settings.unit,
         );
     }
@@ -641,10 +1788,12 @@ fn write_svg_title_block(
     subtitle: &str,
     stats_line: &str,
     scale_px_per_m: f64,
+    scale_denom: f64,
     unit: UnitSystem,
 ) {
     let (bar_m, bar_label) = choose_scale_bar(scale_px_per_m, 180.0, unit);
-    let bar_px = bar_m * scale_px_per_m;
+    let bar_px = (bar_m * scale_px_per_m).min(180.0);
+    let scale_caption = format!("SCALE {}", format_scale_ratio(scale_denom));
     let bar_x = x + w * 0.5 - bar_px * 0.5;
     let bar_y = y + 36.0;
 
@@ -653,29 +1802,48 @@ fn write_svg_title_block(
         r##"  <g id="title-block">
     <rect x="{x:.2}" y="{y:.2}" width="{w:.2}" height="{h:.2}" fill="#F2F0E8" stroke="#1B2530" stroke-width="1.3" />
     <text x="{lx:.2}" y="{ly1:.2}" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" fill="#1B2530">{title}</text>
-    <text x="{lx:.2}" y="{ly2:.2}" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#52616D">{subtitle}</text>
-    <rect x="{bx:.2}" y="{by:.2}" width="{bhw:.2}" height="6" fill="#1B2530" />
-    <rect x="{bx2:.2}" y="{by:.2}" width="{bhw:.2}" height="6" fill="#F7F6F1" stroke="#1B2530" stroke-width="1" />
-    <text x="{bx:.2}" y="{bt:.2}" text-anchor="start" font-family="Consolas, Courier New, monospace" font-size="10" fill="#52616D">0</text>
-    <text x="{bmid:.2}" y="{bt:.2}" text-anchor="middle" font-family="Consolas, Courier New, monospace" font-size="10" fill="#52616D">SCALE</text>
-    <text x="{bend:.2}" y="{bt:.2}" text-anchor="end" font-family="Consolas, Courier New, monospace" font-size="10" fill="#1B2530">{blbl}</text>
-    <text x="{rx:.2}" y="{ly1:.2}" text-anchor="end" font-family="Consolas, Courier New, monospace" font-size="12.5" fill="#1B2530">{stats}</text>
-    <text x="{rx:.2}" y="{ly2:.2}" text-anchor="end" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#52616D">Units: {unit_lbl} · Architect.io</text>
-  </g>"##,
+    <text x="{lx:.2}" y="{ly2:.2}" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#52616D">{subtitle}</text>"##,
         lx = x + 18.0,
         ly1 = y + 28.0,
         ly2 = y + 48.0,
-        rx = x + w - 18.0,
         title = xml_escape(title),
         subtitle = xml_escape(subtitle),
-        bx = bar_x,
-        by = bar_y,
-        bhw = bar_px * 0.5,
-        bx2 = bar_x + bar_px * 0.5,
-        bmid = bar_x + bar_px * 0.5,
-        bend = bar_x + bar_px,
-        bt = bar_y - 6.0,
-        blbl = xml_escape(&bar_label),
+    );
+    if bar_px >= 40.0 {
+        let _ = writeln!(
+            out,
+            r##"    <rect x="{bx:.2}" y="{by:.2}" width="{bhw:.2}" height="6" fill="#1B2530" />
+    <rect x="{bx2:.2}" y="{by:.2}" width="{bhw:.2}" height="6" fill="#F7F6F1" stroke="#1B2530" stroke-width="1" />
+    <text x="{bx:.2}" y="{bt:.2}" text-anchor="start" font-family="Consolas, Courier New, monospace" font-size="10" fill="#52616D">0</text>
+    <text x="{bmid:.2}" y="{bt:.2}" text-anchor="middle" font-family="Consolas, Courier New, monospace" font-size="10" fill="#52616D">{sc_lbl}</text>
+    <text x="{bend:.2}" y="{bt:.2}" text-anchor="end" font-family="Consolas, Courier New, monospace" font-size="10" fill="#1B2530">{blbl}</text>"##,
+            bx = bar_x,
+            by = bar_y,
+            bhw = bar_px * 0.5,
+            bx2 = bar_x + bar_px * 0.5,
+            bmid = bar_x + bar_px * 0.5,
+            bend = bar_x + bar_px,
+            bt = bar_y - 6.0,
+            sc_lbl = xml_escape(&scale_caption),
+            blbl = xml_escape(&bar_label),
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            r##"    <text x="{cx:.2}" y="{cy:.2}" text-anchor="middle" font-family="Consolas, Courier New, monospace" font-size="11" fill="#1B2530">{sc_lbl}</text>"##,
+            cx = x + w * 0.5,
+            cy = y + h * 0.55,
+            sc_lbl = xml_escape(&scale_caption),
+        );
+    }
+    let _ = writeln!(
+        out,
+        r##"    <text x="{rx:.2}" y="{ly1:.2}" text-anchor="end" font-family="Consolas, Courier New, monospace" font-size="12.5" fill="#1B2530">{stats}</text>
+    <text x="{rx:.2}" y="{ly2:.2}" text-anchor="end" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#52616D">Units: {unit_lbl} · Architect.io</text>
+  </g>"##,
+        ly1 = y + 28.0,
+        ly2 = y + 48.0,
+        rx = x + w - 18.0,
         stats = xml_escape(stats_line),
         unit_lbl = xml_escape(unit.label()),
     );
@@ -775,10 +1943,8 @@ fn write_svg_floor_viewport(
         };
         let show_label = settings.show_labels && fp.show_label;
         let show_dims = settings.show_dims && fp.show_dims && pr.role == PresenceRole::Occupied;
+        let show_area = settings.show_dims && fp.show_area && pr.role == PresenceRole::Occupied;
         let (cx, cy) = vp.w2s(fp.geometry.center());
-        let bb = fp.geometry.bbox();
-        let (_, top_y) = vp.w2s(Vec2::new(bb.x, bb.y));
-        let (_, bot_y) = vp.w2s(Vec2::new(bb.x, bb.max_y()));
 
         if pr.role == PresenceRole::OpenToBelow {
             if show_label {
@@ -791,7 +1957,9 @@ fn write_svg_floor_viewport(
             continue;
         }
 
-        if show_label || show_dims {
+        let dims_str = fp.geometry.dims_readout(settings.unit);
+        let has_dims = show_dims && !dims_str.is_empty();
+        if show_label || has_dims || show_area {
             let mut lines: Vec<(String, f64, &str, &str, &str)> = Vec::new();
             if show_label {
                 lines.push((
@@ -802,30 +1970,36 @@ fn write_svg_floor_viewport(
                     "#1B2530",
                 ));
             }
-            if show_dims {
+            if has_dims {
                 lines.push((
-                    fp.geometry.dims_readout(settings.unit),
-                    11.0,
-                    "Consolas, Courier New, monospace",
-                    "400",
-                    "#52616D",
-                ));
-                lines.push((
-                    format_area(fp.geometry.area(), settings.unit),
+                    dims_str,
                     11.0,
                     "Consolas, Courier New, monospace",
                     "400",
                     "#52616D",
                 ));
             }
+            if show_area {
+                let (area_weight, area_col) = if fp.area_lock && options.include_lock_badges {
+                    if is_drifted(fp) {
+                        ("700", "#9A6410")
+                    } else {
+                        ("700", "#2F6B4F")
+                    }
+                } else {
+                    ("400", "#52616D")
+                };
+                lines.push((
+                    format_area(fp.geometry.area(), settings.unit),
+                    11.0,
+                    "Consolas, Courier New, monospace",
+                    area_weight,
+                    area_col,
+                ));
+            }
             let line_h = 15.5;
             let total_h = lines.len() as f64 * line_h;
-            let anchor_y = if !show_label {
-                bot_y + total_h * 0.5 + 8.0
-            } else {
-                cy
-            };
-            let start_y = anchor_y - total_h * 0.5 + line_h * 0.5;
+            let start_y = cy - total_h * 0.5 + line_h * 0.5;
             for (idx, (content, sz, fam, weight, col)) in lines.into_iter().enumerate() {
                 let ly = start_y + idx as f64 * line_h;
                 let _ = writeln!(
@@ -835,35 +2009,204 @@ fn write_svg_floor_viewport(
                 );
             }
         }
+    }
+    let _ = writeln!(out, r#"    </g>"#);
 
-        // Optional editor lock chip (OFF by default on clean architectural exports)
-        if fp.area_lock && options.include_lock_badges {
-            let drifted = is_drifted(fp);
-            let txt = if drifted {
-                format!("LOCK {} · not exact", format_area(fp.geometry.area(), settings.unit))
-            } else {
-                format!("LOCK {}", format_area(fp.geometry.area(), settings.unit))
-            };
-            let cw = (txt.chars().count() as f64 * 6.8 + 14.0).max(88.0);
-            let ch = 19.0;
-            let chip_x = cx - cw * 0.5;
-            let chip_y = top_y - ch - 6.0;
-            let (bg, fg) = if drifted {
-                ("#F8EED8", "#9A6410")
-            } else {
-                ("#E4F0EA", "#2F6B4F")
-            };
+    // Per-floor markup annotations (lines/arrows, text, scribbles, highlighters, symbols)
+    if options.include_annotations && !floor.annotations.is_empty() {
+        let _ = writeln!(out, r#"    <g id="floor-annotations">"#);
+        for an in &floor.annotations {
+            write_svg_annotation(out, an, vp);
+        }
+        let _ = writeln!(out, r#"    </g>"#);
+    }
+
+    let _ = writeln!(out, r#"  </g>"#);
+}
+
+fn write_svg_arrow_end(
+    out: &mut String,
+    tip: (f64, f64),
+    from: (f64, f64),
+    end_style: ArrowEnd,
+    color: &str,
+    sw: f64,
+) {
+    if end_style == ArrowEnd::None {
+        return;
+    }
+    let dx = tip.0 - from.0;
+    let dy = tip.1 - from.1;
+    let len = dx.hypot(dy);
+    if len < 1e-4 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let px = -uy;
+    let py = ux;
+    let size = (sw * 4.2).clamp(8.5, 22.0);
+    match end_style {
+        ArrowEnd::None => {}
+        ArrowEnd::FilledArrow => {
+            let bx = tip.0 - ux * size;
+            let by = tip.1 - uy * size;
+            let hw = size * 0.45;
             let _ = writeln!(
                 out,
-                r#"      <rect x="{chip_x:.2}" y="{chip_y:.2}" width="{cw:.2}" height="{ch:.2}" rx="3" fill="{bg}" stroke="{fg}" stroke-width="1.1" />
-      <text x="{cx:.2}" y="{ty:.2}" text-anchor="middle" dominant-baseline="central" font-family="Consolas, Courier New, monospace" font-size="10.5" fill="{fg}">{}</text>"#,
-                xml_escape(&txt),
-                ty = chip_y + ch * 0.5
+                r#"      <polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="{color}" />"#,
+                tip.0,
+                tip.1,
+                bx + px * hw,
+                by + py * hw,
+                bx - px * hw,
+                by - py * hw,
+            );
+        }
+        ArrowEnd::OpenArrow => {
+            let bx = tip.0 - ux * size;
+            let by = tip.1 - uy * size;
+            let hw = size * 0.48;
+            let _ = writeln!(
+                out,
+                r#"      <polyline points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="none" stroke="{color}" stroke-width="{sw:.2}" stroke-linecap="round" stroke-linejoin="round" />"#,
+                bx + px * hw,
+                by + py * hw,
+                tip.0,
+                tip.1,
+                bx - px * hw,
+                by - py * hw,
+            );
+        }
+        ArrowEnd::Dot => {
+            let r = (sw * 1.9).clamp(3.5, 9.0);
+            let _ = writeln!(
+                out,
+                r#"      <circle cx="{:.2}" cy="{:.2}" r="{r:.2}" fill="{color}" />"#,
+                tip.0, tip.1
+            );
+        }
+        ArrowEnd::Tick => {
+            let half = size * 0.55;
+            let _ = writeln!(
+                out,
+                r#"      <line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{color}" stroke-width="{sw:.2}" stroke-linecap="round" />"#,
+                tip.0 + px * half,
+                tip.1 + py * half,
+                tip.0 - px * half,
+                tip.1 - py * half,
             );
         }
     }
-    let _ = writeln!(out, r#"    </g>"#);
-    let _ = writeln!(out, r#"  </g>"#);
+}
+
+fn write_svg_annotation(out: &mut String, an: &Annotation, vp: &ViewportTransform) {
+    let col = &an.color;
+    let sw = an.stroke_width;
+    match &an.kind {
+        AnnotationKind::Line {
+            start,
+            end,
+            start_arrow,
+            end_arrow,
+            dashed,
+        } => {
+            let p0 = vp.w2s(*start);
+            let p1 = vp.w2s(*end);
+            let dash = if *dashed {
+                r#" stroke-dasharray="7,4.5""#
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                r#"      <line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{col}" stroke-width="{sw:.2}" stroke-linecap="round"{dash} />"#,
+                p0.0, p0.1, p1.0, p1.1
+            );
+            write_svg_arrow_end(out, p0, p1, *start_arrow, col, sw);
+            write_svg_arrow_end(out, p1, p0, *end_arrow, col, sw);
+        }
+        AnnotationKind::Text {
+            pos,
+            content,
+            font_size,
+            bold,
+        } => {
+            let (sx, sy) = vp.w2s(*pos);
+            let weight = if *bold { "700" } else { "500" };
+            let _ = writeln!(
+                out,
+                r#"      <text x="{sx:.2}" y="{sy:.2}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI, Arial, sans-serif" font-size="{font_size:.1}" font-weight="{weight}" fill="{col}">{}</text>"#,
+                xml_escape(content)
+            );
+        }
+        AnnotationKind::Scribble { pts, highlighter } => {
+            if pts.len() < 2 {
+                return;
+            }
+            let mut s = String::new();
+            for (i, p) in pts.iter().enumerate() {
+                let (sx, sy) = vp.w2s(*p);
+                if i > 0 {
+                    s.push(' ');
+                }
+                let _ = write!(s, "{sx:.2},{sy:.2}");
+            }
+            let opacity = if *highlighter { "0.38" } else { "1.0" };
+            let _ = writeln!(
+                out,
+                r#"      <polyline points="{s}" fill="none" stroke="{col}" stroke-width="{sw:.2}" stroke-opacity="{opacity}" stroke-linecap="round" stroke-linejoin="round" />"#
+            );
+        }
+        AnnotationKind::Symbol {
+            symbol,
+            cx,
+            cy,
+            w,
+            h,
+            rotation,
+            filled,
+        } => {
+            let prims = symbol_primitives(*symbol, *cx, *cy, *w, *h, *rotation);
+            for prim in prims {
+                match prim {
+                    SymbolPrimitive::Polygon { pts, always_filled } => {
+                        let mut s = String::new();
+                        for (i, p) in pts.iter().enumerate() {
+                            let (sx, sy) = vp.w2s(*p);
+                            if i > 0 {
+                                s.push(' ');
+                            }
+                            let _ = write!(s, "{sx:.2},{sy:.2}");
+                        }
+                        let fill_attr = if always_filled || *filled {
+                            col.as_str()
+                        } else {
+                            "none"
+                        };
+                        let _ = writeln!(
+                            out,
+                            r#"      <polygon points="{s}" fill="{fill_attr}" stroke="{col}" stroke-width="{sw:.2}" stroke-linejoin="round" />"#
+                        );
+                    }
+                    SymbolPrimitive::Polyline { pts } => {
+                        let mut s = String::new();
+                        for (i, p) in pts.iter().enumerate() {
+                            let (sx, sy) = vp.w2s(*p);
+                            if i > 0 {
+                                s.push(' ');
+                            }
+                            let _ = write!(s, "{sx:.2},{sy:.2}");
+                        }
+                        let _ = writeln!(
+                            out,
+                            r#"      <polyline points="{s}" fill="none" stroke="{col}" stroke-width="{sw:.2}" stroke-linecap="round" stroke-linejoin="round" />"#
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn write_svg_shape(
@@ -878,9 +2221,15 @@ fn write_svg_shape(
     let dash_attr = dash
         .map(|d| format!(r#" stroke-dasharray="{d}""#))
         .unwrap_or_default();
-    match *geom {
-        ShapeGeometry::Rect { x, y, w, h } => {
-            let (sx, sy) = vp.w2s(Vec2::new(x, y));
+    match geom {
+        ShapeGeometry::Rect {
+            x,
+            y,
+            w,
+            h,
+            rotation,
+        } if rotation.abs() <= 1e-12 => {
+            let (sx, sy) = vp.w2s(Vec2::new(*x, *y));
             let sw = w * vp.scale;
             let sh = h * vp.scale;
             let _ = writeln!(
@@ -889,14 +2238,14 @@ fn write_svg_shape(
             );
         }
         ShapeGeometry::Circle { cx, cy, r } => {
-            let (sx, sy) = vp.w2s(Vec2::new(cx, cy));
+            let (sx, sy) = vp.w2s(Vec2::new(*cx, *cy));
             let sr = r * vp.scale;
             let _ = writeln!(
                 out,
                 r#"      <circle cx="{sx:.2}" cy="{sy:.2}" r="{sr:.2}" fill="{fill}" stroke="{stroke}" stroke-width="{stroke_w:.2}"{dash_attr} />"#
             );
         }
-        ShapeGeometry::Tri { .. } | ShapeGeometry::L { .. } => {
+        _ => {
             if let Some(pts) = geom.outline_polygon() {
                 let mut poly = String::new();
                 for (i, p) in pts.iter().enumerate() {
@@ -997,7 +2346,16 @@ pub fn render_pdf(
         return Err("Project has no floors to export".into());
     }
 
-    let mut objects: Vec<Vec<u8>> = Vec::with_capacity(5 + target_floors.len() * 2);
+    let (page_w, page_h) = options.page_size.dimensions_pt()?;
+    let report = analyze_export_layout(project, active_floor_id, options);
+    if let Some(err) = report.validation_error {
+        return Err(err);
+    }
+    let scale_denom = report.resolved_scale_denom;
+    let metrics = pdf_page_metrics(page_w, page_h, options.include_title_block);
+    let sheet_summary = options.page_size.summary_label();
+
+    let mut objects: Vec<Vec<u8>> = Vec::with_capacity(7 + target_floors.len() * 2);
     let page_count = target_floors.len();
 
     let mut kids_refs = String::new();
@@ -1005,7 +2363,7 @@ pub fn render_pdf(
         if i > 0 {
             kids_refs.push(' ');
         }
-        let _ = write!(kids_refs, "{} 0 R", 6 + i * 2);
+        let _ = write!(kids_refs, "{} 0 R", 8 + i * 2);
     }
 
     objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
@@ -1023,6 +2381,11 @@ pub fn render_pdf(
     objects.push(
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>".to_vec(),
     );
+    objects.push(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    objects.push(b"<< /Type /ExtGState /ca 0.36 /CA 0.36 >>".to_vec());
 
     for (sheet_idx, &floor_idx) in target_floors.iter().enumerate() {
         let floor = &project.floors[floor_idx];
@@ -1031,14 +2394,17 @@ pub fn render_pdf(
             floor,
             sheet_idx + 1,
             page_count,
+            metrics,
+            scale_denom,
+            &sheet_summary,
             settings,
             options,
         );
-        let content_obj_id = 7 + sheet_idx * 2;
+        let content_obj_id = 9 + sheet_idx * 2;
 
         let page_dict = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PDF_PAGE_W:.2} {PDF_PAGE_H:.2}] \
-             /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> \
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.2} {page_h:.2}] \
+             /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> /ExtGState << /GS1 7 0 R >> >> \
              /Contents {content_obj_id} 0 R >>"
         );
         objects.push(page_dict.into_bytes());
@@ -1085,30 +2451,49 @@ fn pdf_rgb_from_hex(hex: &str) -> (f64, f64, f64) {
     (f64::from(r) / 255.0, f64::from(g) / 255.0, f64::from(b) / 255.0)
 }
 
-fn py(top_y: f64) -> f64 {
-    PDF_PAGE_H - top_y
+fn pdf_y(page_h: f64, top_y: f64) -> f64 {
+    page_h - top_y
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_pdf_page_stream(
     project: &Project,
     floor: &Floor,
     sheet_num: usize,
     sheet_total: usize,
+    metrics: PdfPageMetrics,
+    scale_denom: f64,
+    sheet_summary: &str,
     settings: &AppSettings,
     options: &ExportOptions,
 ) -> Vec<u8> {
-    let margin = 22.0;
-    let title_h = if options.include_title_block { 48.0 } else { 0.0 };
-    let view_w = PDF_PAGE_W - 2.0 * margin;
-    let view_h = PDF_PAGE_H - 2.0 * margin - title_h;
-    let vp = ViewportTransform::fit_floor(project, floor, margin, margin, view_w, view_h, None);
+    let page_w = metrics.page_w;
+    let page_h = metrics.page_h;
+    let margin = metrics.margin;
+    let title_h = metrics.title_h;
+    let view_w = metrics.view_w;
+    let view_h = metrics.view_h;
+    let py = |top_y: f64| pdf_y(page_h, top_y);
+
+    let pt_per_m = PDF_PT_PER_M_AT_1_1 / scale_denom;
+    let vp = ViewportTransform::fit_floor(
+        project,
+        floor,
+        margin,
+        margin,
+        view_w,
+        view_h,
+        pt_per_m,
+        options.include_annotations,
+        options.include_trace_below,
+    );
 
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
 
     // 1. Warm drafting paper page background
     let (pr, pg, pb) = pdf_rgb_from_hex("#F7F6F1");
     buf.extend_from_slice(
-        format!("{pr:.4} {pg:.4} {pb:.4} rg 0 0 {PDF_PAGE_W:.2} {PDF_PAGE_H:.2} re f\n").as_bytes(),
+        format!("{pr:.4} {pg:.4} {pb:.4} rg 0 0 {page_w:.2} {page_h:.2} re f\n").as_bytes(),
     );
 
     // 2. Clipped drafting viewport
@@ -1133,7 +2518,7 @@ fn build_pdf_page_stream(
         let ix1 = (br.x / step).ceil() as i64 + 1;
         let iy0 = (tl.y / step).floor() as i64 - 1;
         let iy1 = (br.y / step).ceil() as i64 + 1;
-        if (ix1 - ix0) <= 500 && (iy1 - iy0) <= 500 {
+        if (ix1 - ix0) <= 1500 && (iy1 - iy0) <= 1500 {
             let (mir, mig, mib) = pdf_rgb_from_hex("#E6E3DA");
             let (mar, mag, mab) = pdf_rgb_from_hex("#D0CBC0");
             for ix in ix0..=ix1 {
@@ -1179,7 +2564,7 @@ fn build_pdf_page_stream(
         buf.extend_from_slice(b"q\n0.72 0.73 0.75 RG 0.72 0.73 0.75 rg 0.75 w [3 3] 0 d\n");
         for pr in &below.rooms {
             if let Some(fp) = project.footprint(&pr.fp_id) {
-                write_pdf_shape(&mut buf, &fp.geometry, &vp, false, true);
+                write_pdf_shape(&mut buf, &fp.geometry, &vp, page_h, false, true);
                 let (cx, cy) = vp.w2s(fp.geometry.center());
                 write_pdf_text_centered(&mut buf, "F1", 8.0, cx, py(cy) - 2.5, &fp.label);
             }
@@ -1202,14 +2587,14 @@ fn build_pdf_page_stream(
                     format!("q\n{fr:.4} {fg:.4} {fb:.4} rg {ir:.4} {ig:.4} {ib:.4} RG 1.1 w [] 0 d\n")
                         .as_bytes(),
                 );
-                write_pdf_shape(&mut buf, &fp.geometry, &vp, true, true);
+                write_pdf_shape(&mut buf, &fp.geometry, &vp, page_h, true, true);
                 buf.extend_from_slice(b"Q\n");
             }
             PresenceRole::OpenToBelow => {
                 buf.extend_from_slice(
                     format!("q\n{ir:.4} {ig:.4} {ib:.4} RG 1.05 w [5 3.5] 0 d\n").as_bytes(),
                 );
-                write_pdf_shape(&mut buf, &fp.geometry, &vp, false, true);
+                write_pdf_shape(&mut buf, &fp.geometry, &vp, page_h, false, true);
                 buf.extend_from_slice(b"Q\n");
             }
         }
@@ -1222,10 +2607,8 @@ fn build_pdf_page_stream(
         };
         let show_label = settings.show_labels && fp.show_label;
         let show_dims = settings.show_dims && fp.show_dims && pr.role == PresenceRole::Occupied;
+        let show_area = settings.show_dims && fp.show_area && pr.role == PresenceRole::Occupied;
         let (cx, cy) = vp.w2s(fp.geometry.center());
-        let bb = fp.geometry.bbox();
-        let (_, top_y) = vp.w2s(Vec2::new(bb.x, bb.y));
-        let (_, bot_y) = vp.w2s(Vec2::new(bb.x, bb.max_y()));
 
         if pr.role == PresenceRole::OpenToBelow {
             if show_label {
@@ -1242,7 +2625,9 @@ fn build_pdf_page_stream(
             continue;
         }
 
-        if show_label || show_dims {
+        let dims_str = fp.geometry.dims_readout(settings.unit);
+        let has_dims = show_dims && !dims_str.is_empty();
+        if show_label || has_dims || show_area {
             struct PdfLine {
                 content: String,
                 font: &'static str,
@@ -1258,28 +2643,34 @@ fn build_pdf_page_stream(
                     rgb: (ir, ig, ib),
                 });
             }
-            if show_dims {
+            if has_dims {
                 lines.push(PdfLine {
-                    content: fp.geometry.dims_readout(settings.unit),
-                    font: "F3",
-                    size: 7.8,
-                    rgb: (mr, mg, mb),
-                });
-                lines.push(PdfLine {
-                    content: format_area(fp.geometry.area(), settings.unit),
+                    content: dims_str,
                     font: "F3",
                     size: 7.8,
                     rgb: (mr, mg, mb),
                 });
             }
+            if show_area {
+                let (area_font, area_rgb) = if fp.area_lock && options.include_lock_badges {
+                    if is_drifted(fp) {
+                        ("F4", pdf_rgb_from_hex("#9A6410"))
+                    } else {
+                        ("F4", pdf_rgb_from_hex("#2F6B4F"))
+                    }
+                } else {
+                    ("F3", (mr, mg, mb))
+                };
+                lines.push(PdfLine {
+                    content: format_area(fp.geometry.area(), settings.unit),
+                    font: area_font,
+                    size: 7.8,
+                    rgb: area_rgb,
+                });
+            }
             let line_h = 11.0;
             let total_h = lines.len() as f64 * line_h;
-            let anchor_y = if !show_label {
-                bot_y + total_h * 0.5 + 6.0
-            } else {
-                cy
-            };
-            let start_y = anchor_y - total_h * 0.5 + line_h * 0.5;
+            let start_y = cy - total_h * 0.5 + line_h * 0.5;
             for (idx, line) in lines.into_iter().enumerate() {
                 let ly = start_y + idx as f64 * line_h;
                 let (cr, cg, cb) = line.rgb;
@@ -1294,37 +2685,12 @@ fn build_pdf_page_stream(
                 );
             }
         }
+    }
 
-        // Optional editor lock chip (OFF by default on clean exports)
-        if fp.area_lock && options.include_lock_badges {
-            let drifted = is_drifted(fp);
-            let txt = if drifted {
-                format!("LOCK {} - not exact", format_area(fp.geometry.area(), settings.unit))
-            } else {
-                format!("LOCK {}", format_area(fp.geometry.area(), settings.unit))
-            };
-            let cw = (estimate_text_width(&txt, "F3", 7.2) + 10.0).max(60.0);
-            let ch = 13.5;
-            let chip_x = cx - cw * 0.5;
-            let chip_top = top_y - ch - 4.5;
-            let (bg_hex, fg_hex) = if drifted {
-                ("#F8EED8", "#9A6410")
-            } else {
-                ("#E4F0EA", "#2F6B4F")
-            };
-            let (br, bg, bb_c) = pdf_rgb_from_hex(bg_hex);
-            let (fr, fg, fb) = pdf_rgb_from_hex(fg_hex);
-            buf.extend_from_slice(
-                format!(
-                    "q\n{br:.4} {bg:.4} {bb_c:.4} rg {fr:.4} {fg:.4} {fb:.4} RG 0.8 w \
-                     {chip_x:.2} {cy_bot:.2} {cw:.2} {ch:.2} re B\n\
-                     {fr:.4} {fg:.4} {fb:.4} rg\n",
-                    cy_bot = py(chip_top + ch)
-                )
-                .as_bytes(),
-            );
-            write_pdf_text_centered(&mut buf, "F3", 7.2, cx, py(chip_top + ch * 0.5) - 2.3, &txt);
-            buf.extend_from_slice(b"Q\n");
+    // 6b. Per-floor markup annotations
+    if options.include_annotations {
+        for an in &floor.annotations {
+            write_pdf_annotation(&mut buf, an, &vp, page_h);
         }
     }
 
@@ -1341,7 +2707,7 @@ fn build_pdf_page_stream(
         .as_bytes(),
     );
 
-    // 8. Architectural Title Block + Graphic Scale Bar + Metric Ratio
+    // 8. Architectural Title Block + Graphic Scale Bar + Exact Scale Ratio
     if options.include_title_block {
         let ty = margin + view_h;
         let (tbr, tbg, tbb) = pdf_rgb_from_hex("#F2F0E8");
@@ -1354,8 +2720,10 @@ fn build_pdf_page_stream(
             .as_bytes(),
         );
 
-        let lx = margin + 14.0;
-        let rx = margin + view_w - 14.0;
+        let lx = margin + 12.0;
+        let rx = margin + view_w - 12.0;
+        let row1_y = ty + title_h * 0.42;
+        let row2_y = ty + title_h * 0.74;
         let sheet_label = if sheet_total > 1 {
             format!("{}  (Sheet {sheet_num} of {sheet_total})", floor.name)
         } else {
@@ -1363,62 +2731,276 @@ fn build_pdf_page_stream(
         };
 
         buf.extend_from_slice(format!("{ir:.4} {ig:.4} {ib:.4} rg\n").as_bytes());
-        write_pdf_text_left(&mut buf, "F2", 12.0, lx, py(ty + 20.0), &project.name);
+        write_pdf_text_left(&mut buf, "F2", 11.5, lx, py(row1_y), &project.name);
         buf.extend_from_slice(format!("{mr:.4} {mg:.4} {mb:.4} rg\n").as_bytes());
-        write_pdf_text_left(&mut buf, "F1", 8.8, lx, py(ty + 35.0), &sheet_label);
+        write_pdf_text_left(&mut buf, "F1", 8.5, lx, py(row2_y), &sheet_label);
 
-        let (bar_m, bar_lbl) = choose_scale_bar(vp.scale, 130.0, settings.unit);
-        let bar_pt = bar_m * vp.scale;
+        let max_bar_pt = (view_w * 0.24).clamp(40.0, 140.0);
+        let (bar_m, bar_lbl) = choose_scale_bar(vp.scale, max_bar_pt, settings.unit);
+        let bar_pt = (bar_m * vp.scale).min(max_bar_pt);
         let bar_x = margin + view_w * 0.5 - bar_pt * 0.5;
-        let bar_top = ty + 25.0;
-        let ratio = ((1.0 / METERS_PER_PT) / vp.scale).round().max(1.0) as u64;
-        let scale_caption = format!("SCALE 1:{ratio}");
+        let bar_top = ty + title_h * 0.52;
+        let scale_caption = format!("SCALE {}", format_scale_ratio(scale_denom));
 
-        buf.extend_from_slice(
-            format!(
-                "{ir:.4} {ig:.4} {ib:.4} rg {bar_x:.2} {yb:.2} {bw:.2} 4.5 re f\n\
-                 {pr:.4} {pg:.4} {pb:.4} rg {ir:.4} {ig:.4} {ib:.4} RG 0.7 w \
-                 {bx2:.2} {yb:.2} {bw:.2} 4.5 re B\n",
-                yb = py(bar_top + 4.5),
-                bw = bar_pt * 0.5,
-                bx2 = bar_x + bar_pt * 0.5
-            )
-            .as_bytes(),
-        );
-        buf.extend_from_slice(format!("{mr:.4} {mg:.4} {mb:.4} rg\n").as_bytes());
-        write_pdf_text_left(&mut buf, "F3", 7.2, bar_x, py(bar_top - 4.0), "0");
-        write_pdf_text_centered(
-            &mut buf,
-            "F3",
-            7.2,
-            bar_x + bar_pt * 0.5,
-            py(bar_top - 4.0),
-            &scale_caption,
-        );
-        buf.extend_from_slice(format!("{ir:.4} {ig:.4} {ib:.4} rg\n").as_bytes());
-        write_pdf_text_right(&mut buf, "F3", 7.2, bar_x + bar_pt, py(bar_top - 4.0), &bar_lbl);
+        if view_w >= 380.0 && bar_pt >= 34.0 {
+            buf.extend_from_slice(
+                format!(
+                    "{ir:.4} {ig:.4} {ib:.4} rg {bar_x:.2} {yb:.2} {bw:.2} 4.5 re f\n\
+                     {pr:.4} {pg:.4} {pb:.4} rg {ir:.4} {ig:.4} {ib:.4} RG 0.7 w \
+                     {bx2:.2} {yb:.2} {bw:.2} 4.5 re B\n",
+                    yb = py(bar_top + 4.5),
+                    bw = bar_pt * 0.5,
+                    bx2 = bar_x + bar_pt * 0.5
+                )
+                .as_bytes(),
+            );
+            buf.extend_from_slice(format!("{mr:.4} {mg:.4} {mb:.4} rg\n").as_bytes());
+            write_pdf_text_left(&mut buf, "F3", 7.2, bar_x, py(bar_top - 4.0), "0");
+            write_pdf_text_centered(
+                &mut buf,
+                "F3",
+                7.2,
+                bar_x + bar_pt * 0.5,
+                py(bar_top - 4.0),
+                &scale_caption,
+            );
+            buf.extend_from_slice(format!("{ir:.4} {ig:.4} {ib:.4} rg\n").as_bytes());
+            write_pdf_text_right(&mut buf, "F3", 7.2, bar_x + bar_pt, py(bar_top - 4.0), &bar_lbl);
+        } else {
+            buf.extend_from_slice(format!("{ir:.4} {ig:.4} {ib:.4} rg\n").as_bytes());
+            write_pdf_text_centered(
+                &mut buf,
+                "F3",
+                7.8,
+                margin + view_w * 0.5,
+                py(ty + title_h * 0.58),
+                &scale_caption,
+            );
+        }
 
         let stats = project.floor_stats(&floor.id);
         let stats_line = format_floor_stats_line(stats, settings.unit);
-        let footer_meta = format!("Units: {} · Architect.io", settings.unit.label());
+        let footer_meta = format!("{sheet_summary} · Units: {} · Architect.io", settings.unit.label());
 
         buf.extend_from_slice(format!("{ir:.4} {ig:.4} {ib:.4} rg\n").as_bytes());
-        write_pdf_text_right(&mut buf, "F3", 9.0, rx, py(ty + 20.0), &stats_line);
+        write_pdf_text_right(&mut buf, "F3", 8.8, rx, py(row1_y), &stats_line);
         buf.extend_from_slice(format!("{mr:.4} {mg:.4} {mb:.4} rg\n").as_bytes());
-        write_pdf_text_right(&mut buf, "F1", 8.0, rx, py(ty + 35.0), &footer_meta);
+        write_pdf_text_right(&mut buf, "F1", 7.8, rx, py(row2_y), &footer_meta);
     }
 
     let _ = format_length;
     buf
 }
 
+fn write_pdf_arrow_end(
+    buf: &mut Vec<u8>,
+    tip: (f64, f64),
+    from: (f64, f64),
+    page_h: f64,
+    end_style: ArrowEnd,
+    sw: f64,
+) {
+    let py = |top_y: f64| pdf_y(page_h, top_y);
+    if end_style == ArrowEnd::None {
+        return;
+    }
+    let dx = tip.0 - from.0;
+    let dy = tip.1 - from.1;
+    let len = dx.hypot(dy);
+    if len < 1e-4 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let px = -uy;
+    let py_v = ux;
+    let size = (sw * 4.0).clamp(6.0, 16.0);
+    match end_style {
+        ArrowEnd::None => {}
+        ArrowEnd::FilledArrow => {
+            let bx = tip.0 - ux * size;
+            let by = tip.1 - uy * size;
+            let hw = size * 0.45;
+            buf.extend_from_slice(
+                format!(
+                    "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l h f\n",
+                    tip.0,
+                    py(tip.1),
+                    bx + px * hw,
+                    py(by + py_v * hw),
+                    bx - px * hw,
+                    py(by - py_v * hw),
+                )
+                .as_bytes(),
+            );
+        }
+        ArrowEnd::OpenArrow => {
+            let bx = tip.0 - ux * size;
+            let by = tip.1 - uy * size;
+            let hw = size * 0.48;
+            buf.extend_from_slice(
+                format!(
+                    "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S\n",
+                    bx + px * hw,
+                    py(by + py_v * hw),
+                    tip.0,
+                    py(tip.1),
+                    bx - px * hw,
+                    py(by - py_v * hw),
+                )
+                .as_bytes(),
+            );
+        }
+        ArrowEnd::Dot => {
+            let r = (sw * 1.7).clamp(2.5, 7.0);
+            let sy = py(tip.1);
+            let k = r * 0.552_284_749_830_793_6;
+            buf.extend_from_slice(
+                format!(
+                    "{x0:.2} {sy:.2} m {x0:.2} {yk1:.2} {xk1:.2} {yt:.2} {cx:.2} {yt:.2} c \
+                     {xk2:.2} {yt:.2} {xl:.2} {yk1:.2} {xl:.2} {sy:.2} c \
+                     {xl:.2} {yk2:.2} {xk2:.2} {yb:.2} {cx:.2} {yb:.2} c \
+                     {xk1:.2} {yb:.2} {x0:.2} {yk2:.2} {x0:.2} {sy:.2} c h f\n",
+                    cx = tip.0,
+                    x0 = tip.0 + r,
+                    xl = tip.0 - r,
+                    yt = sy + r,
+                    yb = sy - r,
+                    xk1 = tip.0 + k,
+                    xk2 = tip.0 - k,
+                    yk1 = sy + k,
+                    yk2 = sy - k,
+                )
+                .as_bytes(),
+            );
+        }
+        ArrowEnd::Tick => {
+            let half = size * 0.55;
+            buf.extend_from_slice(
+                format!(
+                    "{:.2} {:.2} m {:.2} {:.2} l S\n",
+                    tip.0 + px * half,
+                    py(tip.1 + py_v * half),
+                    tip.0 - px * half,
+                    py(tip.1 - py_v * half),
+                )
+                .as_bytes(),
+            );
+        }
+    }
+}
+
+fn write_pdf_annotation(buf: &mut Vec<u8>, an: &Annotation, vp: &ViewportTransform, page_h: f64) {
+    let py = |top_y: f64| pdf_y(page_h, top_y);
+    let (r, g, b) = pdf_rgb_from_hex(&an.color);
+    let sw = (an.stroke_width * 0.72).max(0.6);
+    buf.extend_from_slice(
+        format!("q\n1 J 1 j {r:.4} {g:.4} {b:.4} RG {r:.4} {g:.4} {b:.4} rg {sw:.2} w\n")
+            .as_bytes(),
+    );
+    match &an.kind {
+        AnnotationKind::Line {
+            start,
+            end,
+            start_arrow,
+            end_arrow,
+            dashed,
+        } => {
+            let p0 = vp.w2s(*start);
+            let p1 = vp.w2s(*end);
+            if *dashed {
+                buf.extend_from_slice(b"[5 3.5] 0 d\n");
+            }
+            buf.extend_from_slice(
+                format!("{:.2} {:.2} m {:.2} {:.2} l S\n", p0.0, py(p0.1), p1.0, py(p1.1))
+                    .as_bytes(),
+            );
+            if *dashed {
+                buf.extend_from_slice(b"[] 0 d\n");
+            }
+            write_pdf_arrow_end(buf, p0, p1, page_h, *start_arrow, sw);
+            write_pdf_arrow_end(buf, p1, p0, page_h, *end_arrow, sw);
+        }
+        AnnotationKind::Text {
+            pos,
+            content,
+            font_size,
+            bold,
+        } => {
+            let (sx, sy) = vp.w2s(*pos);
+            let sz = (*font_size * 0.72).clamp(6.0, 48.0);
+            let font = if *bold { "F2" } else { "F1" };
+            write_pdf_text_centered(buf, font, sz, sx, py(sy) - sz * 0.32, content);
+        }
+        AnnotationKind::Scribble { pts, highlighter } => {
+            if pts.len() >= 2 {
+                if *highlighter {
+                    buf.extend_from_slice(b"/GS1 gs\n");
+                }
+                let (fx, fy) = vp.w2s(pts[0]);
+                buf.extend_from_slice(format!("{fx:.2} {:.2} m\n", py(fy)).as_bytes());
+                for p in &pts[1..] {
+                    let (sx, sy) = vp.w2s(*p);
+                    buf.extend_from_slice(format!("{sx:.2} {:.2} l\n", py(sy)).as_bytes());
+                }
+                buf.extend_from_slice(b"S\n");
+            }
+        }
+        AnnotationKind::Symbol {
+            symbol,
+            cx,
+            cy,
+            w,
+            h,
+            rotation,
+            filled,
+        } => {
+            let prims = symbol_primitives(*symbol, *cx, *cy, *w, *h, *rotation);
+            for prim in prims {
+                match prim {
+                    SymbolPrimitive::Polygon { pts, always_filled } => {
+                        if let Some(&first) = pts.first() {
+                            let (fx, fy) = vp.w2s(first);
+                            buf.extend_from_slice(format!("{fx:.2} {:.2} m\n", py(fy)).as_bytes());
+                            for p in &pts[1..] {
+                                let (sx, sy) = vp.w2s(*p);
+                                buf.extend_from_slice(
+                                    format!("{sx:.2} {:.2} l\n", py(sy)).as_bytes(),
+                                );
+                            }
+                            let op = if always_filled || *filled { "B" } else { "S" };
+                            buf.extend_from_slice(format!("h {op}\n").as_bytes());
+                        }
+                    }
+                    SymbolPrimitive::Polyline { pts } => {
+                        if let Some(&first) = pts.first() {
+                            let (fx, fy) = vp.w2s(first);
+                            buf.extend_from_slice(format!("{fx:.2} {:.2} m\n", py(fy)).as_bytes());
+                            for p in &pts[1..] {
+                                let (sx, sy) = vp.w2s(*p);
+                                buf.extend_from_slice(
+                                    format!("{sx:.2} {:.2} l\n", py(sy)).as_bytes(),
+                                );
+                            }
+                            buf.extend_from_slice(b"S\n");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    buf.extend_from_slice(b"Q\n");
+}
+
 fn write_pdf_shape(
     buf: &mut Vec<u8>,
     geom: &ShapeGeometry,
     vp: &ViewportTransform,
+    page_h: f64,
     fill: bool,
     stroke: bool,
 ) {
+    let py = |top_y: f64| pdf_y(page_h, top_y);
     let op = match (fill, stroke) {
         (true, true) => "B",
         (true, false) => "f",
@@ -1426,9 +3008,15 @@ fn write_pdf_shape(
         (false, false) => "n",
     };
 
-    match *geom {
-        ShapeGeometry::Rect { x, y, w, h } => {
-            let (sx, sy) = vp.w2s(Vec2::new(x, y));
+    match geom {
+        ShapeGeometry::Rect {
+            x,
+            y,
+            w,
+            h,
+            rotation,
+        } if rotation.abs() <= 1e-12 => {
+            let (sx, sy) = vp.w2s(Vec2::new(*x, *y));
             let sw = w * vp.scale;
             let sh = h * vp.scale;
             buf.extend_from_slice(
@@ -1436,7 +3024,7 @@ fn write_pdf_shape(
             );
         }
         ShapeGeometry::Circle { cx, cy, r } => {
-            let (sx, sy_top) = vp.w2s(Vec2::new(cx, cy));
+            let (sx, sy_top) = vp.w2s(Vec2::new(*cx, *cy));
             let sy = py(sy_top);
             let sr = r * vp.scale;
             let k = sr * 0.552_284_749_830_793_6;
@@ -1460,7 +3048,7 @@ fn write_pdf_shape(
                 .as_bytes(),
             );
         }
-        ShapeGeometry::Tri { .. } | ShapeGeometry::L { .. } => {
+        _ => {
             if let Some(pts) = geom.outline_polygon()
                 && let Some(first) = pts.first()
             {

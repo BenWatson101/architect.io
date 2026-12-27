@@ -148,6 +148,21 @@ impl SnapContext {
         std::mem::take(&mut self.hits)
     }
 
+    /// Add extra vertex candidates (e.g. already-placed vertices of an in-progress Free-Draw
+    /// sketch or non-dragged vertices of a polygon being edited) so users can snap to them too.
+    pub fn add_extra_points(&mut self, pts: &[Vec2]) {
+        if !self.enabled {
+            return;
+        }
+        for &pt in pts {
+            self.candidates.push(CandidatePoint {
+                pos: pt,
+                kind: SnapKind::Vertex,
+                priority: 0,
+            });
+        }
+    }
+
     fn nearest_grid_scalar(&self, val: f64) -> Option<f64> {
         let step = self.grid_step?;
         let snapped = (val / step).round() * step;

@@ -11,9 +11,10 @@ use crate::theme::{self, hex_to_color};
 use architect_core::color::{
     contrast_against_ink, is_low_contrast_against_ink, PRESET_SWATCHES,
 };
-use architect_core::editor::{EditorState, LayerAction};
+use architect_core::editor::{EditorState, LayerAction, Tool};
 use architect_core::model::{
-    AppSettings, FillSource, Footprint, PresenceRole, ShapeGeometry, ShapeKind,
+    Annotation, AnnotationKind, AppSettings, ArrowEnd, FillSource, Footprint, PresenceRole,
+    ShapeGeometry, ShapeKind, SymbolKind, ANNOTATION_SWATCHES,
 };
 use architect_core::units::{format_area, format_area_input, format_length_input};
 use iced::alignment;
@@ -60,6 +61,13 @@ pub struct InspectorUiState {
     pub other_floor_checks: HashMap<String, bool>,
     pub other_floor_roles: HashMap<String, PresenceRole>,
     pub confirming_orphan_remove: bool,
+
+    // Annotation inspector / tool buffers
+    pub annot_hex_buf: String,
+    pub annot_hex_invalid: bool,
+    pub annot_text_buf: String,
+    pub annot_sym_rot_buf: String,
+    pub annot_sym_rot_invalid: bool,
 }
 
 impl Default for InspectorUiState {
@@ -93,7 +101,24 @@ impl Default for InspectorUiState {
             other_floor_checks: HashMap::new(),
             other_floor_roles: HashMap::new(),
             confirming_orphan_remove: false,
+            annot_hex_buf: "#DC2626".into(),
+            annot_hex_invalid: false,
+            annot_text_buf: String::new(),
+            annot_sym_rot_buf: "0".into(),
+            annot_sym_rot_invalid: false,
         }
+    }
+}
+
+fn format_deg_input(rad: f64) -> String {
+    let mut deg = rad.to_degrees().rem_euclid(360.0);
+    if deg.abs() < 0.05 || (360.0 - deg).abs() < 0.05 {
+        deg = 0.0;
+    }
+    if (deg - deg.round()).abs() < 0.05 {
+        format!("{:.0}", deg.round())
+    } else {
+        format!("{deg:.1}")
     }
 }
 
@@ -103,6 +128,25 @@ impl InspectorUiState {
         self.geom_invalid.clear();
         self.area_target_invalid = false;
         self.confirming_orphan_remove = false;
+        self.annot_hex_invalid = false;
+        self.annot_sym_rot_invalid = false;
+
+        if let Some(an) = editor.selected_annotation() {
+            self.annot_hex_buf = an.color.clone();
+            match &an.kind {
+                AnnotationKind::Text { content, .. } => {
+                    self.annot_text_buf = content.clone();
+                }
+                AnnotationKind::Symbol { rotation, .. } => {
+                    self.annot_sym_rot_buf = format_deg_input(*rotation);
+                }
+                _ => {}
+            }
+        } else if editor.tool == Tool::AnnotHighlighter {
+            self.annot_hex_buf = editor.annot_config.highlighter_color.clone();
+        } else if editor.tool.is_annotation() {
+            self.annot_hex_buf = editor.annot_config.color.clone();
+        }
 
         let Some(fp) = editor.anchor_footprint() else {
             self.label_buf.clear();
@@ -120,17 +164,25 @@ impl InspectorUiState {
         );
 
         let u = settings.unit;
-        match fp.geometry {
-            ShapeGeometry::Rect { x, y, w, h } => {
-                self.geom_bufs.insert(GeomFieldKey::RectX, format_length_input(x, u));
-                self.geom_bufs.insert(GeomFieldKey::RectY, format_length_input(y, u));
-                self.geom_bufs.insert(GeomFieldKey::RectW, format_length_input(w, u));
-                self.geom_bufs.insert(GeomFieldKey::RectH, format_length_input(h, u));
+        match &fp.geometry {
+            ShapeGeometry::Rect {
+                x,
+                y,
+                w,
+                h,
+                rotation,
+            } => {
+                self.geom_bufs.insert(GeomFieldKey::RectX, format_length_input(*x, u));
+                self.geom_bufs.insert(GeomFieldKey::RectY, format_length_input(*y, u));
+                self.geom_bufs.insert(GeomFieldKey::RectW, format_length_input(*w, u));
+                self.geom_bufs.insert(GeomFieldKey::RectH, format_length_input(*h, u));
+                self.geom_bufs
+                    .insert(GeomFieldKey::RotationDeg, format_deg_input(*rotation));
             }
             ShapeGeometry::Circle { cx, cy, r } => {
-                self.geom_bufs.insert(GeomFieldKey::CircleCx, format_length_input(cx, u));
-                self.geom_bufs.insert(GeomFieldKey::CircleCy, format_length_input(cy, u));
-                self.geom_bufs.insert(GeomFieldKey::CircleR, format_length_input(r, u));
+                self.geom_bufs.insert(GeomFieldKey::CircleCx, format_length_input(*cx, u));
+                self.geom_bufs.insert(GeomFieldKey::CircleCy, format_length_input(*cy, u));
+                self.geom_bufs.insert(GeomFieldKey::CircleR, format_length_input(*r, u));
             }
             ShapeGeometry::Tri { v } => {
                 for (i, pt) in v.iter().enumerate() {
@@ -145,14 +197,18 @@ impl InspectorUiState {
                 h,
                 leg_w,
                 leg_h,
+                rotation,
             } => {
-                self.geom_bufs.insert(GeomFieldKey::LX, format_length_input(x, u));
-                self.geom_bufs.insert(GeomFieldKey::LY, format_length_input(y, u));
-                self.geom_bufs.insert(GeomFieldKey::LW, format_length_input(w, u));
-                self.geom_bufs.insert(GeomFieldKey::LH, format_length_input(h, u));
-                self.geom_bufs.insert(GeomFieldKey::LLegW, format_length_input(leg_w, u));
-                self.geom_bufs.insert(GeomFieldKey::LLegH, format_length_input(leg_h, u));
+                self.geom_bufs.insert(GeomFieldKey::LX, format_length_input(*x, u));
+                self.geom_bufs.insert(GeomFieldKey::LY, format_length_input(*y, u));
+                self.geom_bufs.insert(GeomFieldKey::LW, format_length_input(*w, u));
+                self.geom_bufs.insert(GeomFieldKey::LH, format_length_input(*h, u));
+                self.geom_bufs.insert(GeomFieldKey::LLegW, format_length_input(*leg_w, u));
+                self.geom_bufs.insert(GeomFieldKey::LLegH, format_length_input(*leg_h, u));
+                self.geom_bufs
+                    .insert(GeomFieldKey::RotationDeg, format_deg_input(*rotation));
             }
+            ShapeGeometry::Poly { .. } => {}
         }
     }
 
@@ -172,7 +228,11 @@ pub fn view_inspector<'a>(
     settings: &'a AppSettings,
     ui: &'a InspectorUiState,
 ) -> Element<'a, Message> {
-    let inner: Element<'a, Message> = if let Some(anchor_fp) = editor.anchor_footprint() {
+    let inner: Element<'a, Message> = if let Some(an) = editor.selected_annotation() {
+        view_annotation_inspector(editor, ui, Some(an))
+    } else if editor.tool.is_annotation() {
+        view_annotation_inspector(editor, ui, None)
+    } else if let Some(anchor_fp) = editor.anchor_footprint() {
         view_room_inspector(editor, settings, ui, anchor_fp)
     } else {
         view_floor_inspector(editor, settings, ui)
@@ -364,6 +424,7 @@ fn view_floor_inspector<'a>(
                 ShapeKind::Circle => "○",
                 ShapeKind::Tri => "△",
                 ShapeKind::L => "┗",
+                ShapeKind::Poly => "⬠",
             };
             let fill_dot = match pr.role {
                 PresenceRole::OpenToBelow => hollow_swatch_dot(),
@@ -651,10 +712,17 @@ fn view_room_inspector<'a>(
             .padding([2, 7])
             .style(theme::sub_surface),
             space::horizontal(),
-            text(fp.geometry.dims_readout(settings.unit))
-                .size(11)
-                .font(Font::MONOSPACE)
-                .color(theme::TEXT_SECONDARY),
+            text({
+                let dims = fp.geometry.dims_readout(settings.unit);
+                if dims.is_empty() {
+                    format_area(fp.geometry.area(), settings.unit)
+                } else {
+                    dims
+                }
+            })
+            .size(11)
+            .font(Font::MONOSPACE)
+            .color(theme::TEXT_SECONDARY),
         ]
         .align_y(alignment::Vertical::Center),
     );
@@ -720,7 +788,7 @@ fn view_room_inspector<'a>(
     );
 
     // Position & Size numeric fields
-    col = col.push(view_geometry_fields(fp, settings, ui));
+    col = col.push(view_geometry_fields(editor, fp, settings, ui));
 
     // Fill Colour section (row + palette popover + custom HSV picker)
     col = col.push(view_fill_section(editor, ui, fp));
@@ -728,30 +796,39 @@ fn view_room_inspector<'a>(
     // Footprint Area Lock section
     col = col.push(view_area_lock_section(editor, settings, ui, fp));
 
-    // Annotations toggles
+    // Annotations toggles (Label, Dims, and Area independently toggleable)
+    let has_dims_readout = !matches!(fp.geometry, ShapeGeometry::Poly { .. });
+    let mut annot_checks = Column::new().spacing(6).push(
+        checkbox(fp.show_label)
+            .label("Show label")
+            .size(14)
+            .text_size(12)
+            .spacing(6)
+            .style(theme::checkbox_style)
+            .on_toggle(Message::ToggleRoomShowLabel),
+    );
+    if has_dims_readout {
+        annot_checks = annot_checks.push(
+            checkbox(fp.show_dims)
+                .label("Show dimensions")
+                .size(14)
+                .text_size(12)
+                .spacing(6)
+                .style(theme::checkbox_style)
+                .on_toggle(Message::ToggleRoomShowDims),
+        );
+    }
+    annot_checks = annot_checks.push(
+        checkbox(fp.show_area)
+            .label("Show area")
+            .size(14)
+            .text_size(12)
+            .spacing(6)
+            .style(theme::checkbox_style)
+            .on_toggle(Message::ToggleRoomShowArea),
+    );
     col = col.push(
-        column![
-            section_heading("ANNOTATIONS"),
-            row![
-                checkbox(fp.show_label)
-                    .label("Show label")
-                    .size(14)
-                    .text_size(12)
-                    .spacing(6)
-                    .style(theme::checkbox_style)
-                    .on_toggle(Message::ToggleRoomShowLabel),
-                space::horizontal(),
-                checkbox(fp.show_dims)
-                    .label("Show dims")
-                    .size(14)
-                    .text_size(12)
-                    .spacing(6)
-                    .style(theme::checkbox_style)
-                    .on_toggle(Message::ToggleRoomShowDims),
-            ]
-            .align_y(alignment::Vertical::Center),
-        ]
-        .spacing(6),
+        column![section_heading("ANNOTATIONS"), annot_checks].spacing(6),
     );
 
     // Floor-local Layer Order controls (`desktop-presence-ordering.md`)
@@ -797,6 +874,7 @@ fn view_room_inspector<'a>(
 }
 
 fn view_geometry_fields<'a>(
+    editor: &'a EditorState,
     fp: &'a Footprint,
     settings: &'a AppSettings,
     ui: &'a InspectorUiState,
@@ -837,7 +915,7 @@ fn view_geometry_fields<'a>(
     ]
     .spacing(6);
 
-    match fp.geometry {
+    match &fp.geometry {
         ShapeGeometry::Rect { .. } => {
             sec = sec.push(
                 row![
@@ -853,6 +931,7 @@ fn view_geometry_fields<'a>(
                 ]
                 .spacing(6),
             );
+            sec = sec.push(num_field("Rotation (°)", GeomFieldKey::RotationDeg, false));
         }
         ShapeGeometry::Circle { .. } => {
             sec = sec.push(
@@ -876,7 +955,7 @@ fn view_geometry_fields<'a>(
             }
         }
         ShapeGeometry::Tri { .. } => {
-            for (idx, lbl) in [(0, "V1"), (1, "V2"), (2, "V3")] {
+            for idx in 0..3 {
                 sec = sec.push(
                     row![
                         num_field(
@@ -900,7 +979,6 @@ fn view_geometry_fields<'a>(
                     ]
                     .spacing(6),
                 );
-                let _ = lbl;
             }
         }
         ShapeGeometry::L { .. } => {
@@ -924,6 +1002,47 @@ fn view_geometry_fields<'a>(
                     num_field("Bottom arm", GeomFieldKey::LLegH, false),
                 ]
                 .spacing(6),
+            );
+            sec = sec.push(num_field("Rotation (°)", GeomFieldKey::RotationDeg, false));
+        }
+        ShapeGeometry::Poly { .. } => {
+            let editing = editor.is_editing_poly(&fp.id);
+            sec = sec.push(
+                container(
+                    column![
+                        text("Free-draw boundary")
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(theme::TEXT_SECONDARY),
+                        text("Double-click room on canvas to drag vertices, or right-click edges/vertices to add or remove points.")
+                            .size(10)
+                            .color(theme::TEXT_MUTED),
+                        button(
+                            text(if editing {
+                                "Done editing vertices (Esc)"
+                            } else {
+                                "Edit vertices"
+                            })
+                            .size(11),
+                        )
+                        .padding([6, 10])
+                        .width(Length::Fill)
+                        .style(if editing {
+                            theme::btn_primary
+                        } else {
+                            theme::btn_secondary
+                        })
+                        .on_press(if editing {
+                            Message::ExitPolyVertexEdit
+                        } else {
+                            Message::EnterPolyVertexEdit
+                        }),
+                    ]
+                    .spacing(7),
+                )
+                .padding(9)
+                .width(Length::Fill)
+                .style(theme::sub_surface),
             );
         }
     }
@@ -1198,8 +1317,31 @@ fn view_area_lock_section<'a>(
     ui: &'a InspectorUiState,
     fp: &'a Footprint,
 ) -> Element<'a, Message> {
-    let drifted = editor.is_footprint_drifted(fp);
     let area_str = format_area(fp.geometry.area(), settings.unit);
+    if !fp.geometry.supports_area_lock() {
+        return column![
+            section_heading("FOOTPRINT"),
+            container(
+                column![
+                    text(area_str)
+                        .size(14)
+                        .font(Font::MONOSPACE)
+                        .color(theme::TEXT_PRIMARY),
+                    text("Footprint area lock is not available for free-draw rooms.")
+                        .size(10)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(5),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::sub_surface),
+        ]
+        .spacing(5)
+        .into();
+    }
+
+    let drifted = editor.is_footprint_drifted(fp);
 
     let badge: Element<'a, Message> = if fp.area_lock {
         if drifted {
@@ -1564,4 +1706,449 @@ fn hollow_swatch_dot<'a>() -> Element<'a, Message> {
             ..Default::default()
         })
         .into()
+}
+
+// -----------------------------------------------------------------------------
+// Per-Floor Annotation Inspector & Tool Options Panel
+// -----------------------------------------------------------------------------
+
+fn view_annotation_inspector<'a>(
+    editor: &'a EditorState,
+    ui: &'a InspectorUiState,
+    selected: Option<&'a Annotation>,
+) -> Element<'a, Message> {
+    let mut col = Column::new().spacing(12).width(Length::Fill);
+
+    let (badge_txt, title_txt) = match selected {
+        Some(an) => ("SELECTED ANNOTATION", an.kind_name()),
+        None => ("ANNOTATION TOOL", editor.tool.label()),
+    };
+
+    col = col.push(
+        column![
+            text(badge_txt).size(10).color(theme::ACCENT_HOVER),
+            text(title_txt).size(15).color(theme::TEXT_PRIMARY),
+            text("Per-floor markup · No snapping")
+                .size(10)
+                .color(theme::TEXT_MUTED),
+        ]
+        .spacing(2),
+    );
+
+    // Determine active colour
+    let active_hex = match selected {
+        Some(an) => an.color.as_str(),
+        None if editor.tool == Tool::AnnotHighlighter => {
+            editor.annot_config.highlighter_color.as_str()
+        }
+        None => editor.annot_config.color.as_str(),
+    };
+
+    // Color picker section (9 curated swatches + custom hex)
+    let mut sw_row1 = row![].spacing(5);
+    let mut sw_row2 = row![].spacing(5);
+    for (i, &(name, hex)) in ANNOTATION_SWATCHES.iter().enumerate() {
+        let is_active = active_hex.eq_ignore_ascii_case(hex);
+        let btn = tooltip(
+            button(space::horizontal())
+                .width(Length::Fixed(24.0))
+                .height(Length::Fixed(22.0))
+                .style(theme::btn_swatch(hex_to_color(hex), is_active, false))
+                .on_press(Message::SetAnnotColor(hex.to_string())),
+            container(text(format!("{name} · {hex}")).size(10))
+                .padding([3, 7])
+                .style(theme::tooltip_box),
+            tooltip::Position::Top,
+        );
+        if i < 5 {
+            sw_row1 = sw_row1.push(btn);
+        } else {
+            sw_row2 = sw_row2.push(btn);
+        }
+    }
+
+    col = col.push(
+        column![
+            section_heading("COLOUR"),
+            container(
+                column![
+                    sw_row1,
+                    sw_row2,
+                    row![
+                        solid_swatch_dot(hex_to_color(active_hex)),
+                        text_input("#RRGGBB", &ui.annot_hex_buf)
+                            .on_input(Message::AnnotHexChanged)
+                            .on_submit(Message::CommitAnnotHex)
+                            .padding([4, 7])
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .width(Length::Fill)
+                            .style(theme::input_style(ui.annot_hex_invalid)),
+                        button(text("Set").size(11))
+                            .padding([4, 9])
+                            .style(theme::btn_secondary)
+                            .on_press(Message::CommitAnnotHex),
+                    ]
+                    .spacing(6)
+                    .align_y(alignment::Vertical::Center),
+                ]
+                .spacing(7),
+            )
+            .padding(9)
+            .width(Length::Fill)
+            .style(theme::sub_surface),
+        ]
+        .spacing(5),
+    );
+
+    // Mode-specific controls
+    enum Mode {
+        Line {
+            start_arrow: ArrowEnd,
+            end_arrow: ArrowEnd,
+            dashed: bool,
+            stroke_width: f64,
+        },
+        Text {
+            font_size: f64,
+            bold: bool,
+            is_selected: bool,
+        },
+        Scribble {
+            highlighter: bool,
+            stroke_width: f64,
+        },
+        Symbol {
+            symbol: SymbolKind,
+            filled: bool,
+            stroke_width: f64,
+            is_selected: bool,
+        },
+    }
+
+    let mode = match selected {
+        Some(an) => match &an.kind {
+            AnnotationKind::Line {
+                start_arrow,
+                end_arrow,
+                dashed,
+                ..
+            } => Mode::Line {
+                start_arrow: *start_arrow,
+                end_arrow: *end_arrow,
+                dashed: *dashed,
+                stroke_width: an.stroke_width,
+            },
+            AnnotationKind::Text {
+                font_size, bold, ..
+            } => Mode::Text {
+                font_size: *font_size,
+                bold: *bold,
+                is_selected: true,
+            },
+            AnnotationKind::Scribble { highlighter, .. } => Mode::Scribble {
+                highlighter: *highlighter,
+                stroke_width: an.stroke_width,
+            },
+            AnnotationKind::Symbol { symbol, filled, .. } => Mode::Symbol {
+                symbol: *symbol,
+                filled: *filled,
+                stroke_width: an.stroke_width,
+                is_selected: true,
+            },
+        },
+        None => match editor.tool {
+            Tool::AnnotLine => Mode::Line {
+                start_arrow: editor.annot_config.start_arrow,
+                end_arrow: editor.annot_config.end_arrow,
+                dashed: editor.annot_config.line_dashed,
+                stroke_width: editor.annot_config.stroke_width,
+            },
+            Tool::AnnotText => Mode::Text {
+                font_size: editor.annot_config.text_size,
+                bold: editor.annot_config.text_bold,
+                is_selected: false,
+            },
+            Tool::AnnotScribble => Mode::Scribble {
+                highlighter: false,
+                stroke_width: editor.annot_config.stroke_width,
+            },
+            Tool::AnnotHighlighter => Mode::Scribble {
+                highlighter: true,
+                stroke_width: editor.annot_config.highlighter_width,
+            },
+            _ => Mode::Symbol {
+                symbol: editor.annot_config.symbol,
+                filled: editor.annot_config.symbol_filled,
+                stroke_width: editor.annot_config.stroke_width,
+                is_selected: false,
+            },
+        },
+    };
+
+    let width_selector = |presets: &[f64], cur: f64| -> Element<'a, Message> {
+        let mut r = row![].spacing(4);
+        for &w in presets {
+            let active = (cur - w).abs() < 0.35;
+            r = r.push(
+                button(text(format!("{w:.0}")).size(11).font(Font::MONOSPACE))
+                    .padding([5, 8])
+                    .width(Length::Fill)
+                    .style(if active {
+                        theme::btn_primary
+                    } else {
+                        theme::btn_secondary
+                    })
+                    .on_press(Message::SetAnnotStrokeWidth(w)),
+            );
+        }
+        r.into()
+    };
+
+    match mode {
+        Mode::Line {
+            start_arrow,
+            end_arrow,
+            dashed,
+            stroke_width,
+        } => {
+            col = col.push(
+                column![
+                    section_heading("LINE ENDS (GOOGLE SLIDES STYLE)"),
+                    row![
+                        column![
+                            text("Start end").size(10).color(theme::TEXT_MUTED),
+                            pick_list(
+                                ArrowEnd::ALL,
+                                Some(start_arrow),
+                                Message::SetAnnotLineStartArrow,
+                            )
+                            .text_size(11)
+                            .padding([5, 7])
+                            .width(Length::Fill)
+                            .style(theme::pick_list_style)
+                            .menu_style(theme::pick_list_menu_style),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        column![
+                            text("End end").size(10).color(theme::TEXT_MUTED),
+                            pick_list(
+                                ArrowEnd::ALL,
+                                Some(end_arrow),
+                                Message::SetAnnotLineEndArrow,
+                            )
+                            .text_size(11)
+                            .padding([5, 7])
+                            .width(Length::Fill)
+                            .style(theme::pick_list_style)
+                            .menu_style(theme::pick_list_menu_style),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(6),
+                    checkbox(dashed)
+                        .label("Dashed stroke")
+                        .size(14)
+                        .text_size(12)
+                        .spacing(6)
+                        .style(theme::checkbox_style)
+                        .on_toggle(Message::ToggleAnnotLineDashed),
+                    section_heading("STROKE WIDTH (PX)"),
+                    width_selector(&[2.0, 3.0, 5.0, 7.0], stroke_width),
+                ]
+                .spacing(7),
+            );
+        }
+        Mode::Text {
+            font_size,
+            bold,
+            is_selected,
+        } => {
+            if is_selected {
+                col = col.push(
+                    column![
+                        section_heading("TEXT CONTENT"),
+                        row![
+                            text_input("Note text", &ui.annot_text_buf)
+                                .on_input(Message::AnnotTextContentChanged)
+                                .on_submit(Message::CommitAnnotTextContent)
+                                .padding([5, 8])
+                                .size(12)
+                                .width(Length::Fill)
+                                .style(theme::input_style(false)),
+                            button(text("Set").size(11))
+                                .padding([5, 9])
+                                .style(theme::btn_secondary)
+                                .on_press(Message::CommitAnnotTextContent),
+                        ]
+                        .spacing(5),
+                    ]
+                    .spacing(5),
+                );
+            } else {
+                col = col.push(
+                    text("Click anywhere on the canvas to place a text note.")
+                        .size(11)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            }
+            let mut sz_row = row![].spacing(4);
+            for &sz in &[11.0, 14.0, 18.0, 24.0] {
+                let active = (font_size - sz).abs() < 0.5;
+                sz_row = sz_row.push(
+                    button(text(format!("{sz:.0}")).size(11).font(Font::MONOSPACE))
+                        .padding([5, 8])
+                        .width(Length::Fill)
+                        .style(if active {
+                            theme::btn_primary
+                        } else {
+                            theme::btn_secondary
+                        })
+                        .on_press(Message::SetAnnotTextSize(sz)),
+                );
+            }
+            col = col.push(
+                column![
+                    section_heading("FONT SIZE"),
+                    sz_row,
+                    checkbox(bold)
+                        .label("Bold text")
+                        .size(14)
+                        .text_size(12)
+                        .spacing(6)
+                        .style(theme::checkbox_style)
+                        .on_toggle(Message::ToggleAnnotTextBold),
+                ]
+                .spacing(7),
+            );
+        }
+        Mode::Scribble {
+            highlighter,
+            stroke_width,
+        } => {
+            let presets: &[f64] = if highlighter {
+                &[10.0, 16.0, 22.0, 30.0]
+            } else {
+                &[2.0, 3.0, 5.0, 8.0]
+            };
+            col = col.push(
+                column![
+                    text(if highlighter {
+                        "Translucent wide highlighter marker — drag freely over the plan."
+                    } else {
+                        "Freehand pen stroke — drag freely anywhere on the plan."
+                    })
+                    .size(11)
+                    .color(theme::TEXT_SECONDARY),
+                    section_heading("STROKE WIDTH (PX)"),
+                    width_selector(presets, stroke_width),
+                ]
+                .spacing(7),
+            );
+        }
+        Mode::Symbol {
+            symbol,
+            filled,
+            stroke_width,
+            is_selected,
+        } => {
+            let mut grid = Column::new().spacing(5).width(Length::Fill);
+            for pair in SymbolKind::ALL.chunks(2) {
+                let mut r = row![].spacing(5);
+                for &sym in pair {
+                    let active = sym == symbol;
+                    r = r.push(
+                        button(text(sym.label()).size(11))
+                            .padding([6, 8])
+                            .width(Length::Fill)
+                            .style(if active {
+                                theme::btn_primary
+                            } else {
+                                theme::btn_secondary
+                            })
+                            .on_press(Message::SetAnnotSymbolKind(sym)),
+                    );
+                }
+                grid = grid.push(r);
+            }
+
+            let fill_ctrl: Element<'a, Message> = if symbol.is_enclosed() {
+                checkbox(filled)
+                    .label("Filled shape")
+                    .size(14)
+                    .text_size(12)
+                    .spacing(6)
+                    .style(theme::checkbox_style)
+                    .on_toggle(Message::ToggleAnnotSymbolFilled)
+                    .into()
+            } else {
+                text("Open line symbol (click & drag on canvas to size; rotate with knob)")
+                    .size(10)
+                    .color(theme::TEXT_MUTED)
+                    .into()
+            };
+
+            let mut sym_col = column![
+                section_heading("SYMBOL"),
+                grid,
+                fill_ctrl,
+                section_heading("STROKE WIDTH (PX)"),
+                width_selector(&[2.0, 3.0, 4.0, 6.0], stroke_width),
+            ]
+            .spacing(7);
+
+            if is_selected {
+                sym_col = sym_col.push(
+                    column![
+                        section_heading("ROTATION (°)"),
+                        row![
+                            text_input("0", &ui.annot_sym_rot_buf)
+                                .on_input(Message::AnnotSymbolRotChanged)
+                                .on_submit(Message::CommitAnnotSymbolRot)
+                                .padding([5, 7])
+                                .size(12)
+                                .font(Font::MONOSPACE)
+                                .width(Length::Fill)
+                                .style(theme::input_style(ui.annot_sym_rot_invalid)),
+                            button(text("Set").size(11))
+                                .padding([5, 9])
+                                .style(theme::btn_secondary)
+                                .on_press(Message::CommitAnnotSymbolRot),
+                        ]
+                        .spacing(5),
+                    ]
+                    .spacing(4),
+                );
+            }
+
+            col = col.push(sym_col);
+        }
+    }
+
+    if selected.is_some() {
+        col = col.push(
+            container(space::horizontal())
+                .height(Length::Fixed(1.0))
+                .width(Length::Fill)
+                .style(theme::hairline_divider),
+        );
+        col = col.push(
+            button(
+                row![
+                    icons::trash(13.0, theme::DANGER_RED_LIGHT),
+                    text("Delete annotation (Del)").size(11),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(theme::btn_danger)
+            .on_press(Message::DeleteSelectedAnnotation),
+        );
+    }
+
+    col.into()
 }

@@ -73,14 +73,20 @@ impl<'a, Message> canvas::Program<Message> for PlanThumbnail<'a> {
                 continue;
             };
             let path = match &fp.geometry {
-                ShapeGeometry::Rect { x, y, w, h } => Path::rectangle(
+                ShapeGeometry::Rect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    rotation,
+                } if rotation.abs() <= 1e-12 => Path::rectangle(
                     map(*x, *y),
                     Size::new((w * scale) as f32, (h * scale) as f32),
                 ),
                 ShapeGeometry::Circle { cx, cy, r } => {
                     Path::circle(map(*cx, *cy), (r * scale) as f32)
                 }
-                ShapeGeometry::Tri { .. } | ShapeGeometry::L { .. } => {
+                _ => {
                     if let Some(pts) = fp.geometry.outline_polygon() {
                         Path::new(|b| {
                             if let Some(first) = pts.first() {

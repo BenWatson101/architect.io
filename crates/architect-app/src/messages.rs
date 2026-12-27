@@ -1,8 +1,10 @@
 //! Unified application messages for Architect.io.
 
 use architect_core::editor::{LayerAction, Tool};
-use architect_core::export::{ExportFormat, ExportScope, PngScale};
-use architect_core::model::{PresenceRole, Project};
+use architect_core::export::{
+    ExportFormat, ExportScope, PageOrientation, PageSizePreset, PaperUnit, PngScale,
+};
+use architect_core::model::{ArrowEnd, PresenceRole, Project, SymbolKind};
 use architect_core::units::{format_grid_step, UnitSystem};
 use std::fmt;
 
@@ -23,6 +25,23 @@ impl fmt::Display for GridChoice {
                 write!(f, "{} (custom)", format_grid_step(m, unit))
             }
             GridChoice::CustomOption => f.write_str("Custom…"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportScaleChoice {
+    Auto(String),
+    Preset(u32),
+    Custom,
+}
+
+impl fmt::Display for ExportScaleChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExportScaleChoice::Auto(lbl) => write!(f, "Auto (Fit — {lbl})"),
+            ExportScaleChoice::Preset(n) => write!(f, "1:{n}"),
+            ExportScaleChoice::Custom => f.write_str("Custom…"),
         }
     }
 }
@@ -56,6 +75,7 @@ pub enum GeomFieldKey {
     LH,
     LLegW,
     LLegH,
+    RotationDeg,
 }
 
 #[derive(Debug, Clone)]
@@ -104,10 +124,37 @@ pub enum Message {
     SetExportFormat(ExportFormat),
     SetExportScope(ExportScope),
     SetExportPngScale(PngScale),
+    SetExportPagePreset(PageSizePreset),
+    SetExportPageOrientation(PageOrientation),
+    SetExportCustomPaperUnit(PaperUnit),
+    ExportCustomPageWidthChanged(String),
+    ExportCustomPageHeightChanged(String),
+    SetExportScaleChoice(ExportScaleChoice),
+    ExportCustomScaleChanged(String),
     ToggleExportGrid(bool),
     ToggleExportTitleBlock(bool),
     ToggleExportTrace(bool),
     ToggleExportLockBadges(bool),
+    ToggleExportAnnotations(bool),
+    OpenExportPreview,
+    CloseExportPreview,
+    ExportPreviewPage(usize),
+    ExportPreviewPan {
+        dx: f64,
+        dy: f64,
+    },
+    ExportPreviewWheelZoom {
+        factor: f64,
+        cursor_x: f64,
+        cursor_y: f64,
+        canvas_w: f64,
+        canvas_h: f64,
+        sheet_w: f64,
+        sheet_h: f64,
+    },
+    ExportPreviewZoomIn,
+    ExportPreviewZoomOut,
+    ExportPreviewFit,
     RunExportDialog,
     ExportFinished(Result<Option<String>, String>),
 
@@ -117,6 +164,7 @@ pub enum Message {
     ToggleGrid(bool),
     ToggleLabels(bool),
     ToggleDims(bool),
+    ToggleAnnotations(bool),
     ToggleTraceBelow(bool),
     SelectGridChoice(GridChoice),
     CustomGridChanged(String),
@@ -148,6 +196,12 @@ pub enum Message {
         canvas_w: f32,
         canvas_h: f32,
     },
+    CanvasRightClick {
+        x: f32,
+        y: f32,
+        canvas_w: f32,
+        canvas_h: f32,
+    },
     CanvasScroll {
         x: f32,
         y: f32,
@@ -163,6 +217,42 @@ pub enum Message {
     InlineCanvasLabelChanged(String),
     CommitInlineCanvasLabel,
     CancelInlineCanvasLabel,
+    InlineAnnotTextChanged(String),
+    CommitInlineAnnotText,
+    CancelInlineAnnotText,
+
+    // --- Free-Draw Polygon Vertex Editing ---
+    EnterPolyVertexEdit,
+    ExitPolyVertexEdit,
+    PolyMenuInsertVertex {
+        fp_id: String,
+        after_idx: usize,
+        world_x: f64,
+        world_y: f64,
+    },
+    PolyMenuRemoveVertex {
+        fp_id: String,
+        vertex_idx: usize,
+    },
+    ClosePolyContextMenu,
+
+    // --- Per-Floor Annotations ---
+    SetAnnotColor(String),
+    AnnotHexChanged(String),
+    CommitAnnotHex,
+    SetAnnotStrokeWidth(f64),
+    SetAnnotLineStartArrow(ArrowEnd),
+    SetAnnotLineEndArrow(ArrowEnd),
+    ToggleAnnotLineDashed(bool),
+    AnnotTextContentChanged(String),
+    CommitAnnotTextContent,
+    SetAnnotTextSize(f64),
+    ToggleAnnotTextBold(bool),
+    SetAnnotSymbolKind(SymbolKind),
+    ToggleAnnotSymbolFilled(bool),
+    AnnotSymbolRotChanged(String),
+    CommitAnnotSymbolRot,
+    DeleteSelectedAnnotation,
 
     // --- Inspector: Floor / Rooms / Categories ---
     InspectorRoomClick {
@@ -192,6 +282,7 @@ pub enum Message {
     CommitAreaTarget,
     ToggleRoomShowLabel(bool),
     ToggleRoomShowDims(bool),
+    ToggleRoomShowArea(bool),
     DuplicateRoom,
     ReorderLayer(LayerAction),
 

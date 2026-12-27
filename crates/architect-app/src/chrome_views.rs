@@ -2,10 +2,13 @@
 //! Empty-Floor Invitation Card, On-Canvas Inline Rename, Help Modal, and Toast Overlay.
 
 use crate::icons;
-use crate::messages::{GridChoice, Message};
+use crate::messages::{ExportScaleChoice, GridChoice, Message};
 use crate::theme;
 use architect_core::editor::{EditorState, Toast, Tool};
-use architect_core::export::{ExportFormat, ExportOptions, ExportScope, PngScale};
+use architect_core::export::{
+    analyze_export_layout, format_scale_ratio, ExportFormat, ExportOptions, ExportScale,
+    ExportScope, PageOrientation, PageSizePreset, PaperUnit, PngScale, STANDARD_EXPORT_SCALES,
+};
 use architect_core::model::AppSettings;
 use architect_core::units::{format_area, format_length, UnitSystem, GRID_PRESETS_METERS};
 use iced::alignment;
@@ -241,10 +244,11 @@ pub fn view_header<'a>(
         .style(theme::pick_list_style)
         .menu_style(theme::pick_list_menu_style);
 
+    let can_undo = editor.history.can_undo() || editor.free_draw_draft.is_some();
     let undo_btn = tooltip(
         button(icons::undo(
             14.0,
-            if editor.history.can_undo() {
+            if can_undo {
                 theme::TEXT_PRIMARY
             } else {
                 theme::TEXT_MUTED
@@ -252,7 +256,7 @@ pub fn view_header<'a>(
         ))
         .padding([6, 8])
         .style(theme::btn_secondary)
-        .on_press_maybe(editor.history.can_undo().then_some(Message::Undo)),
+        .on_press_maybe(can_undo.then_some(Message::Undo)),
         container(text("Undo (Ctrl+Z)").size(11))
             .padding([4, 8])
             .style(theme::tooltip_box),
@@ -352,26 +356,32 @@ pub fn view_tool_rail<'a>(active_tool: Tool) -> Element<'a, Message> {
         let active = active_tool == tool;
         let col = if active { Color::WHITE } else { theme::TEXT_SECONDARY };
         let icon = match tool {
-            Tool::Select => icons::select(18.0, col),
-            Tool::Rect => icons::rect(18.0, col),
-            Tool::Circle => icons::circle(18.0, col),
-            Tool::Tri => icons::triangle(18.0, col),
-            Tool::L => icons::l_shape(18.0, col),
+            Tool::Select => icons::select(16.0, col),
+            Tool::Rect => icons::rect(16.0, col),
+            Tool::Circle => icons::circle(16.0, col),
+            Tool::Tri => icons::triangle(16.0, col),
+            Tool::L => icons::l_shape(16.0, col),
+            Tool::FreeDraw => icons::free_draw(16.0, col),
+            Tool::AnnotLine => icons::annot_line(16.0, col),
+            Tool::AnnotText => icons::annot_text(16.0, col),
+            Tool::AnnotScribble => icons::annot_scribble(16.0, col),
+            Tool::AnnotHighlighter => icons::annot_highlighter(16.0, col),
+            Tool::AnnotSymbol => icons::annot_symbol(16.0, col),
         };
         let btn = button(
             column![
                 icon,
                 text(shortcut)
-                    .size(9)
+                    .size(8.5)
                     .font(Font::MONOSPACE)
                     .color(if active { Color::WHITE } else { theme::TEXT_MUTED }),
             ]
-            .spacing(2)
+            .spacing(1)
             .align_x(alignment::Horizontal::Center),
         )
         .width(Length::Fixed(40.0))
-        .height(Length::Fixed(42.0))
-        .padding([5, 4])
+        .height(Length::Fixed(37.0))
+        .padding([4, 4])
         .style(theme::btn_tool(active))
         .on_press(Message::SelectTool(tool));
 
@@ -385,23 +395,45 @@ pub fn view_tool_rail<'a>(active_tool: Tool) -> Element<'a, Message> {
         .into()
     };
 
+    let rail_col = column![
+        tool_btn(Tool::Select, "V", "Select, move, resize & rotate (V)"),
+        container(space::horizontal())
+            .width(Length::Fixed(28.0))
+            .height(Length::Fixed(1.0))
+            .style(theme::hairline_divider),
+        tool_btn(Tool::Rect, "R", "Draw rectangle — drag corner to corner (R)"),
+        tool_btn(Tool::Circle, "C", "Draw circle — drag centre-out to radius (C)"),
+        tool_btn(Tool::Tri, "T", "Draw right triangle — drag bounding box (T)"),
+        tool_btn(Tool::L, "L", "Draw L-shaped room — drag bounding box (L)"),
+        tool_btn(
+            Tool::FreeDraw,
+            "P",
+            "Free-draw room — click corners, close on start point (P)"
+        ),
+        container(space::horizontal())
+            .width(Length::Fixed(28.0))
+            .height(Length::Fixed(1.0))
+            .style(theme::hairline_divider),
+        text("MARK")
+            .size(8)
+            .font(Font::MONOSPACE)
+            .color(theme::TEXT_MUTED),
+        tool_btn(Tool::AnnotLine, "A", "Annotate: Line / Arrow (A)"),
+        tool_btn(Tool::AnnotText, "X", "Annotate: Text note (X)"),
+        tool_btn(Tool::AnnotScribble, "B", "Annotate: Freehand scribble (B)"),
+        tool_btn(Tool::AnnotHighlighter, "H", "Annotate: Highlighter marker (H)"),
+        tool_btn(Tool::AnnotSymbol, "S", "Annotate: Architectural symbols (S)"),
+    ]
+    .spacing(5)
+    .align_x(alignment::Horizontal::Center);
+
     container(
-        column![
-            tool_btn(Tool::Select, "V", "Select, move & resize rooms (V)"),
-            container(space::horizontal())
-                .width(Length::Fixed(28.0))
-                .height(Length::Fixed(1.0))
-                .style(theme::hairline_divider),
-            tool_btn(Tool::Rect, "R", "Draw rectangle — drag corner to corner (R)"),
-            tool_btn(Tool::Circle, "C", "Draw circle — drag centre-out to radius (C)"),
-            tool_btn(Tool::Tri, "T", "Draw right triangle — drag bounding box (T)"),
-            tool_btn(Tool::L, "L", "Draw L-shaped room — drag bounding box (L)"),
-            space::vertical(),
-        ]
-        .spacing(8)
-        .align_x(alignment::Horizontal::Center),
+        scrollable(container(rail_col).padding(Padding::from([10, 6])))
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new().width(2).scroller_width(2),
+            ))
+            .height(Length::Fill),
     )
-    .padding(Padding::from([12, 6]))
     .width(Length::Fixed(54.0))
     .height(Length::Fill)
     .style(theme::tool_rail)
@@ -591,6 +623,13 @@ pub fn view_status_bar<'a>(
                 .spacing(5)
                 .style(theme::checkbox_style)
                 .on_toggle(Message::ToggleDims),
+            checkbox(settings.show_annotations)
+                .label("Annotations")
+                .size(13)
+                .text_size(11)
+                .spacing(5)
+                .style(theme::checkbox_style)
+                .on_toggle(Message::ToggleAnnotations),
             below_toggle,
             space::horizontal(),
             button(text("−").size(12))
@@ -641,7 +680,8 @@ pub fn view_empty_floor_card<'a>() -> Element<'a, Message> {
             Tool::Circle => icons::circle(15.0, theme::INK),
             Tool::Tri => icons::triangle(15.0, theme::INK),
             Tool::L => icons::l_shape(15.0, theme::INK),
-            Tool::Select => icons::select(15.0, theme::INK),
+            Tool::FreeDraw => icons::free_draw(15.0, theme::INK),
+            _ => icons::select(15.0, theme::INK),
         };
         button(
             row![ic, text(label).size(12).color(theme::INK)]
@@ -656,7 +696,7 @@ pub fn view_empty_floor_card<'a>() -> Element<'a, Message> {
     container(
         column![
             text("This floor is empty").size(16).color(theme::INK),
-            text("Pick a room shape and drag directly on the drafting paper to start.")
+            text("Pick a room shape and draw directly on the drafting paper to start.")
                 .size(12)
                 .color(theme::INK_MUTED),
             row![
@@ -664,6 +704,7 @@ pub fn view_empty_floor_card<'a>() -> Element<'a, Message> {
                 shape_btn(Tool::Circle, "Circle"),
                 shape_btn(Tool::Tri, "Triangle"),
                 shape_btn(Tool::L, "L-Room"),
+                shape_btn(Tool::FreeDraw, "Free-Draw"),
             ]
             .spacing(8),
         ]
@@ -673,6 +714,208 @@ pub fn view_empty_floor_card<'a>() -> Element<'a, Message> {
     .padding(24)
     .style(theme::empty_floor_card)
     .into()
+}
+
+pub fn view_poly_edit_banner<'a>() -> Element<'a, Message> {
+    container(
+        container(
+            row![
+                text("Vertex Edit Mode · Drag vertices · Right-click edge to add · Right-click vertex to remove · Ctrl+Z undo")
+                    .size(11)
+                    .color(theme::TEXT_PRIMARY),
+                button(text("Done (Esc)").size(11))
+                    .padding([4, 10])
+                    .style(theme::btn_primary)
+                    .on_press(Message::ExitPolyVertexEdit),
+            ]
+            .spacing(12)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([7, 14])
+        .style(theme::modal_card),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(alignment::Horizontal::Center)
+    .align_y(alignment::Vertical::Top)
+    .padding(Padding {
+        top: 12.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    })
+    .into()
+}
+
+#[derive(Debug, Clone)]
+pub enum PolyContextAction {
+    InsertOnEdge {
+        fp_id: String,
+        after_idx: usize,
+        world_x: f64,
+        world_y: f64,
+    },
+    RemoveVertex {
+        fp_id: String,
+        vertex_idx: usize,
+        can_remove: bool,
+    },
+}
+
+pub fn view_poly_context_menu<'a>(
+    screen_x: f32,
+    screen_y: f32,
+    action: &'a PolyContextAction,
+) -> Element<'a, Message> {
+    let menu_btn: Element<'a, Message> = match action {
+        PolyContextAction::InsertOnEdge {
+            fp_id,
+            after_idx,
+            world_x,
+            world_y,
+        } => button(
+            row![
+                icons::plus(12.0, Color::WHITE),
+                text("Add vertex here").size(12).color(theme::TEXT_PRIMARY),
+            ]
+            .spacing(7)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([7, 12])
+        .width(Length::Fill)
+        .style(theme::btn_secondary)
+        .on_press(Message::PolyMenuInsertVertex {
+            fp_id: fp_id.clone(),
+            after_idx: *after_idx,
+            world_x: *world_x,
+            world_y: *world_y,
+        })
+        .into(),
+        PolyContextAction::RemoveVertex {
+            fp_id,
+            vertex_idx,
+            can_remove,
+        } => {
+            let lbl = if *can_remove {
+                "Remove vertex"
+            } else {
+                "Remove vertex (min 3)"
+            };
+            button(
+                row![
+                    icons::trash(
+                        12.0,
+                        if *can_remove {
+                            theme::DANGER_RED_LIGHT
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                    ),
+                    text(lbl)
+                        .size(12)
+                        .color(if *can_remove {
+                            theme::DANGER_RED_LIGHT
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                ]
+                .spacing(7)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([7, 12])
+            .width(Length::Fill)
+            .style(if *can_remove {
+                theme::btn_danger
+            } else {
+                theme::btn_secondary
+            })
+            .on_press_maybe(can_remove.then_some(Message::PolyMenuRemoveVertex {
+                fp_id: fp_id.clone(),
+                vertex_idx: *vertex_idx,
+            }))
+            .into()
+        }
+    };
+
+    let card = container(menu_btn)
+        .padding(5)
+        .width(Length::Fixed(186.0))
+        .style(theme::modal_card);
+
+    let pad_left = screen_x.max(8.0);
+    let pad_top = screen_y.max(8.0);
+
+    mouse_area(
+        container(mouse_area(card).on_press(Message::Noop))
+            .padding(Padding {
+                top: pad_top,
+                right: 0.0,
+                bottom: 0.0,
+                left: pad_left,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(Message::ClosePolyContextMenu)
+    .into()
+}
+
+pub fn view_inline_annot_text<'a>(
+    screen_x: f32,
+    screen_y: f32,
+    buf: &'a str,
+) -> Element<'a, Message> {
+    let input = container(
+        row![
+            text_input("Type note…", buf)
+                .id("canvas-inline-annot-text")
+                .on_input(Message::InlineAnnotTextChanged)
+                .on_submit(Message::CommitInlineAnnotText)
+                .padding([5, 8])
+                .size(13)
+                .width(Length::Fixed(188.0))
+                .style(theme::paper_input_style),
+            button(text("OK").size(11))
+                .padding([5, 9])
+                .style(theme::btn_primary)
+                .on_press(Message::CommitInlineAnnotText),
+            button(text("×").size(11))
+                .padding([5, 7])
+                .style(theme::btn_ghost)
+                .on_press(Message::CancelInlineAnnotText),
+        ]
+        .spacing(4)
+        .align_y(alignment::Vertical::Center),
+    )
+    .padding(4)
+    .style(|_| container::Style {
+        background: Some(iced::Background::Color(Color::WHITE)),
+        border: iced::Border {
+            color: theme::ACCENT,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.24),
+            offset: iced::Vector::new(0.0, 3.0),
+            blur_radius: 10.0,
+        },
+        ..Default::default()
+    });
+
+    let pad_left = (screen_x - 105.0).max(8.0);
+    let pad_top = (screen_y - 20.0).max(8.0);
+
+    container(input)
+        .padding(Padding {
+            top: pad_top,
+            right: 0.0,
+            bottom: 0.0,
+            left: pad_left,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 pub fn view_inline_canvas_rename<'a>(
@@ -778,40 +1021,41 @@ pub fn view_help_modal<'a>() -> Element<'a, Message> {
             scrollable(
                 column![
                     section(
-                        "DRAWING ROOMS",
-                        "Rectangle, Triangle, and L-Room drag out their bounding box (minimum 0.50 m sides; L-Room minimum 1.00 m × 1.00 m). Circle draws centre-out: drag start is the centre, drag distance is the radius."
+                        "DRAWING ROOMS & FREE-DRAW BOUNDARY SKETCH",
+                        "Rectangle, Triangle, and L-Room drag out their bounding box (minimum 0.50 m sides; L-Room minimum 1.00 m × 1.00 m). Circle draws centre-out. Free-Draw (P) works like Revit's boundary sketch: click corner-to-corner with full snapping, press Ctrl+Z to undo the last vertex, press Esc to discard an unclosed sketch, and click back on the first vertex to auto-close into a room. Double-click any free-draw room to drag vertices or right-click edges/vertices to add or remove points."
+                    ),
+                    section(
+                        "ROTATING ROOMS (WITH 45° SNAPPING)",
+                        "Select any room (except circles) and drag the circular rotation knob above it. Rotation magnetically snaps to 45° increments when Snap is on (hold Shift to lock strictly to 45° steps, or hold Alt to rotate freely)."
+                    ),
+                    section(
+                        "PER-FLOOR ANNOTATIONS",
+                        "Use the MARK section on the left rail to add Lines/Arrows (A), Text Notes (X), Scribbles (B), Highlighters (H), and Symbols (S) including the Break Arrow and filled/unfilled shapes. Annotations are stored per floor, never snap, can be colored freely in the inspector, and can be toggled on/off in the bottom status bar."
                     ),
                     section(
                         "SIGNATURE FEATURE: FOOTPRINT AREA LOCK",
-                        "Lock a room's total area in the inspector. Dragging one dimension (or editing Width/Height numerically) automatically compensates the other so area stays exact. Triangles slide their dragged vertex along the line parallel to the opposite edge. Circles have one degree of freedom so the radius handle is disabled while locked. If a compensating dimension hits the 0.50 m minimum clamp, it freezes and indicators turn amber until you drag back inside the lock."
-                    ),
-                    section(
-                        "CAD SNAPPING & ALT OVERRIDE",
-                        "Snapping prioritizes Vertex / Midpoint / Center > Alignment > Grid using an 8 px screen-space tolerance. Under area lock, snapping applies to the driven dimension first and then computes the exact compensator. Hold Alt during any drag to temporarily suppress snapping."
-                    ),
-                    section(
-                        "MULTI-FLOOR SHARED FOOTPRINTS",
-                        "A room is one shared footprint with per-floor presences: Room here (occupied, counted in floor area) or Opening to below (dashed outline, selectable and resizable, never counted in occupied area). Editing any presence updates every floor hosting it in one undoable step. Use Below in the status bar to ghost-trace the floor beneath."
+                        "Lock a room's total area in the inspector — its area value turns bold green inside the room description. Dragging one dimension automatically compensates the other so area stays exact. Area lock is out of scope for free-draw rooms."
                     ),
                     text("KEYBOARD & MOUSE SHORTCUTS")
                         .size(11)
                         .color(theme::ACCENT_HOVER),
                     column![
-                        shortcut("V / R / C / T / L", "Select / Rectangle / Circle / Triangle / L-Room"),
+                        shortcut("V / R / C / T / L / P", "Select / Rect / Circle / Tri / L-Room / Free-Draw"),
+                        shortcut("A / X / B / H / S", "Annotate: Line / Text / Scribble / Highlighter / Symbol"),
+                        shortcut("Drag knob above room", "Rotate room (snaps to 45°; Alt for free rotation)"),
+                        shortcut("Double-click room", "Rename room inline (or edit vertices on Free-Draw rooms)"),
+                        shortcut("Right-click (edit)", "Add vertex on edge or remove vertex on Free-Draw room"),
                         shortcut("Ctrl + Click", "Add or toggle room in multi-selection"),
                         shortcut("Drag empty", "Marquee select (hold Ctrl to add)"),
-                        shortcut("Double-click", "Rename room inline directly on the canvas"),
                         shortcut("Space + Drag", "Pan infinite canvas (or Middle-mouse drag)"),
-                        shortcut("Mouse Wheel", "Zoom at cursor (5% – 800%)"),
-                        shortcut("F", "Fit current floor to view (never zooms past 100%)"),
+                        shortcut("Mouse Wheel / F", "Zoom at cursor (5% – 800%) / Fit plan (capped 100%)"),
                         shortcut("Alt (hold)", "Suppress snapping during current drag"),
                         shortcut("Arrow / Shift", "Nudge selected room(s) by 0.10 m / 1.00 m"),
-                        shortcut("Ctrl + A", "Select all rooms on current floor"),
-                        shortcut("Ctrl + D", "Duplicate anchor room"),
-                        shortcut("Delete / Backsp", "Remove selected presence(s) from this floor"),
-                        shortcut("Ctrl+Z / Ctrl+Y", "Undo / Redo (auto-navigates to affected floor)"),
+                        shortcut("Ctrl + A / Ctrl + D", "Select all rooms / Duplicate anchor room"),
+                        shortcut("Delete / Backsp", "Delete selected annotation or room(s) on floor"),
+                        shortcut("Ctrl+Z / Ctrl+Y", "Undo / Redo (also deletes last vertex while sketching)"),
                         shortcut("Ctrl + E", "Export current floor or all floors (PDF / PNG / SVG)"),
-                        shortcut("Escape", "Cancel drag mid-gesture, close popover, or clear selection"),
+                        shortcut("Escape", "Cancel sketch/drag, exit vertex edit, or clear selection"),
                     ]
                     .spacing(6),
                 ]
@@ -838,9 +1082,34 @@ pub fn view_help_modal<'a>() -> Element<'a, Message> {
     .into()
 }
 
+#[derive(Debug, Clone)]
+pub struct ExportUiState {
+    pub custom_scale_buf: String,
+    pub custom_scale_error: Option<String>,
+    pub custom_page_w_buf: String,
+    pub custom_page_h_buf: String,
+    pub custom_page_w_invalid: bool,
+    pub custom_page_h_invalid: bool,
+}
+
+impl Default for ExportUiState {
+    fn default() -> Self {
+        Self {
+            custom_scale_buf: "50".into(),
+            custom_scale_error: None,
+            custom_page_w_buf: "29.7".into(),
+            custom_page_h_buf: "21".into(),
+            custom_page_w_invalid: false,
+            custom_page_h_invalid: false,
+        }
+    }
+}
+
 pub fn view_export_modal<'a>(
     editor: &'a EditorState,
+    settings: &'a AppSettings,
     opts: &'a ExportOptions,
+    ui: &'a ExportUiState,
     busy: bool,
 ) -> Element<'a, Message> {
     let floor_name = editor
@@ -852,6 +1121,25 @@ pub fn view_export_modal<'a>(
         .project
         .floor_below(&editor.active_floor_id)
         .is_some();
+
+    let report = analyze_export_layout(&editor.project, &editor.active_floor_id, opts);
+    let auto_lbl = format_scale_ratio(report.auto_fit_scale_denom);
+    let resolved_lbl = format_scale_ratio(report.resolved_scale_denom);
+    let suggested_lbl = format_scale_ratio(report.suggested_fit_scale_denom);
+
+    let custom_page_input_err = opts.format == ExportFormat::Pdf
+        && opts.page_size.preset == PageSizePreset::Custom
+        && (ui.custom_page_w_invalid || ui.custom_page_h_invalid);
+    let custom_scale_input_err =
+        matches!(opts.scale, ExportScale::Custom(_)) && ui.custom_scale_error.is_some();
+
+    let validation_err: Option<String> = if custom_page_input_err {
+        Some("Enter positive numbers for custom page width and height.".into())
+    } else if custom_scale_input_err {
+        ui.custom_scale_error.clone()
+    } else {
+        report.validation_error.clone()
+    };
 
     // Format segmented buttons
     let mut format_row = row![].spacing(6);
@@ -926,6 +1214,267 @@ pub fn view_export_modal<'a>(
         );
     }
 
+    // PDF Page Size & Orientation (or Custom Width × Height + Unit)
+    if opts.format == ExportFormat::Pdf {
+        body = body.push(text("PAGE SIZE").size(10).color(theme::TEXT_MUTED));
+        let size_picker = pick_list(
+            PageSizePreset::ALL,
+            Some(opts.page_size.preset),
+            Message::SetExportPagePreset,
+        )
+        .text_size(12)
+        .padding([6, 10])
+        .width(Length::Fill)
+        .style(theme::pick_list_style)
+        .menu_style(theme::pick_list_menu_style);
+
+        if opts.page_size.preset == PageSizePreset::Custom {
+            body = body.push(size_picker);
+            let unit_picker = pick_list(
+                PaperUnit::ALL,
+                Some(opts.page_size.custom_unit),
+                Message::SetExportCustomPaperUnit,
+            )
+            .text_size(11)
+            .padding([6, 8])
+            .width(Length::Fixed(156.0))
+            .style(theme::pick_list_style)
+            .menu_style(theme::pick_list_menu_style);
+
+            body = body.push(
+                container(
+                    row![
+                        column![
+                            text("Width").size(10).color(theme::TEXT_MUTED),
+                            text_input("Width", &ui.custom_page_w_buf)
+                                .on_input(Message::ExportCustomPageWidthChanged)
+                                .padding([6, 8])
+                                .size(12)
+                                .font(Font::MONOSPACE)
+                                .width(Length::Fill)
+                                .style(theme::input_style(ui.custom_page_w_invalid)),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        column![
+                            text("Height").size(10).color(theme::TEXT_MUTED),
+                            text_input("Height", &ui.custom_page_h_buf)
+                                .on_input(Message::ExportCustomPageHeightChanged)
+                                .padding([6, 8])
+                                .size(12)
+                                .font(Font::MONOSPACE)
+                                .width(Length::Fill)
+                                .style(theme::input_style(ui.custom_page_h_invalid)),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        column![
+                            text("Unit").size(10).color(theme::TEXT_MUTED),
+                            unit_picker,
+                        ]
+                        .spacing(3),
+                    ]
+                    .spacing(8)
+                    .align_y(alignment::Vertical::Bottom),
+                )
+                .padding(8)
+                .width(Length::Fill)
+                .style(theme::sub_surface),
+            );
+        } else {
+            let land_active = opts.page_size.orientation == PageOrientation::Landscape;
+            let port_active = opts.page_size.orientation == PageOrientation::Portrait;
+            body = body.push(
+                row![
+                    size_picker,
+                    button(text("Landscape").size(11))
+                        .padding([6, 10])
+                        .style(if land_active {
+                            theme::btn_primary
+                        } else {
+                            theme::btn_secondary
+                        })
+                        .on_press(Message::SetExportPageOrientation(
+                            PageOrientation::Landscape,
+                        )),
+                    button(text("Portrait").size(11))
+                        .padding([6, 10])
+                        .style(if port_active {
+                            theme::btn_primary
+                        } else {
+                            theme::btn_secondary
+                        })
+                        .on_press(Message::SetExportPageOrientation(
+                            PageOrientation::Portrait,
+                        )),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            );
+        }
+    }
+
+    // Drawing Scale Selector (Auto + standard presets 1:5..1:500 + Custom 1:N)
+    body = body.push(
+        row![
+            text("SCALE").size(10).color(theme::TEXT_MUTED),
+            space::horizontal(),
+            text(if floor_count > 1 {
+                "All floors use the same scale"
+            } else {
+                "Architectural scale (1:N)"
+            })
+            .size(10)
+            .color(theme::TEXT_MUTED),
+        ]
+        .align_y(alignment::Vertical::Center),
+    );
+
+    let mut scale_choices: Vec<ExportScaleChoice> =
+        Vec::with_capacity(STANDARD_EXPORT_SCALES.len() + 2);
+    scale_choices.push(ExportScaleChoice::Auto(auto_lbl.clone()));
+    for &s in STANDARD_EXPORT_SCALES {
+        scale_choices.push(ExportScaleChoice::Preset(s));
+    }
+    scale_choices.push(ExportScaleChoice::Custom);
+
+    let selected_scale = match opts.scale {
+        ExportScale::Auto => ExportScaleChoice::Auto(auto_lbl.clone()),
+        ExportScale::Preset(n) => ExportScaleChoice::Preset(n),
+        ExportScale::Custom(_) => ExportScaleChoice::Custom,
+    };
+
+    let scale_picker = pick_list(
+        scale_choices,
+        Some(selected_scale),
+        Message::SetExportScaleChoice,
+    )
+    .text_size(12)
+    .padding([6, 10])
+    .width(Length::Fill)
+    .style(theme::pick_list_style)
+    .menu_style(theme::pick_list_menu_style);
+
+    if matches!(opts.scale, ExportScale::Custom(_)) {
+        body = body.push(
+            row![
+                scale_picker,
+                text("1 :")
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .color(theme::TEXT_SECONDARY),
+                text_input("e.g. 40", &ui.custom_scale_buf)
+                    .on_input(Message::ExportCustomScaleChanged)
+                    .padding([6, 8])
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .width(Length::Fixed(104.0))
+                    .style(theme::input_style(ui.custom_scale_error.is_some())),
+            ]
+            .spacing(6)
+            .align_y(alignment::Vertical::Center),
+        );
+    } else {
+        body = body.push(scale_picker);
+    }
+
+    // Validation error banner (invalid custom page dimensions or custom scale)
+    if let Some(err) = &validation_err {
+        body = body.push(
+            container(
+                text(err.clone())
+                    .size(11)
+                    .color(theme::DANGER_RED_LIGHT),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgba(
+                    0.55, 0.14, 0.14, 0.22,
+                ))),
+                border: iced::Border {
+                    color: theme::DANGER_RED,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }),
+        );
+    }
+
+    // Live Overflow Warning Banner when a non-automatic scale doesn't fit on the page!
+    if validation_err.is_none() && report.has_overflow() {
+        let count = report.overflowing_floors.len();
+        let summary_title = if count == 1 {
+            format!(
+                "Warning: \"{}\" does not fit on the page at {resolved_lbl}",
+                report.overflowing_floors[0].floor_name
+            )
+        } else {
+            format!(
+                "Warning: {count} floors do not fit on the page at {resolved_lbl}"
+            )
+        };
+        let first = &report.overflowing_floors[0];
+        let detail_text = format!(
+            "{} ({} × {}) requires {:.0} × {:.0} mm at {resolved_lbl}, exceeding the {:.0} × {:.0} mm printable area — outer edges will be clipped. Choose a larger sheet or use {suggested_lbl} (or smaller).",
+            first.floor_name,
+            format_length(first.floor_w_m, settings.unit),
+            format_length(first.floor_h_m, settings.unit),
+            first.needed_w_mm,
+            first.needed_h_mm,
+            first.avail_w_mm,
+            first.avail_h_mm,
+        );
+
+        let suggested_preset = report.suggested_fit_scale_denom.round() as u32;
+        let fit_btn_choice = if STANDARD_EXPORT_SCALES.contains(&suggested_preset) {
+            ExportScaleChoice::Preset(suggested_preset)
+        } else {
+            ExportScaleChoice::Auto(auto_lbl.clone())
+        };
+
+        body = body.push(
+            container(
+                column![
+                    text(summary_title)
+                        .size(11.5)
+                        .color(theme::DRIFT_AMBER_LIGHT),
+                    text(detail_text)
+                        .size(10.5)
+                        .color(theme::TEXT_PRIMARY),
+                    row![
+                        button(text(format!("Switch to {suggested_lbl}")).size(10.5))
+                            .padding([4, 9])
+                            .style(theme::btn_secondary)
+                            .on_press(Message::SetExportScaleChoice(fit_btn_choice)),
+                        button(text(format!("Use Auto ({auto_lbl})")).size(10.5))
+                            .padding([4, 9])
+                            .style(theme::btn_secondary)
+                            .on_press(Message::SetExportScaleChoice(ExportScaleChoice::Auto(
+                                auto_lbl.clone(),
+                            ))),
+                    ]
+                    .spacing(6),
+                ]
+                .spacing(6),
+            )
+            .padding([9, 10])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgba(
+                    0.60, 0.39, 0.06, 0.22,
+                ))),
+                border: iced::Border {
+                    color: theme::DRIFT_AMBER,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }),
+        );
+    }
+
     // Resolution selector for PNG
     if opts.format == ExportFormat::Png {
         body = body.push(text("RESOLUTION").size(10).color(theme::TEXT_MUTED));
@@ -987,50 +1536,66 @@ pub fn view_export_modal<'a>(
                 .style(theme::checkbox_style)
                 .on_toggle(Message::ToggleExportTitleBlock),
             trace_cb,
+            checkbox(opts.include_annotations)
+                .label("Include per-floor annotations")
+                .size(14)
+                .text_size(12)
+                .spacing(7)
+                .style(theme::checkbox_style)
+                .on_toggle(Message::ToggleExportAnnotations),
             checkbox(opts.include_lock_badges)
-                .label("Include area-lock badges on rooms")
+                .label("Highlight locked room areas in green")
                 .size(14)
                 .text_size(12)
                 .spacing(7)
                 .style(theme::checkbox_style)
                 .on_toggle(Message::ToggleExportLockBadges),
         ]
-        .spacing(8),
+        .spacing(7),
     );
 
     // Output specification preview
+    let page_summary = opts.page_size.summary_label();
     let spec_line = match (opts.format, opts.scope) {
         (ExportFormat::Pdf, ExportScope::CurrentFloor) => {
-            format!("A4 Landscape · 1 page ({floor_name}) · Vector PDF 1.4")
+            format!("{page_summary} · Scale {resolved_lbl} · 1 page ({floor_name}) · Vector PDF 1.4")
         }
         (ExportFormat::Pdf, ExportScope::AllFloorsCombined) => {
-            format!("A4 Landscape · {floor_count} pages (all floors) · Vector PDF 1.4")
+            format!(
+                "{page_summary} · Scale {resolved_lbl} (uniform) · {floor_count} pages · Vector PDF 1.4"
+            )
         }
         (ExportFormat::Pdf, ExportScope::AllFloorsSeparate) => {
-            format!("{floor_count} separate A4 Landscape PDF files saved to chosen folder")
+            format!(
+                "{floor_count} separate {page_summary} PDF files at uniform {resolved_lbl} scale"
+            )
         }
         (ExportFormat::Png, ExportScope::CurrentFloor) => {
             let (w, h, _) = opts.png_pixel_dimensions(1);
-            format!("{w} × {h} px · Anti-aliased PNG · Floor: {floor_name}")
+            format!("{w} × {h} px · Scale {resolved_lbl} · PNG · Floor: {floor_name}")
         }
         (ExportFormat::Png, ExportScope::AllFloorsCombined) => {
             let (w, h, _) = opts.png_pixel_dimensions(floor_count);
-            format!("{w} × {h} px · Combined {floor_count}-floor board at unified scale")
+            format!("{w} × {h} px · {floor_count}-floor board at uniform {resolved_lbl} scale")
         }
         (ExportFormat::Png, ExportScope::AllFloorsSeparate) => {
             let (w, h, _) = opts.png_pixel_dimensions(1);
-            format!("{floor_count} separate PNG files ({w} × {h} px each) in chosen folder")
+            format!(
+                "{floor_count} separate PNG files ({w} × {h} px) at uniform {resolved_lbl} scale"
+            )
         }
         (ExportFormat::Svg, ExportScope::CurrentFloor) => {
             let (w, h) = opts.svg_logical_dimensions(1);
-            format!("{w:.0} × {h:.0} viewBox · Vector SVG · Floor: {floor_name}")
+            format!("{w:.0} × {h:.0} viewBox · Scale {resolved_lbl} · Vector SVG · {floor_name}")
         }
         (ExportFormat::Svg, ExportScope::AllFloorsCombined) => {
             let (w, h) = opts.svg_logical_dimensions(floor_count);
-            format!("{w:.0} × {h:.0} viewBox · Combined {floor_count}-floor SVG at unified scale")
+            format!(
+                "{w:.0} × {h:.0} viewBox · {floor_count}-floor SVG at uniform {resolved_lbl} scale"
+            )
         }
         (ExportFormat::Svg, ExportScope::AllFloorsSeparate) => {
-            format!("{floor_count} separate Vector SVG files saved to chosen folder")
+            format!("{floor_count} separate Vector SVG files at uniform {resolved_lbl} scale")
         }
     };
 
@@ -1046,6 +1611,7 @@ pub fn view_export_modal<'a>(
         .style(theme::sub_surface),
     );
 
+    let can_export = !busy && validation_err.is_none();
     let export_cta = if busy {
         "Exporting…".to_string()
     } else if opts.scope == ExportScope::AllFloorsSeparate && floor_count > 1 {
@@ -1075,12 +1641,25 @@ pub fn view_export_modal<'a>(
                 .height(Length::Fixed(1.0))
                 .width(Length::Fill)
                 .style(theme::hairline_divider),
-            body,
+            container(scrollable(body.padding(Padding::from([2, 6]))))
+                .max_height(520.0)
+                .width(Length::Fill),
             container(space::horizontal())
                 .height(Length::Fixed(1.0))
                 .width(Length::Fill)
                 .style(theme::hairline_divider),
             row![
+                button(
+                    row![
+                        icons::eye(13.0, theme::TEXT_PRIMARY),
+                        text("Preview").size(12).color(theme::TEXT_PRIMARY),
+                    ]
+                    .spacing(6)
+                    .align_y(alignment::Vertical::Center),
+                )
+                .padding([7, 14])
+                .style(theme::btn_secondary)
+                .on_press_maybe(can_export.then_some(Message::OpenExportPreview)),
                 space::horizontal(),
                 button(text("Cancel").size(12))
                     .padding([7, 14])
@@ -1096,15 +1675,15 @@ pub fn view_export_modal<'a>(
                 )
                 .padding([7, 16])
                 .style(theme::btn_primary)
-                .on_press_maybe((!busy).then_some(Message::RunExportDialog)),
+                .on_press_maybe(can_export.then_some(Message::RunExportDialog)),
             ]
             .spacing(8)
             .align_y(alignment::Vertical::Center),
         ]
-        .spacing(14),
+        .spacing(12),
     )
     .padding(20)
-    .width(Length::Fixed(480.0))
+    .width(Length::Fixed(540.0))
     .style(theme::modal_card);
 
     mouse_area(

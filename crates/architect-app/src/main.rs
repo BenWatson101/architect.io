@@ -5,6 +5,7 @@
 mod canvas_view;
 mod chrome_views;
 mod color_picker;
+mod export_preview;
 mod icons;
 mod inspector_view;
 mod messages;
@@ -18,22 +19,27 @@ use architect_core::color::{
 };
 use architect_core::editor::{EditorState, GeometryNumericEdit, Toast, Tool};
 use architect_core::export::{
-    export_separate_files_to_dir, export_to_file, ExportOptions, ExportScope,
+    analyze_export_layout, export_separate_files_to_dir, export_to_file, parse_scale_denominator,
+    ExportOptions, ExportScale, ExportScope, PageSizePreset,
 };
-use architect_core::model::{AppSettings, PresenceRole, Project};
+use architect_core::model::{
+    AnnotationKind, AppSettings, PresenceRole, Project, ShapeGeometry, Vec2,
+};
 use architect_core::storage::LocalStore;
 use architect_core::units::{format_length_input, parse_area, parse_length};
 use canvas_view::DraftingCanvas;
 use chrome_views::{
     view_empty_floor_card, view_export_modal, view_header, view_help_modal,
-    view_inline_canvas_rename, view_status_bar, view_toast, view_tool_rail, HeaderUiState,
-    SavePillState,
+    view_inline_annot_text, view_inline_canvas_rename, view_poly_context_menu,
+    view_poly_edit_banner, view_status_bar, view_toast, view_tool_rail, ExportUiState,
+    HeaderUiState, PolyContextAction, SavePillState,
 };
+use export_preview::{view_export_preview_modal, ExportPreviewState};
 use iced::keyboard::{self, key::Named, Key};
 use iced::widget::{canvas, column, container, operation, row, space, stack, Id};
 use iced::{event, time, window, Element, Length, Size, Subscription, Task, Theme};
 use inspector_view::{view_inspector, InspectorUiState};
-use messages::{GeomFieldKey, GridChoice, Message};
+use messages::{ExportScaleChoice, GeomFieldKey, GridChoice, Message};
 use register_view::{view_register, RegisterUiState};
 use std::time::{Duration, Instant};
 
@@ -80,6 +86,20 @@ struct InlineCanvasRename {
     buf: String,
 }
 
+struct InlineAnnotText {
+    target_id: Option<String>,
+    world: Vec2,
+    screen_x: f32,
+    screen_y: f32,
+    buf: String,
+}
+
+struct PolyContextMenu {
+    screen_x: f32,
+    screen_y: f32,
+    action: PolyContextAction,
+}
+
 struct ArchitectApp {
     store: LocalStore,
     storage_dir_display: String,
@@ -91,10 +111,14 @@ struct ArchitectApp {
     header_ui: HeaderUiState,
     inspector_ui: InspectorUiState,
     inline_rename: Option<InlineCanvasRename>,
+    inline_annot_text: Option<InlineAnnotText>,
+    poly_context_menu: Option<PolyContextMenu>,
     help_open: bool,
     export_open: bool,
     export_busy: bool,
     export_opts: ExportOptions,
+    export_ui: ExportUiState,
+    export_preview: ExportPreviewState,
 
     canvas_size: (f64, f64),
     ctrl_held: bool,
@@ -130,10 +154,14 @@ impl ArchitectApp {
                 header_ui: HeaderUiState::default(),
                 inspector_ui: InspectorUiState::default(),
                 inline_rename: None,
+                inline_annot_text: None,
+                poly_context_menu: None,
                 help_open: false,
                 export_open: false,
                 export_busy: false,
                 export_opts: ExportOptions::default(),
+                export_ui: ExportUiState::default(),
+                export_preview: ExportPreviewState::default(),
                 canvas_size: (920.0, 720.0),
                 ctrl_held: false,
                 shift_held: false,
@@ -252,6 +280,8 @@ impl ArchitectApp {
         self.inspector_ui = InspectorUiState::default();
         self.inspector_ui.sync_from_anchor(&ed, &self.settings);
         self.inline_rename = None;
+        self.inline_annot_text = None;
+        self.poly_context_menu = None;
         self.help_open = false;
         self.export_open = false;
         self.export_busy = false;
@@ -426,6 +456,8 @@ impl ArchitectApp {
             Message::BackToRegister => {
                 self.flush_active_project_save();
                 self.inline_rename = None;
+                self.inline_annot_text = None;
+                self.poly_context_menu = None;
                 self.help_open = false;
                 self.export_open = false;
                 self.screen = Screen::Register;
@@ -507,6 +539,8 @@ impl ArchitectApp {
             }
             Message::SwitchFloor(floor_id) => {
                 self.inline_rename = None;
+                self.inline_annot_text = None;
+                self.poly_context_menu = None;
                 self.header_ui.renaming_floor_id = None;
                 self.inspector_ui.close_transient_popovers();
                 if let Screen::Editor(ed) = &mut self.screen {
@@ -518,6 +552,8 @@ impl ArchitectApp {
             }
             Message::AddFloor => {
                 self.inline_rename = None;
+                self.inline_annot_text = None;
+                self.poly_context_menu = None;
                 self.inspector_ui.close_transient_popovers();
                 let toast = if let Screen::Editor(ed) = &mut self.screen {
                     let t = ed.add_floor();
@@ -606,6 +642,8 @@ impl ArchitectApp {
             }
             Message::Undo => {
                 self.inline_rename = None;
+                self.inline_annot_text = None;
+                self.poly_context_menu = None;
                 self.inspector_ui.close_transient_popovers();
                 let toast = if let Screen::Editor(ed) = &mut self.screen {
                     let t = ed.undo();
@@ -620,6 +658,8 @@ impl ArchitectApp {
             }
             Message::Redo => {
                 self.inline_rename = None;
+                self.inline_annot_text = None;
+                self.poly_context_menu = None;
                 self.inspector_ui.close_transient_popovers();
                 let toast = if let Screen::Editor(ed) = &mut self.screen {
                     let t = ed.redo();
@@ -644,11 +684,26 @@ impl ArchitectApp {
                     if let Screen::Editor(ed) = &self.screen {
                         self.export_opts.include_grid = self.settings.grid;
                         self.export_opts.include_trace_below = ed.trace_below;
+                        self.export_opts.include_annotations = self.settings.show_annotations;
                         if ed.project.floors.len() <= 1 {
                             self.export_opts.scope = ExportScope::CurrentFloor;
                         }
                     }
+                    let u = self.export_opts.page_size.custom_unit;
+                    self.export_ui.custom_page_w_buf =
+                        u.format_dimension(self.export_opts.page_size.custom_w);
+                    self.export_ui.custom_page_h_buf =
+                        u.format_dimension(self.export_opts.page_size.custom_h);
+                    self.export_ui.custom_page_w_invalid = false;
+                    self.export_ui.custom_page_h_invalid = false;
+                    if let ExportScale::Custom(n) = self.export_opts.scale {
+                        self.export_ui.custom_scale_buf = format_scale_input(n);
+                        self.export_ui.custom_scale_error = None;
+                    }
                     self.help_open = false;
+                }
+                if !open {
+                    self.export_preview.open = false;
                 }
                 self.export_open = open;
                 Task::none()
@@ -665,6 +720,118 @@ impl ArchitectApp {
                 self.export_opts.png_scale = sc;
                 Task::none()
             }
+            Message::SetExportPagePreset(preset) => {
+                if preset == PageSizePreset::Custom
+                    && self.export_opts.page_size.preset != PageSizePreset::Custom
+                    && let Ok((w_pt, h_pt)) = self.export_opts.page_size.dimensions_pt()
+                {
+                    let u = self.export_opts.page_size.custom_unit;
+                    let w = u.from_points(w_pt);
+                    let h = u.from_points(h_pt);
+                    self.export_opts.page_size.custom_w = w;
+                    self.export_opts.page_size.custom_h = h;
+                    self.export_ui.custom_page_w_buf = u.format_dimension(w);
+                    self.export_ui.custom_page_h_buf = u.format_dimension(h);
+                    self.export_ui.custom_page_w_invalid = false;
+                    self.export_ui.custom_page_h_invalid = false;
+                }
+                self.export_opts.page_size.preset = preset;
+                Task::none()
+            }
+            Message::SetExportPageOrientation(orient) => {
+                self.export_opts.page_size.orientation = orient;
+                Task::none()
+            }
+            Message::SetExportCustomPaperUnit(new_unit) => {
+                let old_unit = self.export_opts.page_size.custom_unit;
+                if old_unit != new_unit {
+                    let w_pt = old_unit.to_points(self.export_opts.page_size.custom_w);
+                    let h_pt = old_unit.to_points(self.export_opts.page_size.custom_h);
+                    let new_w = new_unit.from_points(w_pt);
+                    let new_h = new_unit.from_points(h_pt);
+                    self.export_opts.page_size.custom_unit = new_unit;
+                    self.export_opts.page_size.custom_w = new_w;
+                    self.export_opts.page_size.custom_h = new_h;
+                    self.export_ui.custom_page_w_buf = new_unit.format_dimension(new_w);
+                    self.export_ui.custom_page_h_buf = new_unit.format_dimension(new_h);
+                    self.export_ui.custom_page_w_invalid = false;
+                    self.export_ui.custom_page_h_invalid = false;
+                }
+                Task::none()
+            }
+            Message::ExportCustomPageWidthChanged(s) => {
+                self.export_ui.custom_page_w_buf = s.clone();
+                match s.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => {
+                        self.export_opts.page_size.custom_w = v;
+                        self.export_ui.custom_page_w_invalid = false;
+                    }
+                    _ => {
+                        self.export_ui.custom_page_w_invalid = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::ExportCustomPageHeightChanged(s) => {
+                self.export_ui.custom_page_h_buf = s.clone();
+                match s.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => {
+                        self.export_opts.page_size.custom_h = v;
+                        self.export_ui.custom_page_h_invalid = false;
+                    }
+                    _ => {
+                        self.export_ui.custom_page_h_invalid = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::SetExportScaleChoice(choice) => {
+                match choice {
+                    ExportScaleChoice::Auto(_) => {
+                        self.export_opts.scale = ExportScale::Auto;
+                        self.export_ui.custom_scale_error = None;
+                    }
+                    ExportScaleChoice::Preset(n) => {
+                        self.export_opts.scale = ExportScale::Preset(n);
+                        self.export_ui.custom_scale_error = None;
+                    }
+                    ExportScaleChoice::Custom => {
+                        let init_denom = match self.export_opts.scale {
+                            ExportScale::Custom(n) => n,
+                            ExportScale::Preset(n) => f64::from(n),
+                            ExportScale::Auto => {
+                                if let Screen::Editor(ed) = &self.screen {
+                                    analyze_export_layout(
+                                        &ed.project,
+                                        &ed.active_floor_id,
+                                        &self.export_opts,
+                                    )
+                                    .auto_fit_scale_denom
+                                } else {
+                                    50.0
+                                }
+                            }
+                        };
+                        self.export_opts.scale = ExportScale::Custom(init_denom);
+                        self.export_ui.custom_scale_buf = format_scale_input(init_denom);
+                        self.export_ui.custom_scale_error = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::ExportCustomScaleChanged(s) => {
+                self.export_ui.custom_scale_buf = s.clone();
+                match parse_scale_denominator(&s) {
+                    Ok(denom) => {
+                        self.export_opts.scale = ExportScale::Custom(denom);
+                        self.export_ui.custom_scale_error = None;
+                    }
+                    Err(msg) => {
+                        self.export_ui.custom_scale_error = Some(msg);
+                    }
+                }
+                Task::none()
+            }
             Message::ToggleExportGrid(v) => {
                 self.export_opts.include_grid = v;
                 Task::none()
@@ -679,6 +846,71 @@ impl ArchitectApp {
             }
             Message::ToggleExportLockBadges(v) => {
                 self.export_opts.include_lock_badges = v;
+                Task::none()
+            }
+            Message::ToggleExportAnnotations(v) => {
+                self.export_opts.include_annotations = v;
+                Task::none()
+            }
+            Message::OpenExportPreview => {
+                let start_idx = if let Screen::Editor(ed) = &self.screen {
+                    let is_multi_page = match (self.export_opts.format, self.export_opts.scope) {
+                        (
+                            architect_core::export::ExportFormat::Pdf,
+                            ExportScope::AllFloorsCombined | ExportScope::AllFloorsSeparate,
+                        ) => ed.project.floors.len() > 1,
+                        (_, ExportScope::AllFloorsSeparate) => ed.project.floors.len() > 1,
+                        _ => false,
+                    };
+                    if is_multi_page {
+                        ed.project.floor_index(&ed.active_floor_id).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                self.export_preview.open = true;
+                self.export_preview.page_idx = start_idx;
+                self.export_preview.reset_view();
+                Task::none()
+            }
+            Message::CloseExportPreview => {
+                self.export_preview.open = false;
+                Task::none()
+            }
+            Message::ExportPreviewPage(idx) => {
+                self.export_preview.page_idx = idx;
+                Task::none()
+            }
+            Message::ExportPreviewPan { dx, dy } => {
+                self.export_preview.pan_by(dx, dy);
+                Task::none()
+            }
+            Message::ExportPreviewWheelZoom {
+                factor,
+                cursor_x,
+                cursor_y,
+                canvas_w,
+                canvas_h,
+                sheet_w,
+                sheet_h,
+            } => {
+                self.export_preview.zoom_at_cursor(
+                    factor, cursor_x, cursor_y, canvas_w, canvas_h, sheet_w, sheet_h,
+                );
+                Task::none()
+            }
+            Message::ExportPreviewZoomIn => {
+                self.export_preview.zoom_centered(1.25);
+                Task::none()
+            }
+            Message::ExportPreviewZoomOut => {
+                self.export_preview.zoom_centered(1.0 / 1.25);
+                Task::none()
+            }
+            Message::ExportPreviewFit => {
+                self.export_preview.reset_view();
                 Task::none()
             }
             Message::RunExportDialog => {
@@ -756,6 +988,7 @@ impl ArchitectApp {
                 self.export_busy = false;
                 match res {
                     Ok(Some(path)) => {
+                        self.export_preview.open = false;
                         self.export_open = false;
                         self.show_toast(Toast::success(format!("Exported to {path}")));
                     }
@@ -770,7 +1003,14 @@ impl ArchitectApp {
             // =================================================================
             Message::SelectTool(tool) => {
                 self.inline_rename = None;
+                self.inline_annot_text = None;
+                self.poly_context_menu = None;
                 self.inspector_ui.close_transient_popovers();
+                if tool.is_annotation() && !self.settings.show_annotations {
+                    self.settings.show_annotations = true;
+                    self.save_settings();
+                    self.show_toast(Toast::info("Annotations turned on"));
+                }
                 if let Screen::Editor(ed) = &mut self.screen {
                     ed.set_tool(tool);
                     self.inspector_ui.sync_from_anchor(ed, &self.settings);
@@ -803,6 +1043,18 @@ impl ArchitectApp {
             Message::ToggleDims(on) => {
                 self.settings.show_dims = on;
                 self.save_settings();
+                Task::none()
+            }
+            Message::ToggleAnnotations(on) => {
+                self.settings.show_annotations = on;
+                self.save_settings();
+                if !on
+                    && let Screen::Editor(ed) = &mut self.screen
+                    && ed.selected_annotation_id.is_some()
+                {
+                    ed.selected_annotation_id = None;
+                    self.inspector_ui.sync_from_anchor(ed, &self.settings);
+                }
                 Task::none()
             }
             Message::ToggleTraceBelow(on) => {
@@ -904,20 +1156,35 @@ impl ArchitectApp {
             } => {
                 self.canvas_size = (f64::from(canvas_w), f64::from(canvas_h));
                 self.inline_rename = None;
+                self.inline_annot_text = None;
+                self.poly_context_menu = None;
                 self.inspector_ui.close_transient_popovers();
+                let mut open_text_at: Option<Vec2> = None;
                 let toast = if let Screen::Editor(ed) = &mut self.screen {
-                    ed.pointer_down(
+                    let t = ed.pointer_down(
                         f64::from(x),
                         f64::from(y),
                         ctrl || self.ctrl_held,
                         middle,
                         &self.settings,
-                    )
+                    );
+                    open_text_at = ed.pending_text_placement.take();
+                    t
                 } else {
                     None
                 };
                 self.maybe_toast(toast);
                 self.sync_editor_after_mutation(true);
+                if let Some(world) = open_text_at {
+                    self.inline_annot_text = Some(InlineAnnotText {
+                        target_id: None,
+                        world,
+                        screen_x: x,
+                        screen_y: y,
+                        buf: String::new(),
+                    });
+                    return operation::focus(Id::new("canvas-inline-annot-text"));
+                }
                 Task::none()
             }
             Message::CanvasPointerMove {
@@ -953,11 +1220,43 @@ impl ArchitectApp {
                 canvas_h,
             } => {
                 self.canvas_size = (f64::from(canvas_w), f64::from(canvas_h));
+                self.poly_context_menu = None;
                 if let Screen::Editor(ed) = &mut self.screen {
                     let world = ed.viewport().s2w(f64::from(x), f64::from(y));
+
+                    // 1. Double-click existing Text annotation -> inline edit text
+                    if let Some(annot_id) =
+                        ed.hit_test_annotation(world, self.settings.show_annotations)
+                    {
+                        ed.select_annotation(&annot_id);
+                        if let Some(an) = ed.selected_annotation()
+                            && let AnnotationKind::Text { pos, content, .. } = &an.kind
+                        {
+                            let (sx, sy) = ed.viewport().w2s(*pos);
+                            self.inline_annot_text = Some(InlineAnnotText {
+                                target_id: Some(an.id.clone()),
+                                world: *pos,
+                                screen_x: sx,
+                                screen_y: sy,
+                                buf: content.clone(),
+                            });
+                            self.inspector_ui.sync_from_anchor(ed, &self.settings);
+                            return operation::focus(Id::new("canvas-inline-annot-text"));
+                        }
+                    }
+
+                    // 2. Double-click room presence -> vertex edit for Free-Draw Poly, inline rename for others
                     if let Some(pr_id) = ed.hit_test_presence(world) {
                         ed.select_presence(&pr_id, false);
-                        if let Some(fp) = ed.anchor_footprint() {
+                        if let Some(fp) = ed.anchor_footprint().cloned() {
+                            if matches!(fp.geometry, ShapeGeometry::Poly { .. }) {
+                                ed.enter_poly_vertex_edit(&fp.id);
+                                self.inspector_ui.sync_from_anchor(ed, &self.settings);
+                                self.show_toast(Toast::info(
+                                    "Vertex edit mode: drag vertices, right-click edge to add, right-click vertex to remove",
+                                ));
+                                return Task::none();
+                            }
                             let (cx, cy) = ed.viewport().w2s(fp.geometry.center());
                             self.inline_rename = Some(InlineCanvasRename {
                                 fp_id: fp.id.clone(),
@@ -968,6 +1267,48 @@ impl ArchitectApp {
                             self.inspector_ui.sync_from_anchor(ed, &self.settings);
                             return operation::focus(Id::new("canvas-inline-label"));
                         }
+                    }
+                }
+                Task::none()
+            }
+            Message::CanvasRightClick {
+                x,
+                y,
+                canvas_w,
+                canvas_h,
+            } => {
+                self.canvas_size = (f64::from(canvas_w), f64::from(canvas_h));
+                self.poly_context_menu = None;
+                if let Screen::Editor(ed) = &self.screen
+                    && let Some(fp_id) = ed.editing_poly_fp_id.clone()
+                {
+                    if let Some(vi) = ed.hit_test_poly_vertex(f64::from(x), f64::from(y)) {
+                        let can_remove = ed
+                            .project
+                            .footprint(&fp_id)
+                            .is_some_and(|fp| matches!(&fp.geometry, ShapeGeometry::Poly { pts } if pts.len() > 3));
+                        self.poly_context_menu = Some(PolyContextMenu {
+                            screen_x: x,
+                            screen_y: y,
+                            action: PolyContextAction::RemoveVertex {
+                                fp_id,
+                                vertex_idx: vi,
+                                can_remove,
+                            },
+                        });
+                    } else if let Some((edge_i, proj_world)) =
+                        ed.hit_test_poly_edge(f64::from(x), f64::from(y))
+                    {
+                        self.poly_context_menu = Some(PolyContextMenu {
+                            screen_x: x,
+                            screen_y: y,
+                            action: PolyContextAction::InsertOnEdge {
+                                fp_id,
+                                after_idx: edge_i,
+                                world_x: proj_world.x,
+                                world_y: proj_world.y,
+                            },
+                        });
                     }
                 }
                 Task::none()
@@ -1012,6 +1353,290 @@ impl ArchitectApp {
             }
             Message::CancelInlineCanvasLabel => {
                 self.inline_rename = None;
+                Task::none()
+            }
+            Message::InlineAnnotTextChanged(s) => {
+                if let Some(it) = &mut self.inline_annot_text {
+                    it.buf = s;
+                }
+                Task::none()
+            }
+            Message::CommitInlineAnnotText => {
+                if let Some(it) = self.inline_annot_text.take() {
+                    if let Screen::Editor(ed) = &mut self.screen {
+                        if let Some(id) = it.target_id {
+                            ed.update_annotation_text(&id, &it.buf);
+                        } else {
+                            ed.add_text_annotation(it.world, &it.buf);
+                        }
+                    }
+                    self.sync_editor_after_mutation(true);
+                }
+                Task::none()
+            }
+            Message::CancelInlineAnnotText => {
+                self.inline_annot_text = None;
+                Task::none()
+            }
+
+            // =================================================================
+            // FREE-DRAW POLYGON VERTEX EDITING
+            // =================================================================
+            Message::EnterPolyVertexEdit => {
+                if let Screen::Editor(ed) = &mut self.screen
+                    && let Some(fp_id) = ed.anchor_footprint().map(|f| f.id.clone())
+                {
+                    ed.enter_poly_vertex_edit(&fp_id);
+                    self.inspector_ui.sync_from_anchor(ed, &self.settings);
+                }
+                Task::none()
+            }
+            Message::ExitPolyVertexEdit => {
+                self.poly_context_menu = None;
+                if let Screen::Editor(ed) = &mut self.screen {
+                    ed.exit_poly_vertex_edit();
+                    self.inspector_ui.sync_from_anchor(ed, &self.settings);
+                }
+                Task::none()
+            }
+            Message::PolyMenuInsertVertex {
+                fp_id,
+                after_idx,
+                world_x,
+                world_y,
+            } => {
+                self.poly_context_menu = None;
+                let res = if let Screen::Editor(ed) = &mut self.screen {
+                    Some(ed.insert_poly_vertex(&fp_id, after_idx, Vec2::new(world_x, world_y)))
+                } else {
+                    None
+                };
+                if let Some(r) = res {
+                    match r {
+                        Ok(t) => {
+                            self.show_toast(t);
+                            self.sync_editor_after_mutation(true);
+                        }
+                        Err(e) => self.show_toast(Toast::error(e)),
+                    }
+                }
+                Task::none()
+            }
+            Message::PolyMenuRemoveVertex { fp_id, vertex_idx } => {
+                self.poly_context_menu = None;
+                let res = if let Screen::Editor(ed) = &mut self.screen {
+                    Some(ed.remove_poly_vertex(&fp_id, vertex_idx))
+                } else {
+                    None
+                };
+                if let Some(r) = res {
+                    match r {
+                        Ok(t) => {
+                            self.show_toast(t);
+                            self.sync_editor_after_mutation(true);
+                        }
+                        Err(e) => self.show_toast(Toast::error(e)),
+                    }
+                }
+                Task::none()
+            }
+            Message::ClosePolyContextMenu => {
+                self.poly_context_menu = None;
+                Task::none()
+            }
+
+            // =================================================================
+            // PER-FLOOR ANNOTATIONS INSPECTOR & TOOL OPTIONS
+            // =================================================================
+            Message::SetAnnotColor(hex) => {
+                if let Some(norm) = normalize_hex(&hex) {
+                    if let Screen::Editor(ed) = &mut self.screen {
+                        if let Some(id) = ed.selected_annotation_id.clone() {
+                            let _ = ed.set_annotation_color(&id, &norm);
+                        }
+                        if ed.tool == Tool::AnnotHighlighter {
+                            ed.annot_config.highlighter_color = norm.clone();
+                        } else if ed.tool.is_annotation() {
+                            ed.annot_config.color = norm.clone();
+                        }
+                    }
+                    self.inspector_ui.annot_hex_buf = norm;
+                    self.inspector_ui.annot_hex_invalid = false;
+                    self.sync_editor_after_mutation(false);
+                }
+                Task::none()
+            }
+            Message::AnnotHexChanged(s) => {
+                self.inspector_ui.annot_hex_buf = s;
+                self.inspector_ui.annot_hex_invalid = false;
+                Task::none()
+            }
+            Message::CommitAnnotHex => {
+                let raw = self.inspector_ui.annot_hex_buf.clone();
+                let Some(norm) = normalize_hex(&raw) else {
+                    self.inspector_ui.annot_hex_invalid = true;
+                    self.show_toast(Toast::error("Enter a valid hex colour like #DC2626"));
+                    return Task::none();
+                };
+                if let Screen::Editor(ed) = &mut self.screen {
+                    if let Some(id) = ed.selected_annotation_id.clone() {
+                        let _ = ed.set_annotation_color(&id, &norm);
+                    }
+                    if ed.tool == Tool::AnnotHighlighter {
+                        ed.annot_config.highlighter_color = norm.clone();
+                    } else if ed.tool.is_annotation() {
+                        ed.annot_config.color = norm.clone();
+                    }
+                }
+                self.inspector_ui.annot_hex_buf = norm;
+                self.inspector_ui.annot_hex_invalid = false;
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::SetAnnotStrokeWidth(w) => {
+                if let Screen::Editor(ed) = &mut self.screen {
+                    if let Some(id) = ed.selected_annotation_id.clone() {
+                        ed.set_annotation_stroke_width(&id, w);
+                    } else if ed.tool == Tool::AnnotHighlighter {
+                        ed.annot_config.highlighter_width = w;
+                    } else {
+                        ed.annot_config.stroke_width = w;
+                    }
+                }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::SetAnnotLineStartArrow(arrow) => {
+                if let Screen::Editor(ed) = &mut self.screen {
+                    if let Some(id) = ed.selected_annotation_id.clone() {
+                        ed.set_line_style(&id, Some(arrow), None, None);
+                    }
+                    if ed.tool == Tool::AnnotLine {
+                        ed.annot_config.start_arrow = arrow;
+                    }
+                }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::SetAnnotLineEndArrow(arrow) => {
+                if let Screen::Editor(ed) = &mut self.screen {
+                    if let Some(id) = ed.selected_annotation_id.clone() {
+                        ed.set_line_style(&id, None, Some(arrow), None);
+                    }
+                    if ed.tool == Tool::AnnotLine {
+                        ed.annot_config.end_arrow = arrow;
+                    }
+                }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::ToggleAnnotLineDashed(v) => {
+                if let Screen::Editor(ed) = &mut self.screen {
+                    if let Some(id) = ed.selected_annotation_id.clone() {
+                        ed.set_line_style(&id, None, None, Some(v));
+                    }
+                    if ed.tool == Tool::AnnotLine {
+                        ed.annot_config.line_dashed = v;
+                    }
+                }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::AnnotTextContentChanged(s) => {
+                self.inspector_ui.annot_text_buf = s;
+                Task::none()
+            }
+            Message::CommitAnnotTextContent => {
+                let txt = self.inspector_ui.annot_text_buf.clone();
+                if let Screen::Editor(ed) = &mut self.screen
+                    && let Some(id) = ed.selected_annotation_id.clone()
+                {
+                    ed.update_annotation_text(&id, &txt);
+                }
+                self.sync_editor_after_mutation(true);
+                Task::none()
+            }
+            Message::SetAnnotTextSize(sz) => {
+                if let Screen::Editor(ed) = &mut self.screen {
+                    if let Some(id) = ed.selected_annotation_id.clone() {
+                        ed.set_text_style(&id, Some(sz), None);
+                    } else {
+                        ed.annot_config.text_size = sz;
+                    }
+                }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::ToggleAnnotTextBold(b) => {
+                if let Screen::Editor(ed) = &mut self.screen {
+                    if let Some(id) = ed.selected_annotation_id.clone() {
+                        ed.set_text_style(&id, None, Some(b));
+                    } else {
+                        ed.annot_config.text_bold = b;
+                    }
+                }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::SetAnnotSymbolKind(sym) => {
+                if let Screen::Editor(ed) = &mut self.screen {
+                    if let Some(id) = ed.selected_annotation_id.clone() {
+                        ed.set_symbol_style(&id, Some(sym), None, None);
+                    }
+                    if ed.tool == Tool::AnnotSymbol {
+                        ed.annot_config.symbol = sym;
+                        if !sym.is_enclosed() {
+                            ed.annot_config.symbol_filled = false;
+                        }
+                    }
+                }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::ToggleAnnotSymbolFilled(filled) => {
+                if let Screen::Editor(ed) = &mut self.screen {
+                    if let Some(id) = ed.selected_annotation_id.clone() {
+                        ed.set_symbol_style(&id, None, Some(filled), None);
+                    }
+                    if ed.tool == Tool::AnnotSymbol {
+                        ed.annot_config.symbol_filled = filled;
+                    }
+                }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::AnnotSymbolRotChanged(s) => {
+                self.inspector_ui.annot_sym_rot_buf = s;
+                self.inspector_ui.annot_sym_rot_invalid = false;
+                Task::none()
+            }
+            Message::CommitAnnotSymbolRot => {
+                let raw = self.inspector_ui.annot_sym_rot_buf.trim().trim_end_matches('°');
+                match raw.parse::<f64>() {
+                    Ok(deg) if deg.is_finite() => {
+                        if let Screen::Editor(ed) = &mut self.screen
+                            && let Some(id) = ed.selected_annotation_id.clone()
+                        {
+                            ed.set_symbol_style(&id, None, None, Some(deg));
+                        }
+                        self.inspector_ui.annot_sym_rot_invalid = false;
+                        self.sync_editor_after_mutation(true);
+                    }
+                    _ => {
+                        self.inspector_ui.annot_sym_rot_invalid = true;
+                        self.show_toast(Toast::error("Enter a valid angle in degrees"));
+                    }
+                }
+                Task::none()
+            }
+            Message::DeleteSelectedAnnotation => {
+                let toast = if let Screen::Editor(ed) = &mut self.screen {
+                    ed.delete_selected_annotation()
+                } else {
+                    None
+                };
+                self.maybe_toast(toast);
+                self.sync_editor_after_mutation(true);
                 Task::none()
             }
 
@@ -1180,35 +1805,47 @@ impl ArchitectApp {
                     .get(&key)
                     .cloned()
                     .unwrap_or_default();
-                let Some(meters) = parse_length(&raw, self.settings.unit) else {
-                    self.inspector_ui.geom_invalid.insert(key, true);
-                    self.show_toast(Toast::error("Enter a valid dimension"));
-                    return Task::none();
-                };
-                let edit = match key {
-                    GeomFieldKey::RectX => GeometryNumericEdit::RectX(meters),
-                    GeomFieldKey::RectY => GeometryNumericEdit::RectY(meters),
-                    GeomFieldKey::RectW => GeometryNumericEdit::RectW(meters),
-                    GeomFieldKey::RectH => GeometryNumericEdit::RectH(meters),
-                    GeomFieldKey::CircleCx => GeometryNumericEdit::CircleCx(meters),
-                    GeomFieldKey::CircleCy => GeometryNumericEdit::CircleCy(meters),
-                    GeomFieldKey::CircleR => GeometryNumericEdit::CircleR(meters),
-                    GeomFieldKey::TriX(i) => GeometryNumericEdit::TriVertex {
-                        index: i,
-                        x: Some(meters),
-                        y: None,
-                    },
-                    GeomFieldKey::TriY(i) => GeometryNumericEdit::TriVertex {
-                        index: i,
-                        x: None,
-                        y: Some(meters),
-                    },
-                    GeomFieldKey::LX => GeometryNumericEdit::LX(meters),
-                    GeomFieldKey::LY => GeometryNumericEdit::LY(meters),
-                    GeomFieldKey::LW => GeometryNumericEdit::LW(meters),
-                    GeomFieldKey::LH => GeometryNumericEdit::LH(meters),
-                    GeomFieldKey::LLegW => GeometryNumericEdit::LLegW(meters),
-                    GeomFieldKey::LLegH => GeometryNumericEdit::LLegH(meters),
+                let edit = if key == GeomFieldKey::RotationDeg {
+                    match raw.trim().trim_end_matches('°').parse::<f64>() {
+                        Ok(deg) if deg.is_finite() => GeometryNumericEdit::RotationDeg(deg),
+                        _ => {
+                            self.inspector_ui.geom_invalid.insert(key, true);
+                            self.show_toast(Toast::error("Enter a valid rotation angle in degrees"));
+                            return Task::none();
+                        }
+                    }
+                } else {
+                    let Some(meters) = parse_length(&raw, self.settings.unit) else {
+                        self.inspector_ui.geom_invalid.insert(key, true);
+                        self.show_toast(Toast::error("Enter a valid dimension"));
+                        return Task::none();
+                    };
+                    match key {
+                        GeomFieldKey::RectX => GeometryNumericEdit::RectX(meters),
+                        GeomFieldKey::RectY => GeometryNumericEdit::RectY(meters),
+                        GeomFieldKey::RectW => GeometryNumericEdit::RectW(meters),
+                        GeomFieldKey::RectH => GeometryNumericEdit::RectH(meters),
+                        GeomFieldKey::CircleCx => GeometryNumericEdit::CircleCx(meters),
+                        GeomFieldKey::CircleCy => GeometryNumericEdit::CircleCy(meters),
+                        GeomFieldKey::CircleR => GeometryNumericEdit::CircleR(meters),
+                        GeomFieldKey::TriX(i) => GeometryNumericEdit::TriVertex {
+                            index: i,
+                            x: Some(meters),
+                            y: None,
+                        },
+                        GeomFieldKey::TriY(i) => GeometryNumericEdit::TriVertex {
+                            index: i,
+                            x: None,
+                            y: Some(meters),
+                        },
+                        GeomFieldKey::LX => GeometryNumericEdit::LX(meters),
+                        GeomFieldKey::LY => GeometryNumericEdit::LY(meters),
+                        GeomFieldKey::LW => GeometryNumericEdit::LW(meters),
+                        GeomFieldKey::LH => GeometryNumericEdit::LH(meters),
+                        GeomFieldKey::LLegW => GeometryNumericEdit::LLegW(meters),
+                        GeomFieldKey::LLegH => GeometryNumericEdit::LLegH(meters),
+                        GeomFieldKey::RotationDeg => unreachable!(),
+                    }
                 };
                 let res = if let Screen::Editor(ed) = &mut self.screen {
                     ed.anchor_footprint()
@@ -1279,7 +1916,7 @@ impl ArchitectApp {
             Message::ToggleRoomShowLabel(v) => {
                 if let Screen::Editor(ed) = &mut self.screen
                     && let Some(id) = ed.anchor_footprint().map(|f| f.id.clone()) {
-                        ed.set_footprint_annotations(&id, Some(v), None);
+                        ed.set_footprint_annotations(&id, Some(v), None, None);
                     }
                 self.sync_editor_after_mutation(false);
                 Task::none()
@@ -1287,7 +1924,15 @@ impl ArchitectApp {
             Message::ToggleRoomShowDims(v) => {
                 if let Screen::Editor(ed) = &mut self.screen
                     && let Some(id) = ed.anchor_footprint().map(|f| f.id.clone()) {
-                        ed.set_footprint_annotations(&id, None, Some(v));
+                        ed.set_footprint_annotations(&id, None, Some(v), None);
+                    }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::ToggleRoomShowArea(v) => {
+                if let Screen::Editor(ed) = &mut self.screen
+                    && let Some(id) = ed.anchor_footprint().map(|f| f.id.clone()) {
+                        ed.set_footprint_annotations(&id, None, None, Some(v));
                     }
                 self.sync_editor_after_mutation(false);
                 Task::none()
@@ -1658,6 +2303,7 @@ impl ArchitectApp {
                 self.shift_held = mods.shift();
                 if let Screen::Editor(ed) = &mut self.screen {
                     ed.alt_held = mods.alt();
+                    ed.shift_held = mods.shift();
                 }
                 return Task::none();
             }
@@ -1674,6 +2320,10 @@ impl ArchitectApp {
                 let ctrl = modifiers.control() || modifiers.logo();
                 self.ctrl_held = ctrl;
                 self.shift_held = modifiers.shift();
+                if let Screen::Editor(ed) = &mut self.screen {
+                    ed.alt_held = modifiers.alt();
+                    ed.shift_held = modifiers.shift();
+                }
 
                 // Escape ALWAYS cancels the innermost active interaction cleanly.
                 if matches!(key, Key::Named(Named::Escape)) {
@@ -1682,6 +2332,41 @@ impl ArchitectApp {
 
                 // If a text input captured this key, do NOT run single-key canvas shortcuts.
                 if captured {
+                    return Task::none();
+                }
+
+                if self.export_preview.open {
+                    let page_count = if let Screen::Editor(ed) = &self.screen {
+                        match (self.export_opts.format, self.export_opts.scope) {
+                            (
+                                architect_core::export::ExportFormat::Pdf,
+                                ExportScope::AllFloorsCombined | ExportScope::AllFloorsSeparate,
+                            ) => ed.project.floors.len(),
+                            (_, ExportScope::AllFloorsSeparate) => ed.project.floors.len(),
+                            _ => 1,
+                        }
+                    } else {
+                        1
+                    };
+                    match key {
+                        Key::Named(Named::ArrowLeft | Named::PageUp) => {
+                            if self.export_preview.page_idx > 0 {
+                                self.export_preview.page_idx -= 1;
+                            }
+                        }
+                        Key::Named(Named::ArrowRight | Named::PageDown) => {
+                            if self.export_preview.page_idx + 1 < page_count {
+                                self.export_preview.page_idx += 1;
+                            }
+                        }
+                        Key::Character(ref ch) => match ch.to_ascii_lowercase().as_str() {
+                            "f" | "0" => self.export_preview.reset_view(),
+                            "+" | "=" => self.export_preview.zoom_centered(1.25),
+                            "-" | "_" => self.export_preview.zoom_centered(1.0 / 1.25),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
                     return Task::none();
                 }
 
@@ -1747,6 +2432,12 @@ impl ArchitectApp {
                         "c" => return self.update(Message::SelectTool(Tool::Circle)),
                         "t" => return self.update(Message::SelectTool(Tool::Tri)),
                         "l" => return self.update(Message::SelectTool(Tool::L)),
+                        "p" => return self.update(Message::SelectTool(Tool::FreeDraw)),
+                        "a" => return self.update(Message::SelectTool(Tool::AnnotLine)),
+                        "x" => return self.update(Message::SelectTool(Tool::AnnotText)),
+                        "b" => return self.update(Message::SelectTool(Tool::AnnotScribble)),
+                        "h" => return self.update(Message::SelectTool(Tool::AnnotHighlighter)),
+                        "s" => return self.update(Message::SelectTool(Tool::AnnotSymbol)),
                         "f" => return self.update(Message::ZoomFit),
                         "?" => return self.update(Message::ToggleHelp(true)),
                         _ => {}
@@ -1772,12 +2463,24 @@ impl ArchitectApp {
             self.help_open = false;
             return Task::none();
         }
+        if self.export_preview.open {
+            self.export_preview.open = false;
+            return Task::none();
+        }
         if self.export_open {
             self.export_open = false;
             return Task::none();
         }
         if self.inline_rename.is_some() {
             self.inline_rename = None;
+            return Task::none();
+        }
+        if self.inline_annot_text.is_some() {
+            self.inline_annot_text = None;
+            return Task::none();
+        }
+        if self.poly_context_menu.is_some() {
+            self.poly_context_menu = None;
             return Task::none();
         }
         if self.header_ui.renaming_project {
@@ -1803,7 +2506,12 @@ impl ArchitectApp {
         }
 
         if let Screen::Editor(ed) = &mut self.screen {
-            // 1. Mid-drag cancel takes top priority (restores pre-drag snapshot with zero history pollution).
+            // 1. Delete unclosed Free-Draw boundary sketch cleanly on Esc.
+            if ed.cancel_free_draw() {
+                self.show_toast(Toast::info("Unclosed sketch discarded"));
+                return Task::none();
+            }
+            // 2. Mid-drag cancel takes priority (restores pre-drag snapshot with zero history pollution).
             if ed.cancel_gesture() {
                 self.inspector_ui.sync_from_anchor(ed, &self.settings);
                 self.header_ui.save_pill = if ed.revision == self.last_saved_revision {
@@ -1813,7 +2521,13 @@ impl ArchitectApp {
                 };
                 return Task::none();
             }
-            // 2. Popovers: Custom picker returns to palette first; palette closes next.
+            // 3. Exit Free-Draw polygon vertex-edit mode cleanly.
+            if ed.editing_poly_fp_id.is_some() {
+                ed.exit_poly_vertex_edit();
+                self.inspector_ui.sync_from_anchor(ed, &self.settings);
+                return Task::none();
+            }
+            // 4. Popovers: Custom picker returns to palette first; palette closes next.
             if self.inspector_ui.custom_picker_open {
                 self.inspector_ui.custom_picker_open = false;
                 self.inspector_ui.fill_popover_open = true;
@@ -1828,12 +2542,13 @@ impl ArchitectApp {
                 self.inspector_ui.close_transient_popovers();
                 return Task::none();
             }
-            // 3. Exit draw tool back to Select, or clear selection.
+            // 5. Exit draw/annotation tool back to Select, or clear selection.
             if ed.tool != Tool::Select {
                 ed.set_tool(Tool::Select);
+                self.inspector_ui.sync_from_anchor(ed, &self.settings);
                 return Task::none();
             }
-            if !ed.selection.is_empty() {
+            if !ed.selection.is_empty() || ed.selected_annotation_id.is_some() {
                 ed.clear_selection();
                 self.inspector_ui.sync_from_anchor(ed, &self.settings);
             }
@@ -1854,16 +2569,22 @@ impl ArchitectApp {
                     editor: ed,
                     settings: &self.settings,
                     ctrl_held: self.ctrl_held,
-                    modal_open: self.help_open || self.export_open,
+                    modal_open: self.help_open || self.export_open || self.export_preview.open,
                 })
                 .width(Length::Fill)
                 .height(Length::Fill);
 
                 let mut canvas_layers: Vec<Element<'_, Message>> = vec![drafting.into()];
 
-                // Empty floor invitation card (only when floor empty and select tool active)
-                let floor_empty = ed.active_floor().is_some_and(|f| f.rooms.is_empty());
-                if floor_empty && ed.tool == Tool::Select && !ed.is_dragging() {
+                // Empty floor invitation card (only when floor empty, select tool active, and not sketching)
+                let floor_empty = ed
+                    .active_floor()
+                    .is_some_and(|f| f.rooms.is_empty() && f.annotations.is_empty());
+                if floor_empty
+                    && ed.tool == Tool::Select
+                    && !ed.is_dragging()
+                    && ed.free_draw_draft.is_none()
+                {
                     canvas_layers.push(
                         container(view_empty_floor_card())
                             .width(Length::Fill)
@@ -1874,9 +2595,28 @@ impl ArchitectApp {
                     );
                 }
 
+                // Polygon vertex-edit banner
+                if ed.editing_poly_fp_id.is_some() {
+                    canvas_layers.push(view_poly_edit_banner());
+                }
+
                 // Floating on-canvas inline room rename input
                 if let Some(ir) = &self.inline_rename {
                     canvas_layers.push(view_inline_canvas_rename(ir.screen_x, ir.screen_y, &ir.buf));
+                }
+
+                // Floating on-canvas inline text annotation input
+                if let Some(it) = &self.inline_annot_text {
+                    canvas_layers.push(view_inline_annot_text(it.screen_x, it.screen_y, &it.buf));
+                }
+
+                // Right-click vertex / edge context menu (Free-Draw vertex edit mode)
+                if let Some(menu) = &self.poly_context_menu {
+                    canvas_layers.push(view_poly_context_menu(
+                        menu.screen_x,
+                        menu.screen_y,
+                        &menu.action,
+                    ));
                 }
 
                 let canvas_area = stack(canvas_layers)
@@ -1928,10 +2668,36 @@ impl ArchitectApp {
         if self.export_open
             && let Screen::Editor(ed) = &self.screen
         {
-            layers.push(view_export_modal(ed, &self.export_opts, self.export_busy));
+            layers.push(view_export_modal(
+                ed,
+                &self.settings,
+                &self.export_opts,
+                &self.export_ui,
+                self.export_busy,
+            ));
+        }
+        if self.export_preview.open
+            && let Screen::Editor(ed) = &self.screen
+        {
+            layers.push(view_export_preview_modal(
+                ed,
+                &self.settings,
+                &self.export_opts,
+                &self.export_preview,
+                self.export_busy,
+            ));
         }
 
         stack(layers).width(Length::Fill).height(Length::Fill).into()
+    }
+}
+
+fn format_scale_input(denom: f64) -> String {
+    if (denom - denom.round()).abs() < 1e-4 {
+        format!("{}", denom.round() as u64)
+    } else {
+        let s = format!("{denom:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 
