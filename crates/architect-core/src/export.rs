@@ -5,7 +5,7 @@
 //! (SVG/PNG at a unified true scale), and batch per-floor file export to a folder.
 
 use crate::color::hex_to_rgb;
-use crate::geometry::{symbol_primitives, SymbolPrimitive, AREA_EPS};
+use crate::geometry::{compute_leader_elbow, symbol_primitives, SymbolPrimitive, AREA_EPS};
 use crate::model::{
     Annotation, AnnotationKind, AppSettings, ArrowEnd, BBox, Floor, Footprint, PresenceRole,
     Project, ShapeGeometry, Vec2,
@@ -664,7 +664,7 @@ fn floor_content_bbox(
     }
     if include_annotations {
         for an in &floor.annotations {
-            push(an.bbox());
+            push(an.bbox_in_project(project, &floor.id));
         }
     }
     if include_trace_below
@@ -1795,7 +1795,7 @@ fn write_svg_title_block(
     let bar_px = (bar_m * scale_px_per_m).min(180.0);
     let scale_caption = format!("SCALE {}", format_scale_ratio(scale_denom));
     let bar_x = x + w * 0.5 - bar_px * 0.5;
-    let bar_y = y + 36.0;
+    let bar_y = y + h * 0.45;
 
     let _ = writeln!(
         out,
@@ -1814,16 +1814,17 @@ fn write_svg_title_block(
             out,
             r##"    <rect x="{bx:.2}" y="{by:.2}" width="{bhw:.2}" height="6" fill="#1B2530" />
     <rect x="{bx2:.2}" y="{by:.2}" width="{bhw:.2}" height="6" fill="#F7F6F1" stroke="#1B2530" stroke-width="1" />
-    <text x="{bx:.2}" y="{bt:.2}" text-anchor="start" font-family="Consolas, Courier New, monospace" font-size="10" fill="#52616D">0</text>
-    <text x="{bmid:.2}" y="{bt:.2}" text-anchor="middle" font-family="Consolas, Courier New, monospace" font-size="10" fill="#52616D">{sc_lbl}</text>
-    <text x="{bend:.2}" y="{bt:.2}" text-anchor="end" font-family="Consolas, Courier New, monospace" font-size="10" fill="#1B2530">{blbl}</text>"##,
+    <text x="{bmid:.2}" y="{bt_top:.2}" text-anchor="middle" font-family="Consolas, Courier New, monospace" font-size="10" fill="#52616D">{sc_lbl}</text>
+    <text x="{bx:.2}" y="{bt_bot:.2}" text-anchor="start" font-family="Consolas, Courier New, monospace" font-size="10" fill="#52616D">0</text>
+    <text x="{bend:.2}" y="{bt_bot:.2}" text-anchor="end" font-family="Consolas, Courier New, monospace" font-size="10" fill="#1B2530">{blbl}</text>"##,
             bx = bar_x,
             by = bar_y,
             bhw = bar_px * 0.5,
             bx2 = bar_x + bar_px * 0.5,
             bmid = bar_x + bar_px * 0.5,
             bend = bar_x + bar_px,
-            bt = bar_y - 6.0,
+            bt_top = bar_y - 6.0,
+            bt_bot = bar_y + 18.0,
             sc_lbl = xml_escape(&scale_caption),
             blbl = xml_escape(&bar_label),
         );
@@ -1898,10 +1899,13 @@ fn write_svg_floor_viewport(
         }
     }
 
+    let ts = settings.text_size_scale();
+
     // Optional lower-floor alignment trace
     if options.include_trace_below
         && let Some(below) = project.floor_below(&floor.id)
     {
+        let trace_sz = (11.0 * ts).clamp(5.0, 48.0);
         let _ = writeln!(out, r#"    <g opacity="0.28">"#);
         for pr in &below.rooms {
             if let Some(fp) = project.footprint(&pr.fp_id) {
@@ -1909,7 +1913,7 @@ fn write_svg_floor_viewport(
                 let (cx, cy) = vp.w2s(fp.geometry.center());
                 let _ = writeln!(
                     out,
-                    r##"      <text x="{cx:.2}" y="{cy:.2}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#1B2530">{}</text>"##,
+                    r##"      <text x="{cx:.2}" y="{cy:.2}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI, Arial, sans-serif" font-size="{trace_sz:.1}" fill="#1B2530">{}</text>"##,
                     xml_escape(&fp.label)
                 );
             }
@@ -1943,14 +1947,15 @@ fn write_svg_floor_viewport(
         };
         let show_label = settings.show_labels && fp.show_label;
         let show_dims = settings.show_dims && fp.show_dims && pr.role == PresenceRole::Occupied;
-        let show_area = settings.show_dims && fp.show_area && pr.role == PresenceRole::Occupied;
+        let show_area = settings.show_area && fp.show_area && pr.role == PresenceRole::Occupied;
         let (cx, cy) = vp.w2s(fp.geometry.center());
 
         if pr.role == PresenceRole::OpenToBelow {
             if show_label {
+                let open_sz = (12.0 * ts).clamp(5.0, 56.0);
                 let _ = writeln!(
                     out,
-                    r##"      <text x="{cx:.2}" y="{cy:.2}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#52616D">{} (opening)</text>"##,
+                    r##"      <text x="{cx:.2}" y="{cy:.2}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI, Arial, sans-serif" font-size="{open_sz:.1}" fill="#52616D">{} (opening)</text>"##,
                     xml_escape(&fp.label)
                 );
             }
@@ -1964,7 +1969,7 @@ fn write_svg_floor_viewport(
             if show_label {
                 lines.push((
                     fp.label.clone(),
-                    13.0,
+                    (13.0 * ts).clamp(5.0, 64.0),
                     "Segoe UI, Arial, sans-serif",
                     "600",
                     "#1B2530",
@@ -1973,7 +1978,7 @@ fn write_svg_floor_viewport(
             if has_dims {
                 lines.push((
                     dims_str,
-                    11.0,
+                    (11.0 * ts).clamp(4.5, 56.0),
                     "Consolas, Courier New, monospace",
                     "400",
                     "#52616D",
@@ -1991,13 +1996,13 @@ fn write_svg_floor_viewport(
                 };
                 lines.push((
                     format_area(fp.geometry.area(), settings.unit),
-                    11.0,
+                    (11.0 * ts).clamp(4.5, 56.0),
                     "Consolas, Courier New, monospace",
                     area_weight,
                     area_col,
                 ));
             }
-            let line_h = 15.5;
+            let line_h = 15.5 * ts;
             let total_h = lines.len() as f64 * line_h;
             let start_y = cy - total_h * 0.5 + line_h * 0.5;
             for (idx, (content, sz, fam, weight, col)) in lines.into_iter().enumerate() {
@@ -2012,11 +2017,11 @@ fn write_svg_floor_viewport(
     }
     let _ = writeln!(out, r#"    </g>"#);
 
-    // Per-floor markup annotations (lines/arrows, text, scribbles, highlighters, symbols)
+    // Per-floor markup annotations (lines/arrows, text + leaders, scribbles, highlighters, symbols)
     if options.include_annotations && !floor.annotations.is_empty() {
         let _ = writeln!(out, r#"    <g id="floor-annotations">"#);
         for an in &floor.annotations {
-            write_svg_annotation(out, an, vp);
+            write_svg_annotation(out, project, &floor.id, an, vp, ts);
         }
         let _ = writeln!(out, r#"    </g>"#);
     }
@@ -2100,7 +2105,14 @@ fn write_svg_arrow_end(
     }
 }
 
-fn write_svg_annotation(out: &mut String, an: &Annotation, vp: &ViewportTransform) {
+fn write_svg_annotation(
+    out: &mut String,
+    project: &Project,
+    floor_id: &str,
+    an: &Annotation,
+    vp: &ViewportTransform,
+    text_scale: f64,
+) {
     let col = &an.color;
     let sw = an.stroke_width;
     match &an.kind {
@@ -2131,12 +2143,40 @@ fn write_svg_annotation(out: &mut String, an: &Annotation, vp: &ViewportTransfor
             content,
             font_size,
             bold,
+            has_leader,
+            leader_arrow,
+            ..
         } => {
             let (sx, sy) = vp.w2s(*pos);
+            let eff_fs = (*font_size * text_scale).clamp(5.0, 144.0);
+            if *has_leader
+                && let Some(tip_w) = an.resolved_leader_tip(project, floor_id)
+            {
+                let tip_s = vp.w2s(tip_w);
+                let text_hw = (content.chars().count().max(2) as f64 * eff_fs * 0.58) * 0.5;
+                let (p0, elbow, p_tip) =
+                    compute_leader_elbow((sx, sy), text_hw, tip_s, 14.0, 6.0);
+                let leader_sw = (sw * 0.85).clamp(1.2, 4.0);
+                if let Some(el) = elbow {
+                    let _ = writeln!(
+                        out,
+                        r#"      <polyline points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="none" stroke="{col}" stroke-width="{leader_sw:.2}" stroke-linecap="round" stroke-linejoin="round" />"#,
+                        p0.0, p0.1, el.0, el.1, p_tip.0, p_tip.1
+                    );
+                    write_svg_arrow_end(out, p_tip, el, *leader_arrow, col, leader_sw);
+                } else {
+                    let _ = writeln!(
+                        out,
+                        r#"      <line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{col}" stroke-width="{leader_sw:.2}" stroke-linecap="round" />"#,
+                        p0.0, p0.1, p_tip.0, p_tip.1
+                    );
+                    write_svg_arrow_end(out, p_tip, p0, *leader_arrow, col, leader_sw);
+                }
+            }
             let weight = if *bold { "700" } else { "500" };
             let _ = writeln!(
                 out,
-                r#"      <text x="{sx:.2}" y="{sy:.2}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI, Arial, sans-serif" font-size="{font_size:.1}" font-weight="{weight}" fill="{col}">{}</text>"#,
+                r#"      <text x="{sx:.2}" y="{sy:.2}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI, Arial, sans-serif" font-size="{eff_fs:.1}" font-weight="{weight}" fill="{col}">{}</text>"#,
                 xml_escape(content)
             );
         }
@@ -2557,16 +2597,26 @@ fn build_pdf_page_stream(
         }
     }
 
+    let ts = settings.text_size_scale();
+
     // 4. Optional lower-floor trace
     if options.include_trace_below
         && let Some(below) = project.floor_below(&floor.id)
     {
+        let trace_sz = (8.0 * ts).clamp(4.0, 36.0);
         buf.extend_from_slice(b"q\n0.72 0.73 0.75 RG 0.72 0.73 0.75 rg 0.75 w [3 3] 0 d\n");
         for pr in &below.rooms {
             if let Some(fp) = project.footprint(&pr.fp_id) {
                 write_pdf_shape(&mut buf, &fp.geometry, &vp, page_h, false, true);
                 let (cx, cy) = vp.w2s(fp.geometry.center());
-                write_pdf_text_centered(&mut buf, "F1", 8.0, cx, py(cy) - 2.5, &fp.label);
+                write_pdf_text_centered(
+                    &mut buf,
+                    "F1",
+                    trace_sz,
+                    cx,
+                    py(cy) - trace_sz * 0.32,
+                    &fp.label,
+                );
             }
         }
         buf.extend_from_slice(b"Q\n");
@@ -2607,18 +2657,19 @@ fn build_pdf_page_stream(
         };
         let show_label = settings.show_labels && fp.show_label;
         let show_dims = settings.show_dims && fp.show_dims && pr.role == PresenceRole::Occupied;
-        let show_area = settings.show_dims && fp.show_area && pr.role == PresenceRole::Occupied;
+        let show_area = settings.show_area && fp.show_area && pr.role == PresenceRole::Occupied;
         let (cx, cy) = vp.w2s(fp.geometry.center());
 
         if pr.role == PresenceRole::OpenToBelow {
             if show_label {
+                let open_sz = (8.5 * ts).clamp(4.0, 42.0);
                 buf.extend_from_slice(format!("{mr:.4} {mg:.4} {mb:.4} rg\n").as_bytes());
                 write_pdf_text_centered(
                     &mut buf,
                     "F1",
-                    8.5,
+                    open_sz,
                     cx,
-                    py(cy) - 3.0,
+                    py(cy) - open_sz * 0.32,
                     &format!("{} (opening)", fp.label),
                 );
             }
@@ -2639,7 +2690,7 @@ fn build_pdf_page_stream(
                 lines.push(PdfLine {
                     content: fp.label.clone(),
                     font: "F2",
-                    size: 9.0,
+                    size: (9.0 * ts).clamp(4.0, 48.0),
                     rgb: (ir, ig, ib),
                 });
             }
@@ -2647,7 +2698,7 @@ fn build_pdf_page_stream(
                 lines.push(PdfLine {
                     content: dims_str,
                     font: "F3",
-                    size: 7.8,
+                    size: (7.8 * ts).clamp(3.8, 42.0),
                     rgb: (mr, mg, mb),
                 });
             }
@@ -2664,11 +2715,11 @@ fn build_pdf_page_stream(
                 lines.push(PdfLine {
                     content: format_area(fp.geometry.area(), settings.unit),
                     font: area_font,
-                    size: 7.8,
+                    size: (7.8 * ts).clamp(3.8, 42.0),
                     rgb: area_rgb,
                 });
             }
-            let line_h = 11.0;
+            let line_h = 11.0 * ts;
             let total_h = lines.len() as f64 * line_h;
             let start_y = cy - total_h * 0.5 + line_h * 0.5;
             for (idx, line) in lines.into_iter().enumerate() {
@@ -2690,7 +2741,7 @@ fn build_pdf_page_stream(
     // 6b. Per-floor markup annotations
     if options.include_annotations {
         for an in &floor.annotations {
-            write_pdf_annotation(&mut buf, an, &vp, page_h);
+            write_pdf_annotation(&mut buf, project, &floor.id, an, &vp, page_h, ts);
         }
     }
 
@@ -2739,7 +2790,7 @@ fn build_pdf_page_stream(
         let (bar_m, bar_lbl) = choose_scale_bar(vp.scale, max_bar_pt, settings.unit);
         let bar_pt = (bar_m * vp.scale).min(max_bar_pt);
         let bar_x = margin + view_w * 0.5 - bar_pt * 0.5;
-        let bar_top = ty + title_h * 0.52;
+        let bar_top = ty + title_h * 0.44;
         let scale_caption = format!("SCALE {}", format_scale_ratio(scale_denom));
 
         if view_w >= 380.0 && bar_pt >= 34.0 {
@@ -2755,7 +2806,6 @@ fn build_pdf_page_stream(
                 .as_bytes(),
             );
             buf.extend_from_slice(format!("{mr:.4} {mg:.4} {mb:.4} rg\n").as_bytes());
-            write_pdf_text_left(&mut buf, "F3", 7.2, bar_x, py(bar_top - 4.0), "0");
             write_pdf_text_centered(
                 &mut buf,
                 "F3",
@@ -2764,8 +2814,9 @@ fn build_pdf_page_stream(
                 py(bar_top - 4.0),
                 &scale_caption,
             );
+            write_pdf_text_left(&mut buf, "F3", 7.2, bar_x, py(bar_top + 13.5), "0");
             buf.extend_from_slice(format!("{ir:.4} {ig:.4} {ib:.4} rg\n").as_bytes());
-            write_pdf_text_right(&mut buf, "F3", 7.2, bar_x + bar_pt, py(bar_top - 4.0), &bar_lbl);
+            write_pdf_text_right(&mut buf, "F3", 7.2, bar_x + bar_pt, py(bar_top + 13.5), &bar_lbl);
         } else {
             buf.extend_from_slice(format!("{ir:.4} {ig:.4} {ib:.4} rg\n").as_bytes());
             write_pdf_text_centered(
@@ -2890,7 +2941,15 @@ fn write_pdf_arrow_end(
     }
 }
 
-fn write_pdf_annotation(buf: &mut Vec<u8>, an: &Annotation, vp: &ViewportTransform, page_h: f64) {
+fn write_pdf_annotation(
+    buf: &mut Vec<u8>,
+    project: &Project,
+    floor_id: &str,
+    an: &Annotation,
+    vp: &ViewportTransform,
+    page_h: f64,
+    text_scale: f64,
+) {
     let py = |top_y: f64| pdf_y(page_h, top_y);
     let (r, g, b) = pdf_rgb_from_hex(&an.color);
     let sw = (an.stroke_width * 0.72).max(0.6);
@@ -2926,10 +2985,50 @@ fn write_pdf_annotation(buf: &mut Vec<u8>, an: &Annotation, vp: &ViewportTransfo
             content,
             font_size,
             bold,
+            has_leader,
+            leader_arrow,
+            ..
         } => {
             let (sx, sy) = vp.w2s(*pos);
-            let sz = (*font_size * 0.72).clamp(6.0, 48.0);
+            let sz = (*font_size * 0.72 * text_scale).clamp(4.0, 96.0);
             let font = if *bold { "F2" } else { "F1" };
+            if *has_leader
+                && let Some(tip_w) = an.resolved_leader_tip(project, floor_id)
+            {
+                let tip_s = vp.w2s(tip_w);
+                let text_hw = estimate_text_width(content, font, sz) * 0.5;
+                let (p0, elbow, p_tip) =
+                    compute_leader_elbow((sx, sy), text_hw, tip_s, 10.0, 4.5);
+                let leader_sw = (sw * 0.85).clamp(0.75, 2.8);
+                buf.extend_from_slice(format!("{leader_sw:.2} w\n").as_bytes());
+                if let Some(el) = elbow {
+                    buf.extend_from_slice(
+                        format!(
+                            "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S\n",
+                            p0.0,
+                            py(p0.1),
+                            el.0,
+                            py(el.1),
+                            p_tip.0,
+                            py(p_tip.1)
+                        )
+                        .as_bytes(),
+                    );
+                    write_pdf_arrow_end(buf, p_tip, el, page_h, *leader_arrow, leader_sw);
+                } else {
+                    buf.extend_from_slice(
+                        format!(
+                            "{:.2} {:.2} m {:.2} {:.2} l S\n",
+                            p0.0,
+                            py(p0.1),
+                            p_tip.0,
+                            py(p_tip.1)
+                        )
+                        .as_bytes(),
+                    );
+                    write_pdf_arrow_end(buf, p_tip, p0, page_h, *leader_arrow, leader_sw);
+                }
+            }
             write_pdf_text_centered(buf, font, sz, sx, py(sy) - sz * 0.32, content);
         }
         AnnotationKind::Scribble { pts, highlighter } => {

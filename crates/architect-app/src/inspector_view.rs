@@ -1719,7 +1719,9 @@ fn view_annotation_inspector<'a>(
 ) -> Element<'a, Message> {
     let mut col = Column::new().spacing(12).width(Length::Fill);
 
+    let sel_count = editor.selected_annotations.len();
     let (badge_txt, title_txt) = match selected {
+        Some(an) if sel_count > 1 => ("MULTI-SELECTED ANNOTATIONS", an.kind_name()),
         Some(an) => ("SELECTED ANNOTATION", an.kind_name()),
         None => ("ANNOTATION TOOL", editor.tool.label()),
     };
@@ -1728,12 +1730,39 @@ fn view_annotation_inspector<'a>(
         column![
             text(badge_txt).size(10).color(theme::ACCENT_HOVER),
             text(title_txt).size(15).color(theme::TEXT_PRIMARY),
-            text("Per-floor markup · No snapping")
+            text("Per-floor markup · Ctrl+click for multi-select")
                 .size(10)
                 .color(theme::TEXT_MUTED),
         ]
         .spacing(2),
     );
+
+    if sel_count > 1 {
+        col = col.push(
+            container(
+                column![
+                    text(format!("{sel_count} annotations selected"))
+                        .size(12)
+                        .color(Color::WHITE),
+                    text("Colour, stroke, style, drag-move & delete apply to all selected annotations.")
+                        .size(10)
+                        .color(theme::TEXT_PRIMARY),
+                ]
+                .spacing(3),
+            )
+            .padding(9)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(theme::ACCENT_SOFT)),
+                border: iced::Border {
+                    color: theme::ACCENT,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }),
+        );
+    }
 
     // Determine active colour
     let active_hex = match selected {
@@ -1812,6 +1841,9 @@ fn view_annotation_inspector<'a>(
         Text {
             font_size: f64,
             bold: bool,
+            has_leader: bool,
+            leader_arrow: ArrowEnd,
+            attached_desc: Option<String>,
             is_selected: bool,
         },
         Scribble {
@@ -1840,12 +1872,30 @@ fn view_annotation_inspector<'a>(
                 stroke_width: an.stroke_width,
             },
             AnnotationKind::Text {
-                font_size, bold, ..
-            } => Mode::Text {
-                font_size: *font_size,
-                bold: *bold,
-                is_selected: true,
-            },
+                font_size,
+                bold,
+                has_leader,
+                leader_arrow,
+                leader_attach,
+                ..
+            } => {
+                let attached_desc = leader_attach.as_ref().map(|att| {
+                    let room = editor
+                        .project
+                        .footprint(&att.fp_id)
+                        .map(|fp| fp.label.as_str())
+                        .unwrap_or("Room");
+                    format!("{room} ({})", att.kind_label())
+                });
+                Mode::Text {
+                    font_size: *font_size,
+                    bold: *bold,
+                    has_leader: *has_leader,
+                    leader_arrow: *leader_arrow,
+                    attached_desc,
+                    is_selected: true,
+                }
+            }
             AnnotationKind::Scribble { highlighter, .. } => Mode::Scribble {
                 highlighter: *highlighter,
                 stroke_width: an.stroke_width,
@@ -1867,6 +1917,9 @@ fn view_annotation_inspector<'a>(
             Tool::AnnotText => Mode::Text {
                 font_size: editor.annot_config.text_size,
                 bold: editor.annot_config.text_bold,
+                has_leader: editor.annot_config.text_has_leader,
+                leader_arrow: editor.annot_config.text_leader_arrow,
+                attached_desc: None,
                 is_selected: false,
             },
             Tool::AnnotScribble => Mode::Scribble {
@@ -1964,6 +2017,9 @@ fn view_annotation_inspector<'a>(
         Mode::Text {
             font_size,
             bold,
+            has_leader,
+            leader_arrow,
+            attached_desc,
             is_selected,
         } => {
             if is_selected {
@@ -2009,20 +2065,82 @@ fn view_annotation_inspector<'a>(
                         .on_press(Message::SetAnnotTextSize(sz)),
                 );
             }
-            col = col.push(
-                column![
-                    section_heading("FONT SIZE"),
-                    sz_row,
-                    checkbox(bold)
-                        .label("Bold text")
-                        .size(14)
-                        .text_size(12)
-                        .spacing(6)
-                        .style(theme::checkbox_style)
-                        .on_toggle(Message::ToggleAnnotTextBold),
-                ]
-                .spacing(7),
-            );
+            let mut text_col = column![
+                section_heading("FONT SIZE"),
+                sz_row,
+                checkbox(bold)
+                    .label("Bold text")
+                    .size(14)
+                    .text_size(12)
+                    .spacing(6)
+                    .style(theme::checkbox_style)
+                    .on_toggle(Message::ToggleAnnotTextBold),
+                section_heading("LEADER LINE"),
+                checkbox(has_leader)
+                    .label("Show leader")
+                    .size(14)
+                    .text_size(12)
+                    .spacing(6)
+                    .style(theme::checkbox_style)
+                    .on_toggle(Message::ToggleAnnotTextLeader),
+            ]
+            .spacing(7);
+
+            if has_leader {
+                text_col = text_col.push(
+                    row![
+                        text("Tip end").size(10).color(theme::TEXT_MUTED),
+                        space::horizontal(),
+                        pick_list(
+                            ArrowEnd::ALL,
+                            Some(leader_arrow),
+                            Message::SetAnnotTextLeaderArrow,
+                        )
+                        .text_size(11)
+                        .padding([4, 7])
+                        .width(Length::Fixed(132.0))
+                        .style(theme::pick_list_style)
+                        .menu_style(theme::pick_list_menu_style),
+                    ]
+                    .align_y(alignment::Vertical::Center),
+                );
+
+                if is_selected {
+                    if let Some(desc) = attached_desc {
+                        text_col = text_col.push(
+                            container(
+                                row![
+                                    column![
+                                        text("ATTACHED TO GEOMETRY")
+                                            .size(9)
+                                            .font(Font::MONOSPACE)
+                                            .color(theme::LOCK_GREEN_LIGHT),
+                                        text(desc).size(11).color(theme::TEXT_PRIMARY),
+                                    ]
+                                    .spacing(2),
+                                    space::horizontal(),
+                                    button(text("Detach").size(10))
+                                        .padding([4, 8])
+                                        .style(theme::btn_secondary)
+                                        .on_press(Message::DetachAnnotTextLeader),
+                                ]
+                                .align_y(alignment::Vertical::Center),
+                            )
+                            .padding([6, 8])
+                            .width(Length::Fill)
+                            .style(theme::sub_surface),
+                        );
+                    } else {
+                        text_col = text_col.push(
+                            text("Drag the leader tip handle onto any room vertex, edge, or interior to snap and stay attached.")
+                                .size(10)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                }
+            }
+
+            col = col.push(text_col);
         }
         Mode::Scribble {
             highlighter,
@@ -2128,6 +2246,11 @@ fn view_annotation_inspector<'a>(
     }
 
     if selected.is_some() {
+        let del_lbl = if sel_count > 1 {
+            format!("Delete {sel_count} annotations (Del)")
+        } else {
+            "Delete annotation (Del)".to_string()
+        };
         col = col.push(
             container(space::horizontal())
                 .height(Length::Fixed(1.0))
@@ -2138,7 +2261,7 @@ fn view_annotation_inspector<'a>(
             button(
                 row![
                     icons::trash(13.0, theme::DANGER_RED_LIGHT),
-                    text("Delete annotation (Del)").size(11),
+                    text(del_lbl).size(11),
                 ]
                 .spacing(6)
                 .align_y(alignment::Vertical::Center),

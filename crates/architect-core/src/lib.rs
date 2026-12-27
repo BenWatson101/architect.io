@@ -1566,4 +1566,490 @@ mod tests {
             assert_eq!(single[0].panels[0].floor_id, *ground_id);
         }
     }
+
+    #[test]
+    fn snapped_rooms_against_l_shape_and_free_draw_never_occlude_center_labels() {
+        // L-shape occupying left arm [0..2, 0..6] and bottom arm [0..6, 4..6]; empty notch [2..6, 0..4].
+        let l_geom = ShapeGeometry::L {
+            x: 0.0,
+            y: 0.0,
+            w: 6.0,
+            h: 6.0,
+            leg_w: 2.0,
+            leg_h: 2.0,
+            rotation: 0.0,
+        };
+        // Small room snapped flush into the L-shape's inner corner at (2, 2)..(4, 4)
+        let small_in_notch = ShapeGeometry::Rect {
+            x: 2.0,
+            y: 2.0,
+            w: 2.0,
+            h: 2.0,
+            rotation: 0.0,
+        };
+        assert!(!l_geom.contains_point_strict(small_in_notch.center(), 0.02));
+        // Even a point right ON the snapped shared wall (x=2.0, y=3.0) is NOT strictly inside L!
+        assert!(!l_geom.contains_point_strict(Vec2::new(2.0, 3.0), 0.02));
+
+        // Concave Free-Draw polygon with a snapped room right beside its edge & pocket
+        let poly_geom = ShapeGeometry::Poly {
+            pts: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(6.0, 0.0),
+                Vec2::new(6.0, 2.0),
+                Vec2::new(3.0, 2.0),
+                Vec2::new(3.0, 6.0),
+                Vec2::new(0.0, 6.0),
+            ],
+        };
+        let snapped_to_poly = ShapeGeometry::Rect {
+            x: 3.0,
+            y: 2.0,
+            w: 2.5,
+            h: 3.0,
+            rotation: 0.0,
+        };
+        assert!(!poly_geom.contains_point_strict(snapped_to_poly.center(), 0.02));
+        assert!(!poly_geom.contains_point_strict(Vec2::new(3.0, 3.5), 0.02));
+
+        // Conversely, a room genuinely stacked ON TOP covering the center DOES report strict occlusion!
+        let overlapping_top = ShapeGeometry::Rect {
+            x: 2.0,
+            y: 2.0,
+            w: 4.0,
+            h: 4.0,
+            rotation: 0.0,
+        };
+        assert!(overlapping_top.contains_point_strict(snapped_to_poly.center(), 0.02));
+    }
+
+    #[test]
+    fn text_leader_snaps_to_geometry_follows_move_rotate_and_exports() {
+        use crate::editor::AnnotHandle;
+        use crate::export::{render_pdf, render_svg, ExportFormat, ExportOptions, ExportScope};
+        use crate::model::{Annotation, LeaderAnchorMode};
+
+        let mut proj = Project::new_empty("LeaderTest");
+        let f0_id = proj.floors[0].id.clone();
+
+        let rect = Footprint::new(
+            "Kitchen",
+            ShapeGeometry::Rect {
+                x: 2.0,
+                y: 2.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        let rect_id = rect.id.clone();
+        let rect_pr = Presence::new(&rect_id, PresenceRole::Occupied);
+        let rect_pr_id = rect_pr.id.clone();
+        proj.floors[0].rooms.push(rect_pr);
+        proj.footprints.push(rect);
+
+        let settings = AppSettings::default();
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 0.0;
+        ed.viewport_mut().pan_y = 0.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // 1. Place Text annotation outside room and enable leader via checkbox action
+        let text_id = ed
+            .add_text_annotation(Vec2::new(9.0, 2.0), "Island")
+            .unwrap();
+        ed.set_text_leader(&text_id, true);
+        let handles = ed.active_annot_handles();
+        assert_eq!(handles.len(), 1);
+        assert_eq!(handles[0].0, AnnotHandle::LeaderTip);
+
+        // 2. Drag leader tip near top-right corner (6.0, 2.0) -> snaps & attaches to Vertex!
+        let (hx, hy) = ed.viewport().w2s(handles[0].1);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(6.08, 2.05));
+        ed.pointer_down(f64::from(hx), f64::from(hy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        ed.pointer_up();
+
+        let an = ed.project.floor(&f0_id).unwrap().annotations[0].clone();
+        let tip0 = an.resolved_leader_tip(&ed.project, &f0_id).unwrap();
+        assert!((tip0.x - 6.0).abs() < 1e-6 && (tip0.y - 2.0).abs() < 1e-6);
+        if let AnnotationKind::Text {
+            leader_attach: Some(att),
+            ..
+        } = &an.kind
+        {
+            assert_eq!(att.fp_id, rect_id);
+            assert!(matches!(att.mode, LeaderAnchorMode::Vertex { .. }));
+        } else {
+            panic!("Expected leader to attach to rect vertex");
+        }
+
+        // 3. Move the room (+3.0, +1.5) -> leader tip stays attached and moves to (9.0, 3.5)!
+        ed.select_presence(&rect_pr_id, false);
+        ed.nudge_selection(3.0, 1.5);
+        let an_moved = &ed.project.floor(&f0_id).unwrap().annotations[0];
+        let tip_moved = an_moved.resolved_leader_tip(&ed.project, &f0_id).unwrap();
+        assert!((tip_moved.x - 9.0).abs() < 1e-6);
+        assert!((tip_moved.y - 3.5).abs() < 1e-6);
+
+        // 4. Drag the text box itself -> text moves, attached leader tip stays pinned to the room!
+        ed.select_annotation(&text_id);
+        let (ax0, ay0) = ed.viewport().w2s(Vec2::new(9.0, 2.0));
+        let (ax1, ay1) = ed.viewport().w2s(Vec2::new(11.0, 1.0));
+        ed.pointer_down(f64::from(ax0), f64::from(ay0), false, false, &settings);
+        ed.pointer_move(f64::from(ax1), f64::from(ay1), &settings);
+        ed.pointer_up();
+        let an_text_moved = &ed.project.floor(&f0_id).unwrap().annotations[0];
+        let tip_still_pinned = an_text_moved.resolved_leader_tip(&ed.project, &f0_id).unwrap();
+        assert!((tip_still_pinned.x - 9.0).abs() < 1e-6);
+        assert!((tip_still_pinned.y - 3.5).abs() < 1e-6);
+
+        // 5. Export SVG & PDF both include the leader polyline/arrow and text
+        let svg = render_svg(
+            &ed.project,
+            &f0_id,
+            &settings,
+            &ExportOptions {
+                format: ExportFormat::Svg,
+                scope: ExportScope::CurrentFloor,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(svg.contains("Island"));
+        assert!(svg.contains("<polyline ") || svg.contains("<line "));
+        assert!(svg.contains("<polygon ")); // Filled arrowhead
+
+        let pdf = render_pdf(
+            &ed.project,
+            &f0_id,
+            &settings,
+            &ExportOptions {
+                format: ExportFormat::Pdf,
+                scope: ExportScope::CurrentFloor,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&pdf).contains("(Island)"));
+
+        // 6. Deleting the room cleanly detaches the leader without losing its tip coordinates
+        ed.select_presence(&rect_pr_id, false);
+        ed.delete_selected();
+        let an_detached = &ed.project.floor(&f0_id).unwrap().annotations[0];
+        if let AnnotationKind::Text {
+            has_leader,
+            leader_tip,
+            leader_attach,
+            ..
+        } = &an_detached.kind
+        {
+            assert!(*has_leader);
+            assert!(leader_attach.is_none());
+            let pt = leader_tip.unwrap();
+            assert!((pt.x - 9.0).abs() < 1e-6 && (pt.y - 3.5).abs() < 1e-6);
+        } else {
+            panic!("Expected Text annotation");
+        }
+
+        // 7. Legacy JSON without leader fields still loads cleanly
+        let legacy = r##"{
+            "id": "an_old",
+            "color": "#DC2626",
+            "stroke_width": 2.0,
+            "kind": { "type": "text", "pos": { "x": 1.0, "y": 2.0 }, "content": "Old Note", "font_size": 14.0, "bold": false }
+        }"##;
+        let parsed: Annotation = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.is_valid());
+        assert!(matches!(
+            parsed.kind,
+            AnnotationKind::Text {
+                has_leader: false,
+                leader_attach: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn annotative_text_size_20_steps_and_global_area_split_affect_exports() {
+        use crate::export::{render_pdf, render_svg, ExportFormat, ExportOptions, ExportScope};
+        use crate::model::{DEFAULT_TEXT_SIZE_STEP, TEXT_SIZE_SCALES, TEXT_SIZE_STEPS};
+
+        // 1. 20 strictly increasing text size steps, default step 8 = 1.00x
+        assert_eq!(TEXT_SIZE_STEPS, 20);
+        assert_eq!(TEXT_SIZE_SCALES.len(), 20);
+        assert!((TEXT_SIZE_SCALES[(DEFAULT_TEXT_SIZE_STEP - 1) as usize] - 1.0).abs() < 1e-9);
+        for w in TEXT_SIZE_SCALES.windows(2) {
+            assert!(w[1] > w[0], "Text size steps must strictly increase");
+        }
+
+        let mut proj = Project::new_empty("TextSizeAndAreaTest");
+        let f0_id = proj.floors[0].id.clone();
+        let fp = Footprint::new(
+            "Studio",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 5.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        proj.floors[0]
+            .rooms
+            .push(Presence::new(&fp.id, PresenceRole::Occupied));
+        proj.footprints.push(fp);
+
+        let opts_svg = ExportOptions {
+            format: ExportFormat::Svg,
+            scope: ExportScope::CurrentFloor,
+            include_title_block: false,
+            ..ExportOptions::default()
+        };
+        let opts_pdf = ExportOptions {
+            format: ExportFormat::Pdf,
+            scope: ExportScope::CurrentFloor,
+            include_title_block: false,
+            ..ExportOptions::default()
+        };
+
+        // 2. Global Dims OFF + Area ON -> area shown, dims hidden (in BOTH SVG & PDF!)
+        let mut settings = AppSettings {
+            show_dims: false,
+            show_area: true,
+            text_size_step: 8,
+            ..AppSettings::default()
+        };
+        let svg_area_only = render_svg(&proj, &f0_id, &settings, &opts_svg).unwrap();
+        assert!(svg_area_only.contains(">Studio<"));
+        assert!(!svg_area_only.contains("5.00 m × 4.00 m"));
+        assert!(svg_area_only.contains(">20.00 m²<"));
+
+        // 3. Global Dims ON + Area OFF -> dims shown, area hidden!
+        settings.show_dims = true;
+        settings.show_area = false;
+        let svg_dims_only = render_svg(&proj, &f0_id, &settings, &opts_svg).unwrap();
+        assert!(svg_dims_only.contains(">5.00 m × 4.00 m<"));
+        assert!(!svg_dims_only.contains("20.00 m²"));
+
+        // 4. Exports inherit annotative text_size_step (step 1 vs step 20)
+        settings.show_area = true;
+        settings.text_size_step = 1;
+        let svg_small = render_svg(&proj, &f0_id, &settings, &opts_svg).unwrap();
+        let pdf_small =
+            String::from_utf8_lossy(&render_pdf(&proj, &f0_id, &settings, &opts_pdf).unwrap())
+                .into_owned();
+        settings.text_size_step = 20;
+        let svg_large = render_svg(&proj, &f0_id, &settings, &opts_svg).unwrap();
+        let pdf_large =
+            String::from_utf8_lossy(&render_pdf(&proj, &f0_id, &settings, &opts_pdf).unwrap())
+                .into_owned();
+
+        let expected_small_svg = format!(r#"font-size="{:.1}""#, 13.0 * TEXT_SIZE_SCALES[0]);
+        let expected_large_svg = format!(r#"font-size="{:.1}""#, 13.0 * TEXT_SIZE_SCALES[19]);
+        assert!(svg_small.contains(&expected_small_svg));
+        assert!(svg_large.contains(&expected_large_svg));
+
+        let expected_small_pdf = format!("/F2 {:.2} Tf", 9.0 * TEXT_SIZE_SCALES[0]);
+        let expected_large_pdf = format!("/F2 {:.2} Tf", 9.0 * TEXT_SIZE_SCALES[19]);
+        assert!(pdf_small.contains(&expected_small_pdf));
+        assert!(pdf_large.contains(&expected_large_pdf));
+    }
+
+    #[test]
+    fn unattached_text_leader_move_only_handle_moves_text_without_moving_leader() {
+        use crate::editor::AnnotHandle;
+
+        let proj = Project::new_empty("TextMoveOnlyTest");
+        let f0_id = proj.floors[0].id.clone();
+        let settings = AppSettings::default();
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 0.0;
+        ed.viewport_mut().pan_y = 0.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // Place text on empty floor and turn on leader -> unattached!
+        let text_id = ed
+            .add_text_annotation(Vec2::new(5.0, 5.0), "Note A")
+            .unwrap();
+        ed.set_text_leader(&text_id, true);
+
+        let handles = ed.active_annot_handles();
+        assert_eq!(handles.len(), 2);
+        let (_, tip_before) = handles
+            .iter()
+            .find(|(h, _)| *h == AnnotHandle::LeaderTip)
+            .copied()
+            .unwrap();
+        let (_, move_handle_pos) = handles
+            .iter()
+            .find(|(h, _)| *h == AnnotHandle::TextMoveOnly)
+            .copied()
+            .unwrap();
+
+        // Drag from TextMoveOnly handle by (+2.0, -1.5) -> text moves, leader tip stays fixed!
+        let (sx0, sy0) = ed.viewport().w2s(move_handle_pos);
+        let (sx1, sy1) = ed.viewport().w2s(Vec2::new(
+            move_handle_pos.x + 2.0,
+            move_handle_pos.y - 1.5,
+        ));
+        ed.pointer_down(f64::from(sx0), f64::from(sy0), false, false, &settings);
+        ed.pointer_move(f64::from(sx1), f64::from(sy1), &settings);
+        ed.pointer_up();
+
+        let an = &ed.project.floor(&f0_id).unwrap().annotations[0];
+        if let AnnotationKind::Text {
+            pos,
+            leader_tip,
+            leader_attach,
+            ..
+        } = &an.kind
+        {
+            assert!(leader_attach.is_none());
+            assert!((pos.x - 7.0).abs() < 1e-5);
+            assert!((pos.y - 3.5).abs() < 1e-5);
+            let tip_after = leader_tip.unwrap();
+            assert!((tip_after.x - tip_before.x).abs() < 1e-5);
+            assert!((tip_after.y - tip_before.y).abs() < 1e-5);
+        } else {
+            panic!("Expected Text annotation");
+        }
+    }
+
+    #[test]
+    fn annotations_ctrl_click_multi_select_bulk_move_recolor_and_delete() {
+        let proj = Project::new_empty("AnnotMultiSelectTest");
+        let f0_id = proj.floors[0].id.clone();
+        let settings = AppSettings::default();
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 0.0;
+        ed.viewport_mut().pan_y = 0.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        let id1 = ed.add_text_annotation(Vec2::new(2.0, 2.0), "Alpha").unwrap();
+        let id2 = ed.add_text_annotation(Vec2::new(6.0, 2.0), "Beta").unwrap();
+        let id3 = ed.add_text_annotation(Vec2::new(10.0, 2.0), "Gamma").unwrap();
+        ed.set_tool(Tool::Select);
+
+        // Plain click Alpha -> selects only Alpha
+        let (x1, y1) = ed.viewport().w2s(Vec2::new(2.0, 2.0));
+        ed.pointer_down(f64::from(x1), f64::from(y1), false, false, &settings);
+        ed.pointer_up();
+        assert_eq!(ed.selected_annotations, vec![id1.clone()]);
+
+        // Ctrl+click Beta and Gamma -> selects all 3
+        let (x2, y2) = ed.viewport().w2s(Vec2::new(6.0, 2.0));
+        ed.pointer_down(f64::from(x2), f64::from(y2), true, false, &settings);
+        ed.pointer_up();
+        let (x3, y3) = ed.viewport().w2s(Vec2::new(10.0, 2.0));
+        ed.pointer_down(f64::from(x3), f64::from(y3), true, false, &settings);
+        ed.pointer_up();
+        assert_eq!(ed.selected_annotations.len(), 3);
+
+        // Ctrl+click Beta again -> toggles Beta OFF (leaving Alpha & Gamma)
+        ed.pointer_down(f64::from(x2), f64::from(y2), true, false, &settings);
+        ed.pointer_up();
+        assert_eq!(ed.selected_annotations, vec![id1.clone(), id3.clone()]);
+
+        // Drag Alpha by (+1.0, +2.0) -> BOTH Alpha & Gamma move, Beta stays put!
+        let (x1_dst, y1_dst) = ed.viewport().w2s(Vec2::new(3.0, 4.0));
+        ed.pointer_down(f64::from(x1), f64::from(y1), false, false, &settings);
+        ed.pointer_move(f64::from(x1_dst), f64::from(y1_dst), &settings);
+        ed.pointer_up();
+
+        let fl = ed.project.floor(&f0_id).unwrap();
+        let pos_of = |id: &str| match &fl.annotations.iter().find(|a| a.id == id).unwrap().kind {
+            AnnotationKind::Text { pos, .. } => *pos,
+            _ => unreachable!(),
+        };
+        assert!((pos_of(&id1).x - 3.0).abs() < 1e-5 && (pos_of(&id1).y - 4.0).abs() < 1e-5);
+        assert!((pos_of(&id2).x - 6.0).abs() < 1e-5 && (pos_of(&id2).y - 2.0).abs() < 1e-5);
+        assert!((pos_of(&id3).x - 11.0).abs() < 1e-5 && (pos_of(&id3).y - 4.0).abs() < 1e-5);
+
+        // Bulk recolor applies to both Alpha & Gamma, not Beta
+        ed.set_selected_annotations_color("#2563EB").unwrap();
+        let fl = ed.project.floor(&f0_id).unwrap();
+        assert_eq!(fl.annotations.iter().find(|a| a.id == id1).unwrap().color, "#2563EB");
+        assert_eq!(fl.annotations.iter().find(|a| a.id == id3).unwrap().color, "#2563EB");
+        assert_ne!(fl.annotations.iter().find(|a| a.id == id2).unwrap().color, "#2563EB");
+
+        // Delete removes both Alpha & Gamma in one step; Undo brings both back
+        ed.delete_selected();
+        assert_eq!(ed.project.floor(&f0_id).unwrap().annotations.len(), 1);
+        assert_eq!(ed.project.floor(&f0_id).unwrap().annotations[0].id, id2);
+        ed.undo();
+        assert_eq!(ed.project.floor(&f0_id).unwrap().annotations.len(), 3);
+    }
+
+    #[test]
+    fn autocad_directional_box_selection_left_to_right_window_vs_right_to_left_crossing() {
+        let mut proj = Project::new_empty("AutoCadMarqueeTest");
+        let r1 = Footprint::new(
+            "Room A",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let r2 = Footprint::new(
+            "Room B",
+            ShapeGeometry::Rect {
+                x: 6.0,
+                y: 0.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let pr1 = Presence::new(&r1.id, PresenceRole::Occupied);
+        let pr2 = Presence::new(&r2.id, PresenceRole::Occupied);
+        let pr1_id = pr1.id.clone();
+        let pr2_id = pr2.id.clone();
+        proj.floors[0].rooms.push(pr1);
+        proj.floors[0].rooms.push(pr2);
+        proj.footprints.push(r1);
+        proj.footprints.push(r2);
+
+        let settings = AppSettings::default();
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 100.0;
+        ed.viewport_mut().pan_y = 100.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // 1. Left-to-Right marquee (-1, -1) -> (7, 5): fully covers Room A, only touches Room B!
+        let (lx0, ly0) = ed.viewport().w2s(Vec2::new(-1.0, -1.0));
+        let (lx1, ly1) = ed.viewport().w2s(Vec2::new(7.0, 5.0));
+        ed.pointer_down(f64::from(lx0), f64::from(ly0), false, false, &settings);
+        ed.pointer_move(f64::from(lx1), f64::from(ly1), &settings);
+        ed.pointer_up();
+        assert_eq!(ed.selection, vec![pr1_id.clone()]);
+
+        // 2. Right-to-Left marquee (7, 5) -> (-1, -1): exact same box reversed -> selects BOTH!
+        ed.pointer_down(f64::from(lx1), f64::from(ly1), false, false, &settings);
+        ed.pointer_move(f64::from(lx0), f64::from(ly0), &settings);
+        ed.pointer_up();
+        assert_eq!(ed.selection.len(), 2);
+        assert!(ed.selection.contains(&pr1_id));
+        assert!(ed.selection.contains(&pr2_id));
+
+        // 3. Right-to-Left marquee clipping ONLY a tiny 0.2 m corner of Room B selects Room B!
+        let (rx0, ry0) = ed.viewport().w2s(Vec2::new(11.0, 5.0));
+        let (rx1, ry1) = ed.viewport().w2s(Vec2::new(9.8, 3.8));
+        ed.pointer_down(f64::from(rx0), f64::from(ry0), false, false, &settings);
+        ed.pointer_move(f64::from(rx1), f64::from(ry1), &settings);
+        ed.pointer_up();
+        assert_eq!(ed.selection, vec![pr2_id]);
+
+        // 4. Left-to-Right marquee starting in empty space (5.0, -1.0) -> (6.5, 0.5) clips Room B but does NOT enclose it -> selects NOTHING!
+        let (lx_clip0, ly_clip0) = ed.viewport().w2s(Vec2::new(5.0, -1.0));
+        let (lx_clip1, ly_clip1) = ed.viewport().w2s(Vec2::new(6.5, 0.5));
+        ed.pointer_down(f64::from(lx_clip0), f64::from(ly_clip0), false, false, &settings);
+        ed.pointer_move(f64::from(lx_clip1), f64::from(ly_clip1), &settings);
+        ed.pointer_up();
+        assert!(ed.selection.is_empty());
+    }
 }

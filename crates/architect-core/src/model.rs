@@ -273,6 +273,83 @@ impl std::fmt::Display for SymbolKind {
     }
 }
 
+/// Parametric anchor pinning a Text annotation's leader tip to a room's geometry
+/// so the leader automatically follows when that room moves, rotates, resizes, or edits vertices.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LeaderAnchorMode {
+    Vertex { index: usize },
+    Edge { index: usize, t: f64 },
+    CirclePerimeter { angle_rad: f64 },
+    Center,
+    LocalOffset { dx: f64, dy: f64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeaderAttachment {
+    pub fp_id: String,
+    pub mode: LeaderAnchorMode,
+}
+
+impl LeaderAttachment {
+    pub fn resolve(&self, project: &Project, floor_id: &str) -> Option<Vec2> {
+        let floor = project.floor(floor_id)?;
+        if !floor.rooms.iter().any(|r| r.fp_id == self.fp_id) {
+            return None;
+        }
+        let fp = project.footprint(&self.fp_id)?;
+        match self.mode {
+            LeaderAnchorMode::Vertex { index } => {
+                if let Some(poly) = fp.geometry.outline_polygon()
+                    && !poly.is_empty()
+                {
+                    return Some(poly[index % poly.len()]);
+                }
+                Some(fp.geometry.center())
+            }
+            LeaderAnchorMode::Edge { index, t } => {
+                if let Some(poly) = fp.geometry.outline_polygon()
+                    && poly.len() >= 2
+                {
+                    let a = poly[index % poly.len()];
+                    let b = poly[(index + 1) % poly.len()];
+                    let tt = t.clamp(0.0, 1.0);
+                    return Some(Vec2::new(a.x + (b.x - a.x) * tt, a.y + (b.y - a.y) * tt));
+                }
+                Some(fp.geometry.center())
+            }
+            LeaderAnchorMode::CirclePerimeter { angle_rad } => match fp.geometry {
+                ShapeGeometry::Circle { cx, cy, r } => Some(Vec2::new(
+                    cx + r * angle_rad.cos(),
+                    cy + r * angle_rad.sin(),
+                )),
+                _ => Some(fp.geometry.center()),
+            },
+            LeaderAnchorMode::Center => Some(fp.geometry.center()),
+            LeaderAnchorMode::LocalOffset { dx, dy } => {
+                let c = fp.geometry.center();
+                let rot = fp.geometry.rotation();
+                let p = crate::geometry::rotate_pt(Vec2::new(c.x + dx, c.y + dy), c, rot);
+                Some(p)
+            }
+        }
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        match self.mode {
+            LeaderAnchorMode::Vertex { .. } => "vertex",
+            LeaderAnchorMode::Edge { t, .. } if (t - 0.5).abs() < 1e-3 => "midpoint",
+            LeaderAnchorMode::Edge { .. } | LeaderAnchorMode::CirclePerimeter { .. } => "edge",
+            LeaderAnchorMode::Center => "center",
+            LeaderAnchorMode::LocalOffset { .. } => "room",
+        }
+    }
+}
+
+fn default_leader_arrow() -> ArrowEnd {
+    ArrowEnd::FilledArrow
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AnnotationKind {
@@ -293,6 +370,14 @@ pub enum AnnotationKind {
         font_size: f64,
         #[serde(default)]
         bold: bool,
+        #[serde(default)]
+        has_leader: bool,
+        #[serde(default)]
+        leader_tip: Option<Vec2>,
+        #[serde(default = "default_leader_arrow")]
+        leader_arrow: ArrowEnd,
+        #[serde(default)]
+        leader_attach: Option<LeaderAttachment>,
     },
     Scribble {
         pts: Vec<Vec2>,
@@ -361,8 +446,17 @@ impl Annotation {
         }
         match &self.kind {
             AnnotationKind::Line { start, end, .. } => start.is_finite() && end.is_finite(),
-            AnnotationKind::Text { pos, font_size, .. } => {
-                pos.is_finite() && font_size.is_finite() && *font_size >= 6.0 && *font_size <= 96.0
+            AnnotationKind::Text {
+                pos,
+                font_size,
+                leader_tip,
+                ..
+            } => {
+                pos.is_finite()
+                    && font_size.is_finite()
+                    && *font_size >= 6.0
+                    && *font_size <= 96.0
+                    && leader_tip.is_none_or(|p| p.is_finite())
             }
             AnnotationKind::Scribble { pts, .. } => {
                 !pts.is_empty() && pts.iter().all(|p| p.is_finite())
@@ -386,15 +480,48 @@ impl Annotation {
         }
     }
 
+    /// Live world-space leader tip for a Text annotation (resolving any geometry attachment dynamically).
+    pub fn resolved_leader_tip(&self, project: &Project, floor_id: &str) -> Option<Vec2> {
+        let AnnotationKind::Text {
+            pos,
+            has_leader: true,
+            leader_tip,
+            leader_attach,
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        if let Some(att) = leader_attach
+            && let Some(pt) = att.resolve(project, floor_id)
+        {
+            return Some(pt);
+        }
+        Some(leader_tip.unwrap_or_else(|| Vec2::new(pos.x - 1.6, pos.y + 0.9)))
+    }
+
     pub fn bbox(&self) -> BBox {
         match &self.kind {
             AnnotationKind::Line { start, end, .. } => BBox::from_points(*start, *end),
-            AnnotationKind::Text { pos, .. } => BBox {
-                x: pos.x - 0.5,
-                y: pos.y - 0.25,
-                w: 1.0,
-                h: 0.5,
-            },
+            AnnotationKind::Text {
+                pos,
+                has_leader,
+                leader_tip,
+                ..
+            } => {
+                let mut bb = BBox {
+                    x: pos.x - 0.5,
+                    y: pos.y - 0.25,
+                    w: 1.0,
+                    h: 0.5,
+                };
+                if *has_leader
+                    && let Some(tip) = leader_tip
+                {
+                    bb = bb.union(BBox::from_points(*pos, *tip));
+                }
+                bb
+            }
             AnnotationKind::Scribble { pts, .. } => {
                 if let Some(&first) = pts.first() {
                     let mut x0 = first.x;
@@ -454,6 +581,17 @@ impl Annotation {
         }
     }
 
+    /// Project-aware bounding box resolving live attached text leader tips.
+    pub fn bbox_in_project(&self, project: &Project, floor_id: &str) -> BBox {
+        let mut bb = self.bbox();
+        if let Some(tip) = self.resolved_leader_tip(project, floor_id)
+            && let AnnotationKind::Text { pos, .. } = &self.kind
+        {
+            bb = bb.union(BBox::from_points(*pos, tip));
+        }
+        bb
+    }
+
     pub fn translate(&mut self, dx: f64, dy: f64) {
         match &mut self.kind {
             AnnotationKind::Line { start, end, .. } => {
@@ -462,9 +600,23 @@ impl Annotation {
                 end.x += dx;
                 end.y += dy;
             }
-            AnnotationKind::Text { pos, .. } => {
+            AnnotationKind::Text {
+                pos,
+                has_leader,
+                leader_tip,
+                leader_attach,
+                ..
+            } => {
                 pos.x += dx;
                 pos.y += dy;
+                // Keep an attached leader tip pinned to its room; move unattached tips with the text.
+                if *has_leader
+                    && leader_attach.is_none()
+                    && let Some(tip) = leader_tip
+                {
+                    tip.x += dx;
+                    tip.y += dy;
+                }
             }
             AnnotationKind::Scribble { pts, .. } => {
                 for p in pts {
@@ -476,6 +628,62 @@ impl Annotation {
                 *cx += dx;
                 *cy += dy;
             }
+        }
+    }
+
+    pub fn hit_test_in_project(
+        &self,
+        project: &Project,
+        floor_id: &str,
+        pt: Vec2,
+        tol_world: f64,
+        zoom_px_per_m: f64,
+        text_scale: f64,
+    ) -> bool {
+        let z = zoom_px_per_m.max(1e-3);
+        let sw_world = (self.stroke_width * 0.5) / z;
+        match &self.kind {
+            AnnotationKind::Text {
+                pos,
+                content,
+                font_size,
+                has_leader,
+                ..
+            } => {
+                let eff_fs = (*font_size * text_scale).clamp(6.0, 144.0);
+                let chars = content.chars().count().max(4) as f64;
+                let half_w = ((chars * eff_fs * 0.62) * 0.5 / z).max(tol_world * 2.0);
+                let half_h = ((eff_fs * 1.35) * 0.5 / z).max(tol_world * 1.4);
+                if (pt.x - pos.x).abs() <= half_w + tol_world
+                    && (pt.y - pos.y).abs() <= half_h + tol_world
+                {
+                    return true;
+                }
+                if *has_leader
+                    && let Some(tip) = self.resolved_leader_tip(project, floor_id)
+                {
+                    let (start, elbow, end) = crate::geometry::compute_leader_elbow(
+                        (pos.x, pos.y),
+                        half_w,
+                        (tip.x, tip.y),
+                        14.0 / z,
+                        6.0 / z,
+                    );
+                    let p_start = Vec2::new(start.0, start.1);
+                    let p_end = Vec2::new(end.0, end.1);
+                    if let Some(el) = elbow {
+                        let p_el = Vec2::new(el.0, el.1);
+                        return crate::geometry::dist_to_segment(pt, p_start, p_el)
+                            <= tol_world + sw_world
+                            || crate::geometry::dist_to_segment(pt, p_el, p_end)
+                                <= tol_world + sw_world;
+                    }
+                    return crate::geometry::dist_to_segment(pt, p_start, p_end)
+                        <= tol_world + sw_world;
+                }
+                false
+            }
+            _ => self.hit_test(pt, tol_world, zoom_px_per_m),
         }
     }
 
@@ -918,6 +1126,19 @@ impl Project {
     }
 }
 
+pub const TEXT_SIZE_STEPS: usize = 20;
+pub const DEFAULT_TEXT_SIZE_STEP: u8 = 8;
+
+/// 20-step annotative text size scale multipliers (step `1..=20`; step `8` = `1.00×` default).
+pub const TEXT_SIZE_SCALES: [f64; TEXT_SIZE_STEPS] = [
+    0.48, 0.56, 0.64, 0.72, 0.80, 0.88, 0.94, 1.00, 1.08, 1.16, 1.24, 1.34, 1.44, 1.56, 1.68,
+    1.82, 1.96, 2.12, 2.28, 2.48,
+];
+
+fn default_text_size_step() -> u8 {
+    DEFAULT_TEXT_SIZE_STEP
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -933,7 +1154,11 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub show_dims: bool,
     #[serde(default = "default_true")]
+    pub show_area: bool,
+    #[serde(default = "default_true")]
     pub show_annotations: bool,
+    #[serde(default = "default_text_size_step")]
+    pub text_size_step: u8,
 }
 
 fn default_true() -> bool {
@@ -953,7 +1178,9 @@ impl Default for AppSettings {
             grid_step_m: 0.5,
             show_labels: true,
             show_dims: true,
+            show_area: true,
             show_annotations: true,
+            text_size_step: DEFAULT_TEXT_SIZE_STEP,
         }
     }
 }
@@ -963,6 +1190,13 @@ impl AppSettings {
         if !self.grid_step_m.is_finite() || self.grid_step_m <= 0.0 {
             self.grid_step_m = 0.5;
         }
+        self.text_size_step = self.text_size_step.clamp(1, TEXT_SIZE_STEPS as u8);
+    }
+
+    /// Annotative text size scale factor for the active step (`1..=20`, where step 8 = `1.0`).
+    pub fn text_size_scale(&self) -> f64 {
+        let idx = (self.text_size_step.clamp(1, TEXT_SIZE_STEPS as u8) - 1) as usize;
+        TEXT_SIZE_SCALES[idx]
     }
 
     pub fn is_valid_ui_grid_step(step_m: f64) -> bool {

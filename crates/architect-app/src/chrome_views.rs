@@ -9,7 +9,7 @@ use architect_core::export::{
     analyze_export_layout, format_scale_ratio, ExportFormat, ExportOptions, ExportScale,
     ExportScope, PageOrientation, PageSizePreset, PaperUnit, PngScale, STANDARD_EXPORT_SCALES,
 };
-use architect_core::model::AppSettings;
+use architect_core::model::{AppSettings, TEXT_SIZE_STEPS};
 use architect_core::units::{format_area, format_length, UnitSystem, GRID_PRESETS_METERS};
 use iced::alignment;
 use iced::widget::{
@@ -600,7 +600,6 @@ pub fn view_status_bar<'a>(
                     .style(theme::tooltip_box),
                 tooltip::Position::Top,
             ),
-            text("(Alt off)").size(10).color(theme::TEXT_MUTED),
             checkbox(settings.grid)
                 .label("Grid")
                 .size(13)
@@ -623,6 +622,13 @@ pub fn view_status_bar<'a>(
                 .spacing(5)
                 .style(theme::checkbox_style)
                 .on_toggle(Message::ToggleDims),
+            checkbox(settings.show_area)
+                .label("Area")
+                .size(13)
+                .text_size(11)
+                .spacing(5)
+                .style(theme::checkbox_style)
+                .on_toggle(Message::ToggleArea),
             checkbox(settings.show_annotations)
                 .label("Annotations")
                 .size(13)
@@ -632,6 +638,41 @@ pub fn view_status_bar<'a>(
                 .on_toggle(Message::ToggleAnnotations),
             below_toggle,
             space::horizontal(),
+            tooltip(
+                row![
+                    text("Aa").size(11).color(theme::TEXT_MUTED),
+                    button(text("−").size(12))
+                        .padding([2, 6])
+                        .style(theme::btn_secondary)
+                        .on_press_maybe(
+                            (settings.text_size_step > 1).then_some(Message::DecreaseTextSize)
+                        ),
+                    text(format!("{}/{}", settings.text_size_step, TEXT_SIZE_STEPS))
+                        .size(10.5)
+                        .font(Font::MONOSPACE)
+                        .color(theme::TEXT_PRIMARY),
+                    button(text("+").size(12))
+                        .padding([2, 6])
+                        .style(theme::btn_secondary)
+                        .on_press_maybe(
+                            ((settings.text_size_step as usize) < TEXT_SIZE_STEPS)
+                                .then_some(Message::IncreaseTextSize)
+                        ),
+                ]
+                .spacing(4)
+                .align_y(alignment::Vertical::Center),
+                container(
+                    text("Annotative text size (20 steps · constant regardless of zoom · inherited on export)")
+                        .size(11),
+                )
+                .padding([4, 8])
+                .style(theme::tooltip_box),
+                tooltip::Position::Top,
+            ),
+            container(space::vertical())
+                .width(Length::Fixed(1.0))
+                .height(Length::Fixed(16.0))
+                .style(theme::hairline_divider),
             button(text("−").size(12))
                 .padding([2, 7])
                 .style(theme::btn_secondary)

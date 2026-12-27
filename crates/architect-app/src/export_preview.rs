@@ -14,7 +14,7 @@ use architect_core::export::{
     is_drifted, ExportFormat, ExportOptions, ExportPanelLayout, ExportScope, ExportSheetLayout,
     ExportTitleBlockLayout,
 };
-use architect_core::geometry::{symbol_primitives, SymbolPrimitive};
+use architect_core::geometry::{compute_leader_elbow, symbol_primitives, SymbolPrimitive};
 use architect_core::model::{
     Annotation, AnnotationKind, AppSettings, ArrowEnd, PresenceRole, Project, ShapeGeometry, Vec2,
 };
@@ -542,11 +542,16 @@ impl<'a> canvas::Program<Message> for ExportPreviewCanvas<'a> {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
         let canvas_rect = Rectangle::new(Point::ORIGIN, bounds.size());
 
+        // Separate frames so Iced never flushes the unclipped paper background ON TOP of
+        // `with_clip` pasted meshes (`bg_frame` -> `content_frame` -> `border_frame`).
+        let mut bg_frame = Frame::new(renderer, bounds.size());
+        let mut content_frame = Frame::new(renderer, bounds.size());
+        let mut border_frame = Frame::new(renderer, bounds.size());
+
         // Matte dark preview desk background
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::from_rgb8(24, 28, 34));
+        bg_frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::from_rgb8(24, 28, 34));
 
         let (scale, ox, oy) = self.preview.sheet_transform(
             f64::from(bounds.width),
@@ -566,13 +571,13 @@ impl<'a> canvas::Program<Message> for ExportPreviewCanvas<'a> {
         );
 
         // Soft paper drop shadow
-        frame.fill_rectangle(
+        bg_frame.fill_rectangle(
             Point::new(sheet_rect.x + 6.0, sheet_rect.y + 8.0),
             sheet_rect.size(),
             Color::from_rgba(0.0, 0.0, 0.0, 0.42),
         );
         // Warm drafting paper sheet (#F7F6F1)
-        frame.fill_rectangle(
+        bg_frame.fill_rectangle(
             sheet_rect.position(),
             sheet_rect.size(),
             hex_to_color("#F7F6F1"),
@@ -581,7 +586,8 @@ impl<'a> canvas::Program<Message> for ExportPreviewCanvas<'a> {
         // Render every floor viewport clipped to its exact printable bounds
         for panel in &self.sheet.panels {
             draw_preview_panel(
-                &mut frame,
+                &mut content_frame,
+                &mut border_frame,
                 canvas_rect,
                 self.project,
                 self.settings,
@@ -593,6 +599,11 @@ impl<'a> canvas::Program<Message> for ExportPreviewCanvas<'a> {
             );
         }
 
+        // Architectural title block & graphic scale bar
+        if let Some(tb) = &self.sheet.title_block {
+            draw_preview_title_block(&mut content_frame, canvas_rect, tb, scale, ox, oy);
+        }
+
         // Sheet outer border frame (single-floor PDF / SVG / PNG)
         if let Some((bx, by, bw, bh)) = self.sheet.outer_border {
             let tl = s2p(bx, by);
@@ -602,7 +613,7 @@ impl<'a> canvas::Program<Message> for ExportPreviewCanvas<'a> {
                 1.3
             }) * scale)
                 .max(0.75) as f32;
-            frame.stroke_rectangle(
+            border_frame.stroke_rectangle(
                 tl,
                 Size::new((bw * scale) as f32, (bh * scale) as f32),
                 Stroke::default()
@@ -611,12 +622,11 @@ impl<'a> canvas::Program<Message> for ExportPreviewCanvas<'a> {
             );
         }
 
-        // Architectural title block & graphic scale bar
-        if let Some(tb) = &self.sheet.title_block {
-            draw_preview_title_block(&mut frame, canvas_rect, tb, scale, ox, oy);
-        }
-
-        vec![frame.into_geometry()]
+        vec![
+            bg_frame.into_geometry(),
+            content_frame.into_geometry(),
+            border_frame.into_geometry(),
+        ]
     }
 
     fn mouse_interaction(
@@ -650,6 +660,7 @@ fn intersect_rect(a: Rectangle, b: Rectangle) -> Option<Rectangle> {
 #[allow(clippy::too_many_arguments)]
 fn draw_preview_panel(
     frame: &mut Frame,
+    border_frame: &mut Frame,
     canvas_rect: Rectangle,
     project: &Project,
     settings: &AppSettings,
@@ -686,6 +697,8 @@ fn draw_preview_panel(
         let minor_grid = hex_to_color("#E6E3DA");
         let major_grid = hex_to_color("#D0CBC0");
         let px_per_m = panel.world_scale * scale;
+
+        let ts = settings.text_size_scale();
 
         frame.with_clip(clip_rect, |f| {
             // 1. Drafting grid
@@ -753,7 +766,7 @@ fn draw_preview_panel(
                     },
                     ..Stroke::default()
                 };
-                let t_sz = ((if panel.is_pdf_style { 8.0 } else { 11.0 }) * scale) as f32;
+                let t_sz = (((if panel.is_pdf_style { 8.0 } else { 11.0 }) * ts) * scale) as f32;
                 for pr in &below.rooms {
                     if let Some(fp) = project.footprint(&pr.fp_id) {
                         let path = preview_shape_path(&fp.geometry, &w2p, px_per_m);
@@ -808,11 +821,11 @@ fn draw_preview_panel(
                 }
             }
 
-            // 4. Room labels, dimensions, and area (respecting independent visibility toggles)
-            let lbl_sz = ((if panel.is_pdf_style { 9.0 } else { 13.0 }) * scale) as f32;
-            let dim_sz = ((if panel.is_pdf_style { 7.8 } else { 11.0 }) * scale) as f32;
-            let open_sz = ((if panel.is_pdf_style { 8.5 } else { 12.0 }) * scale) as f32;
-            let line_h = ((if panel.is_pdf_style { 11.0 } else { 15.5 }) * scale) as f32;
+            // 4. Room labels, dimensions, and area (respecting independent visibility toggles & annotative text size)
+            let lbl_sz = (((if panel.is_pdf_style { 9.0 } else { 13.0 }) * ts) * scale) as f32;
+            let dim_sz = (((if panel.is_pdf_style { 7.8 } else { 11.0 }) * ts) * scale) as f32;
+            let open_sz = (((if panel.is_pdf_style { 8.5 } else { 12.0 }) * ts) * scale) as f32;
+            let line_h = (((if panel.is_pdf_style { 11.0 } else { 15.5 }) * ts) * scale) as f32;
             let bold_sans = Font {
                 weight: font::Weight::Semibold,
                 ..Font::DEFAULT
@@ -830,7 +843,7 @@ fn draw_preview_panel(
                 let show_dims =
                     settings.show_dims && fp.show_dims && pr.role == PresenceRole::Occupied;
                 let show_area =
-                    settings.show_dims && fp.show_area && pr.role == PresenceRole::Occupied;
+                    settings.show_area && fp.show_area && pr.role == PresenceRole::Occupied;
                 let center = w2p(fp.geometry.center());
 
                 if pr.role == PresenceRole::OpenToBelow {
@@ -897,7 +910,16 @@ fn draw_preview_panel(
             // 5. Per-floor markup annotations
             if options.include_annotations {
                 for an in &floor.annotations {
-                    draw_preview_annotation(f, an, &w2p, scale, panel.is_pdf_style);
+                    draw_preview_annotation(
+                        f,
+                        project,
+                        &panel.floor_id,
+                        an,
+                        &w2p,
+                        scale,
+                        panel.is_pdf_style,
+                        ts,
+                    );
                 }
             }
         });
@@ -961,7 +983,7 @@ fn draw_preview_panel(
     if let Some((bx, by, bw, bh)) = panel.panel_border {
         let tl = s2p(bx, by);
         let sw = (1.2 * scale).max(0.75) as f32;
-        frame.stroke_rectangle(
+        border_frame.stroke_rectangle(
             tl,
             Size::new((bw * scale) as f32, (bh * scale) as f32),
             Stroke::default()
@@ -1039,13 +1061,13 @@ fn draw_preview_title_block(
             });
         }
 
-        // Graphic scale bar + exact scale caption
+        // Graphic scale bar + exact scale caption (SCALE above bar, 0 & length below bar — zero overlap!)
         let mid_x = tb_rect.x + tb_rect.width * 0.5;
         if tb.show_bar {
             let bar_w = (tb.bar_units * scale) as f32;
             let bar_h = ((if tb.is_pdf_style { 4.5 } else { 6.0 }) * scale).max(2.0) as f32;
             let bar_x = mid_x - bar_w * 0.5;
-            let bar_y = tb_rect.y + tb_rect.height * 0.56;
+            let bar_y = tb_rect.y + tb_rect.height * 0.46;
             let half_w = bar_w * 0.5;
 
             f.fill_rectangle(Point::new(bar_x, bar_y), Size::new(half_w, bar_h), ink);
@@ -1063,20 +1085,11 @@ fn draw_preview_title_block(
             );
 
             if bar_txt_sz >= 4.0 {
-                let txt_y = bar_y - (7.0 * scale).max(5.0) as f32;
-                f.fill_text(Text {
-                    content: "0".into(),
-                    position: Point::new(bar_x, txt_y),
-                    color: muted,
-                    size: iced::Pixels(bar_txt_sz),
-                    font: Font::MONOSPACE,
-                    align_x: iced::widget::text::Alignment::Left,
-                    align_y: alignment::Vertical::Center,
-                    ..Text::default()
-                });
+                let top_txt_y = bar_y - (6.5 * scale).max(4.5) as f32;
+                let bot_txt_y = bar_y + bar_h + (6.5 * scale).max(4.5) as f32;
                 f.fill_text(Text {
                     content: tb.scale_caption.clone(),
-                    position: Point::new(mid_x, txt_y),
+                    position: Point::new(mid_x, top_txt_y),
                     color: muted,
                     size: iced::Pixels(bar_txt_sz),
                     font: Font::MONOSPACE,
@@ -1085,8 +1098,18 @@ fn draw_preview_title_block(
                     ..Text::default()
                 });
                 f.fill_text(Text {
+                    content: "0".into(),
+                    position: Point::new(bar_x, bot_txt_y),
+                    color: muted,
+                    size: iced::Pixels(bar_txt_sz),
+                    font: Font::MONOSPACE,
+                    align_x: iced::widget::text::Alignment::Left,
+                    align_y: alignment::Vertical::Center,
+                    ..Text::default()
+                });
+                f.fill_text(Text {
                     content: tb.bar_label.clone(),
-                    position: Point::new(bar_x + bar_w, txt_y),
+                    position: Point::new(bar_x + bar_w, bot_txt_y),
                     color: ink,
                     size: iced::Pixels(bar_txt_sz),
                     font: Font::MONOSPACE,
@@ -1246,12 +1269,16 @@ fn draw_preview_arrow_end(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_preview_annotation(
     frame: &mut Frame,
+    project: &Project,
+    floor_id: &str,
     an: &Annotation,
     w2p: &impl Fn(Vec2) -> Point,
     scale: f64,
     is_pdf_style: bool,
+    text_scale: f64,
 ) {
     let base_col = hex_to_color(&an.color);
     let factor = if is_pdf_style { 0.72 } else { 1.0 };
@@ -1291,10 +1318,52 @@ fn draw_preview_annotation(
             content,
             font_size,
             bold,
+            has_leader,
+            leader_arrow,
+            ..
         } => {
-            let sz = ((*font_size * factor).clamp(6.0, 48.0) * scale) as f32;
-            if sz >= 4.5 {
-                let p = w2p(*pos);
+            let eff_sheet_fs = (*font_size * factor * text_scale).clamp(4.0, 120.0);
+            let sz = (eff_sheet_fs * scale) as f32;
+            let p = w2p(*pos);
+            if *has_leader
+                && let Some(tip_w) = an.resolved_leader_tip(project, floor_id)
+            {
+                let tip_p = w2p(tip_w);
+                let text_hw = (content.chars().count().max(2) as f64 * f64::from(sz) * 0.58) * 0.5;
+                let shoulder = (if is_pdf_style { 10.0 } else { 14.0 }) * scale;
+                let gap = (if is_pdf_style { 4.5 } else { 6.0 }) * scale;
+                let (p0, elbow, p_tip) = compute_leader_elbow(
+                    (f64::from(p.x), f64::from(p.y)),
+                    text_hw,
+                    (f64::from(tip_p.x), f64::from(tip_p.y)),
+                    shoulder,
+                    gap,
+                );
+                let leader_sw = (sw * 0.85).max(0.65);
+                let stroke = Stroke {
+                    width: leader_sw,
+                    style: canvas::Style::Solid(base_col),
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                let pt0 = Point::new(p0.0 as f32, p0.1 as f32);
+                let pt_tip = Point::new(p_tip.0 as f32, p_tip.1 as f32);
+                if let Some(el) = elbow {
+                    let pt_el = Point::new(el.0 as f32, el.1 as f32);
+                    let path = Path::new(|b| {
+                        b.move_to(pt0);
+                        b.line_to(pt_el);
+                        b.line_to(pt_tip);
+                    });
+                    frame.stroke(&path, stroke);
+                    draw_preview_arrow_end(frame, pt_tip, pt_el, *leader_arrow, base_col, leader_sw);
+                } else {
+                    frame.stroke(&Path::line(pt0, pt_tip), stroke);
+                    draw_preview_arrow_end(frame, pt_tip, pt0, *leader_arrow, base_col, leader_sw);
+                }
+            }
+            if sz >= 4.0 {
                 let font = if *bold {
                     Font {
                         weight: font::Weight::Bold,

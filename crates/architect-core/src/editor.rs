@@ -7,15 +7,16 @@
 use crate::color::{normalize_hex, MAX_PALETTE, MAX_RECENTS};
 use crate::geometry::{
     closest_point_on_segment, normalize_angle_rad, polygon_area, polygon_is_simple,
-    polyline_segment_intersects_existing, rotate_pt, snap_angle_45, Handle, HandleId, NoSnap,
-    AREA_EPS, MIN_DIM, MIN_POLY_AREA,
+    polyline_segment_intersects_existing, project_point_to_segment, rotate_pt, snap_angle_45,
+    Handle, HandleId, NoSnap, AREA_EPS, MIN_DIM, MIN_POLY_AREA,
 };
 use crate::history::HistoryStack;
 use crate::model::{
     now_ms, Annotation, AnnotationKind, AppSettings, ArrowEnd, BBox, Category, Floor, Footprint,
-    Presence, PresenceRole, Project, ShapeGeometry, ShapeKind, SymbolKind, Vec2,
+    LeaderAnchorMode, LeaderAttachment, Presence, PresenceRole, Project, ShapeGeometry, ShapeKind,
+    SymbolKind, Vec2,
 };
-use crate::snap::{SnapContext, SnapHit};
+use crate::snap::{SnapContext, SnapHit, SnapKind};
 use std::collections::{HashMap, HashSet};
 
 /// Pixels per meter at 100% zoom.
@@ -92,6 +93,8 @@ pub struct AnnotationToolConfig {
     pub line_dashed: bool,
     pub text_size: f64,
     pub text_bold: bool,
+    pub text_has_leader: bool,
+    pub text_leader_arrow: ArrowEnd,
     pub symbol: SymbolKind,
     pub symbol_filled: bool,
 }
@@ -108,6 +111,8 @@ impl Default for AnnotationToolConfig {
             line_dashed: false,
             text_size: 14.0,
             text_bold: false,
+            text_has_leader: false,
+            text_leader_arrow: ArrowEnd::FilledArrow,
             symbol: SymbolKind::BreakArrow,
             symbol_filled: false,
         }
@@ -120,6 +125,10 @@ pub enum AnnotHandle {
     LineEnd,
     SymbolCornerSE,
     SymbolRotate,
+    LeaderTip,
+    /// Dedicated move handle beside an unattached-leader text box: drags ONLY the text position
+    /// while leaving the leader tip fixed in world space.
+    TextMoveOnly,
 }
 
 #[derive(Debug, Clone)]
@@ -297,9 +306,8 @@ pub enum DragGesture {
         dragged: bool,
     },
     AnnotMove {
-        annot_id: String,
         p0: Vec2,
-        orig: Annotation,
+        origs: Vec<(String, Annotation)>,
         pre_snapshot: Project,
         moved: bool,
     },
@@ -349,8 +357,8 @@ pub struct EditorState {
     pub editing_poly_fp_id: Option<String>,
     pub hovered_poly_edge: Option<usize>,
     pub poly_drag_rejected: bool,
-    /// Selected / hovered per-floor annotation IDs (mutually exclusive with room selection).
-    pub selected_annotation_id: Option<String>,
+    /// Selected / hovered per-floor annotation IDs (first element is anchor; mutually exclusive with room selection).
+    pub selected_annotations: Vec<String>,
     pub hovered_annotation_id: Option<String>,
     pub hovered_annot_handle: Option<AnnotHandle>,
     pub annot_config: AnnotationToolConfig,
@@ -393,7 +401,7 @@ impl EditorState {
             editing_poly_fp_id: None,
             hovered_poly_edge: None,
             poly_drag_rejected: false,
-            selected_annotation_id: None,
+            selected_annotations: Vec::new(),
             hovered_annotation_id: None,
             hovered_annot_handle: None,
             annot_config: AnnotationToolConfig::default(),
@@ -447,7 +455,7 @@ impl EditorState {
             }
         }
         for an in &floor.annotations {
-            let bb = an.bbox();
+            let bb = an.bbox_in_project(&self.project, floor_id);
             acc = Some(match acc {
                 None => bb,
                 Some(prev) => prev.union(bb),
@@ -488,17 +496,33 @@ impl EditorState {
         )
     }
 
+    pub fn anchor_annotation_id(&self) -> Option<&str> {
+        self.selected_annotations.first().map(String::as_str)
+    }
+
+    pub fn is_annotation_selected(&self, id: &str) -> bool {
+        self.selected_annotations.iter().any(|x| x == id)
+    }
+
     pub fn selected_annotation(&self) -> Option<&Annotation> {
-        let id = self.selected_annotation_id.as_deref()?;
+        let id = self.anchor_annotation_id()?;
         self.active_floor()?
             .annotations
             .iter()
             .find(|a| a.id == id)
     }
 
-    /// World-space interactive handles for the currently selected annotation (Line endpoints or Symbol corner/rotate).
+    /// World-space interactive handles for a single selected annotation (using default 1.0 text scale).
     pub fn active_annot_handles(&self) -> Vec<(AnnotHandle, Vec2)> {
-        if self.tool != Tool::Select {
+        self.active_annot_handles_scaled(1.0)
+    }
+
+    /// World-space interactive handles for a single selected annotation, accounting for annotative text scale.
+    pub fn active_annot_handles_scaled(&self, text_scale: f64) -> Vec<(AnnotHandle, Vec2)> {
+        if self.selected_annotations.len() != 1 {
+            return Vec::new();
+        }
+        if self.tool != Tool::Select && self.tool != Tool::AnnotText {
             return Vec::new();
         }
         let Some(an) = self.selected_annotation() else {
@@ -506,7 +530,7 @@ impl EditorState {
         };
         let z = self.viewport().zoom.max(1e-3);
         match &an.kind {
-            AnnotationKind::Line { start, end, .. } => vec![
+            AnnotationKind::Line { start, end, .. } if self.tool == Tool::Select => vec![
                 (AnnotHandle::LineStart, *start),
                 (AnnotHandle::LineEnd, *end),
             ],
@@ -517,7 +541,7 @@ impl EditorState {
                 h,
                 rotation,
                 ..
-            } => {
+            } if self.tool == Tool::Select => {
                 let pivot = Vec2::new(*cx, *cy);
                 let corner = rotate_pt(Vec2::new(cx + w * 0.5, cy + h * 0.5), pivot, *rotation);
                 let top = rotate_pt(Vec2::new(*cx, cy - h * 0.5), pivot, *rotation);
@@ -529,7 +553,33 @@ impl EditorState {
                     (AnnotHandle::SymbolRotate, rot_pos),
                 ]
             }
-            AnnotationKind::Text { .. } | AnnotationKind::Scribble { .. } => Vec::new(),
+            AnnotationKind::Text {
+                pos,
+                content,
+                font_size,
+                has_leader: true,
+                leader_attach,
+                ..
+            } => {
+                let Some(tip) = an.resolved_leader_tip(&self.project, &self.active_floor_id) else {
+                    return Vec::new();
+                };
+                let mut out = vec![(AnnotHandle::LeaderTip, tip)];
+                // When the leader is NOT attached to geometry, show a dedicated move-text-only
+                // handle right beside the text box (opposite the leader side) so the user can
+                // reposition the text independently without moving the leader tip in space.
+                if leader_attach.is_none() {
+                    let eff_fs = (*font_size * text_scale).clamp(5.0, 144.0);
+                    let text_hw =
+                        ((content.chars().count().max(3) as f64 * eff_fs * 0.62) * 0.5 / z)
+                            .max(0.25);
+                    let side = if tip.x >= pos.x { -1.0 } else { 1.0 };
+                    let drag_pos = Vec2::new(pos.x + side * (text_hw + 18.0 / z), pos.y);
+                    out.push((AnnotHandle::TextMoveOnly, drag_pos));
+                }
+                out
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -605,7 +655,7 @@ impl EditorState {
         }
         self.cancel_gesture();
         self.tool = Tool::Select;
-        self.selected_annotation_id = None;
+        self.selected_annotations.clear();
         self.editing_poly_fp_id = Some(fp_id.to_string());
         self.poly_drag_rejected = false;
         if let Some(pr_id) = self
@@ -739,11 +789,310 @@ impl EditorState {
         before_floor_id: String,
         after_floor_id: String,
     ) {
+        self.sync_attached_leaders();
         self.project.updated_at_ms = now_ms();
         self.history
             .push(before_project, before_floor_id, after_floor_id);
         self.dirty = true;
         self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Synchronize stored `leader_tip` coordinates for every attached text leader across all floors,
+    /// cleanly detaching any leader whose referenced room was removed from that floor.
+    pub fn sync_attached_leaders(&mut self) {
+        let floor_ids: Vec<String> = self.project.floors.iter().map(|f| f.id.clone()).collect();
+        for fl_id in floor_ids {
+            let resolved: Vec<(usize, Option<Vec2>, bool)> = self
+                .project
+                .floor(&fl_id)
+                .map(|fl| {
+                    fl.annotations
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, an)| {
+                            if let AnnotationKind::Text {
+                                has_leader: true,
+                                leader_attach: Some(att),
+                                ..
+                            } = &an.kind
+                            {
+                                let pt = att.resolve(&self.project, &fl_id);
+                                Some((idx, pt, pt.is_none()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if let Some(fl) = self.project.floor_mut(&fl_id) {
+                for (idx, pt_opt, detach) in resolved {
+                    if let Some(an) = fl.annotations.get_mut(idx)
+                        && let AnnotationKind::Text {
+                            leader_tip,
+                            leader_attach,
+                            ..
+                        } = &mut an.kind
+                    {
+                        if detach {
+                            *leader_attach = None;
+                        } else if let Some(pt) = pt_opt {
+                            *leader_tip = Some(pt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Snap a dragged text leader tip onto room geometry on the active floor
+    /// (Vertex > Midpoint > Center > Edge / Circle Perimeter > Room Interior),
+    /// returning `(world_point, attachment, snap_hits)`.
+    pub fn snap_leader_to_geometry(
+        &self,
+        world: Vec2,
+        allow_snap: bool,
+    ) -> (Vec2, Option<LeaderAttachment>, Vec<SnapHit>) {
+        if !allow_snap {
+            return (world, None, Vec::new());
+        }
+        let Some(floor) = self.active_floor() else {
+            return (world, None, Vec::new());
+        };
+        let zoom = self.viewport().zoom.max(1e-3);
+        let pt_tol = 14.0 / zoom;
+        let edge_tol = 12.0 / zoom;
+
+        // 1. Vertices (highest priority)
+        let mut best_v: Option<(f64, Vec2, String, usize)> = None;
+        for pr in &floor.rooms {
+            let Some(fp) = self.project.footprint(&pr.fp_id) else {
+                continue;
+            };
+            if let Some(poly) = fp.geometry.outline_polygon() {
+                for (idx, &v) in poly.iter().enumerate() {
+                    let d = world.dist(v);
+                    if d <= pt_tol && best_v.as_ref().is_none_or(|b| d < b.0) {
+                        best_v = Some((d, v, fp.id.clone(), idx));
+                    }
+                }
+            }
+        }
+        if let Some((_, pt, fp_id, index)) = best_v {
+            return (
+                pt,
+                Some(LeaderAttachment {
+                    fp_id,
+                    mode: LeaderAnchorMode::Vertex { index },
+                }),
+                vec![SnapHit {
+                    point: pt,
+                    kind: SnapKind::Vertex,
+                    guides: Vec::new(),
+                }],
+            );
+        }
+
+        // 2. Edge midpoints
+        let mut best_m: Option<(f64, Vec2, String, usize)> = None;
+        for pr in &floor.rooms {
+            let Some(fp) = self.project.footprint(&pr.fp_id) else {
+                continue;
+            };
+            if let Some(poly) = fp.geometry.outline_polygon() {
+                let n = poly.len();
+                for idx in 0..n {
+                    let a = poly[idx];
+                    let b = poly[(idx + 1) % n];
+                    let mid = Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                    let d = world.dist(mid);
+                    if d <= pt_tol && best_m.as_ref().is_none_or(|best| d < best.0) {
+                        best_m = Some((d, mid, fp.id.clone(), idx));
+                    }
+                }
+            }
+        }
+        if let Some((_, pt, fp_id, index)) = best_m {
+            return (
+                pt,
+                Some(LeaderAttachment {
+                    fp_id,
+                    mode: LeaderAnchorMode::Edge { index, t: 0.5 },
+                }),
+                vec![SnapHit {
+                    point: pt,
+                    kind: SnapKind::Midpoint,
+                    guides: Vec::new(),
+                }],
+            );
+        }
+
+        // 3. Room centers
+        let mut best_c: Option<(f64, Vec2, String)> = None;
+        for pr in &floor.rooms {
+            let Some(fp) = self.project.footprint(&pr.fp_id) else {
+                continue;
+            };
+            let c = fp.geometry.center();
+            let d = world.dist(c);
+            if d <= pt_tol && best_c.as_ref().is_none_or(|best| d < best.0) {
+                best_c = Some((d, c, fp.id.clone()));
+            }
+        }
+        if let Some((_, pt, fp_id)) = best_c {
+            return (
+                pt,
+                Some(LeaderAttachment {
+                    fp_id,
+                    mode: LeaderAnchorMode::Center,
+                }),
+                vec![SnapHit {
+                    point: pt,
+                    kind: SnapKind::Center,
+                    guides: Vec::new(),
+                }],
+            );
+        }
+
+        // 4. Nearest point along any room edge or circle perimeter
+        let mut best_e: Option<(f64, Vec2, LeaderAttachment)> = None;
+        for pr in &floor.rooms {
+            let Some(fp) = self.project.footprint(&pr.fp_id) else {
+                continue;
+            };
+            match &fp.geometry {
+                ShapeGeometry::Circle { cx, cy, r } => {
+                    let center = Vec2::new(*cx, *cy);
+                    let dist_c = world.dist(center);
+                    let d = (dist_c - *r).abs();
+                    if d <= edge_tol && best_e.as_ref().is_none_or(|best| d < best.0) {
+                        let ang = (world.y - cy).atan2(world.x - cx);
+                        let pt = Vec2::new(cx + r * ang.cos(), cy + r * ang.sin());
+                        best_e = Some((
+                            d,
+                            pt,
+                            LeaderAttachment {
+                                fp_id: fp.id.clone(),
+                                mode: LeaderAnchorMode::CirclePerimeter { angle_rad: ang },
+                            },
+                        ));
+                    }
+                }
+                _ => {
+                    if let Some(poly) = fp.geometry.outline_polygon() {
+                        let n = poly.len();
+                        for idx in 0..n {
+                            let (closest, t, d) =
+                                project_point_to_segment(world, poly[idx], poly[(idx + 1) % n]);
+                            if d <= edge_tol && best_e.as_ref().is_none_or(|best| d < best.0) {
+                                best_e = Some((
+                                    d,
+                                    closest,
+                                    LeaderAttachment {
+                                        fp_id: fp.id.clone(),
+                                        mode: LeaderAnchorMode::Edge { index: idx, t },
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, pt, att)) = best_e {
+            return (
+                pt,
+                Some(att),
+                vec![SnapHit {
+                    point: pt,
+                    kind: SnapKind::Vertex,
+                    guides: Vec::new(),
+                }],
+            );
+        }
+
+        // 5. Inside any room (front-to-back): attach via local offset so it moves & rotates with the room!
+        for pr in floor.rooms.iter().rev() {
+            let Some(fp) = self.project.footprint(&pr.fp_id) else {
+                continue;
+            };
+            if fp.geometry.hit_test(world, 0.0) {
+                let c = fp.geometry.center();
+                let local = rotate_pt(world, c, -fp.geometry.rotation());
+                return (
+                    world,
+                    Some(LeaderAttachment {
+                        fp_id: fp.id.clone(),
+                        mode: LeaderAnchorMode::LocalOffset {
+                            dx: local.x - c.x,
+                            dy: local.y - c.y,
+                        },
+                    }),
+                    Vec::new(),
+                );
+            }
+        }
+
+        (world, None, Vec::new())
+    }
+
+    fn compute_default_leader_tip(&self, text_pos: Vec2) -> (Vec2, Option<LeaderAttachment>) {
+        if let Some(floor) = self.active_floor() {
+            let mut best: Option<(f64, Vec2, LeaderAttachment)> = None;
+            for pr in &floor.rooms {
+                let Some(fp) = self.project.footprint(&pr.fp_id) else {
+                    continue;
+                };
+                match &fp.geometry {
+                    ShapeGeometry::Circle { cx, cy, r } => {
+                        let ang = (text_pos.y - cy).atan2(text_pos.x - cx);
+                        let pt = Vec2::new(cx + r * ang.cos(), cy + r * ang.sin());
+                        let d = text_pos.dist(pt);
+                        if (0.45..=6.0).contains(&d)
+                            && best.as_ref().is_none_or(|b| d < b.0)
+                        {
+                            best = Some((
+                                d,
+                                pt,
+                                LeaderAttachment {
+                                    fp_id: fp.id.clone(),
+                                    mode: LeaderAnchorMode::CirclePerimeter { angle_rad: ang },
+                                },
+                            ));
+                        }
+                    }
+                    _ => {
+                        if let Some(poly) = fp.geometry.outline_polygon() {
+                            let n = poly.len();
+                            for idx in 0..n {
+                                let (closest, t, d) = project_point_to_segment(
+                                    text_pos,
+                                    poly[idx],
+                                    poly[(idx + 1) % n],
+                                );
+                                if (0.45..=6.0).contains(&d)
+                                    && best.as_ref().is_none_or(|b| d < b.0)
+                                {
+                                    best = Some((
+                                        d,
+                                        closest,
+                                        LeaderAttachment {
+                                            fp_id: fp.id.clone(),
+                                            mode: LeaderAnchorMode::Edge { index: idx, t },
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, pt, att)) = best {
+                return (pt, Some(att));
+            }
+        }
+        (Vec2::new(text_pos.x - 1.8, text_pos.y + 1.0), None)
     }
 
     fn prune_stale_selection(&mut self) {
@@ -763,13 +1112,8 @@ impl EditorState {
             .active_floor()
             .map(|f| f.annotations.iter().map(|a| a.id.clone()).collect())
             .unwrap_or_default();
-        if self
-            .selected_annotation_id
-            .as_ref()
-            .is_some_and(|id| !valid_annots.contains(id))
-        {
-            self.selected_annotation_id = None;
-        }
+        self.selected_annotations
+            .retain(|id| valid_annots.contains(id));
         if self
             .hovered_annotation_id
             .as_ref()
@@ -803,7 +1147,7 @@ impl EditorState {
             self.pending_text_placement = None;
             self.tool = tool;
             self.selection.clear();
-            self.selected_annotation_id = None;
+            self.selected_annotations.clear();
             self.live_drift = None;
             self.preview_fill_hex = None;
         }
@@ -812,7 +1156,7 @@ impl EditorState {
     pub fn select_presence(&mut self, pr_id: &str, additive_toggle: bool) {
         self.live_drift = None;
         self.preview_fill_hex = None;
-        self.selected_annotation_id = None;
+        self.selected_annotations.clear();
         if additive_toggle {
             self.exit_poly_vertex_edit();
             if let Some(pos) = self.selection.iter().position(|id| id == pr_id) {
@@ -832,18 +1176,34 @@ impl EditorState {
     }
 
     pub fn select_annotation(&mut self, annot_id: &str) {
+        self.toggle_select_annotation(annot_id, false);
+    }
+
+    pub fn toggle_select_annotation(&mut self, annot_id: &str, additive_toggle: bool) {
         self.selection.clear();
         self.exit_poly_vertex_edit();
         self.live_drift = None;
         self.preview_fill_hex = None;
-        self.selected_annotation_id = Some(annot_id.to_string());
+        if additive_toggle {
+            if let Some(pos) = self
+                .selected_annotations
+                .iter()
+                .position(|id| id == annot_id)
+            {
+                self.selected_annotations.remove(pos);
+            } else {
+                self.selected_annotations.push(annot_id.to_string());
+            }
+        } else {
+            self.selected_annotations = vec![annot_id.to_string()];
+        }
         self.prune_stale_selection();
     }
 
     pub fn select_all(&mut self) {
         self.live_drift = None;
         self.preview_fill_hex = None;
-        self.selected_annotation_id = None;
+        self.selected_annotations.clear();
         self.exit_poly_vertex_edit();
         if let Some(floor) = self.active_floor() {
             self.selection = floor.rooms.iter().map(|r| r.id.clone()).collect();
@@ -852,7 +1212,7 @@ impl EditorState {
 
     pub fn clear_selection(&mut self) {
         self.selection.clear();
-        self.selected_annotation_id = None;
+        self.selected_annotations.clear();
         self.exit_poly_vertex_edit();
         self.live_drift = None;
         self.preview_fill_hex = None;
@@ -863,11 +1223,25 @@ impl EditorState {
     // -------------------------------------------------------------------------
 
     pub fn hit_test_annot_handle(&self, screen_x: f64, screen_y: f64) -> Option<AnnotHandle> {
+        self.hit_test_annot_handle_scaled(screen_x, screen_y, 1.0)
+    }
+
+    pub fn hit_test_annot_handle_scaled(
+        &self,
+        screen_x: f64,
+        screen_y: f64,
+        text_scale: f64,
+    ) -> Option<AnnotHandle> {
         let vp = self.viewport();
-        for (h, pos) in self.active_annot_handles() {
+        for (h, pos) in self.active_annot_handles_scaled(text_scale) {
             let (hx, hy) = vp.w2s(pos);
             let d = (f64::from(hx) - screen_x).hypot(f64::from(hy) - screen_y);
-            if d <= HANDLE_HIT_RADIUS_PX + 1.5 {
+            let hit_r = if h == AnnotHandle::TextMoveOnly {
+                HANDLE_HIT_RADIUS_PX + 3.0
+            } else {
+                HANDLE_HIT_RADIUS_PX + 1.5
+            };
+            if d <= hit_r {
                 return Some(h);
             }
         }
@@ -875,6 +1249,15 @@ impl EditorState {
     }
 
     pub fn hit_test_annotation(&self, world: Vec2, show_annotations: bool) -> Option<String> {
+        self.hit_test_annotation_scaled(world, show_annotations, 1.0)
+    }
+
+    pub fn hit_test_annotation_scaled(
+        &self,
+        world: Vec2,
+        show_annotations: bool,
+        text_scale: f64,
+    ) -> Option<String> {
         if !show_annotations {
             return None;
         }
@@ -882,7 +1265,14 @@ impl EditorState {
         let zoom = self.viewport().zoom.max(1e-6);
         let tol = (SHAPE_EDGE_HIT_PX + 2.0) / zoom;
         for an in floor.annotations.iter().rev() {
-            if an.hit_test(world, tol, zoom) {
+            if an.hit_test_in_project(
+                &self.project,
+                &self.active_floor_id,
+                world,
+                tol,
+                zoom,
+                text_scale,
+            ) {
                 return Some(an.id.clone());
             }
         }
@@ -1091,6 +1481,27 @@ impl EditorState {
                 return None;
             }
             Tool::AnnotText => {
+                // Allow dragging the selected text box's LeaderTip or TextMoveOnly handle immediately even while on AnnotText!
+                if settings.show_annotations
+                    && let Some(ah @ (AnnotHandle::LeaderTip | AnnotHandle::TextMoveOnly)) =
+                        self.hit_test_annot_handle_scaled(
+                            screen_x,
+                            screen_y,
+                            settings.text_size_scale(),
+                        )
+                    && let Some(an) = self.selected_annotation().cloned()
+                {
+                    self.gesture = Some(DragGesture::AnnotHandleDrag {
+                        annot_id: an.id.clone(),
+                        handle: ah,
+                        p0: world,
+                        orig: an,
+                        pre_snapshot: self.project.clone(),
+                        moved: false,
+                        snapped_45: false,
+                    });
+                    return None;
+                }
                 self.pending_text_placement = Some(world);
                 return None;
             }
@@ -1148,9 +1559,13 @@ impl EditorState {
         }
 
         // Select tool:
-        // 1) Check selected annotation handles first (Line endpoints / Symbol corner & rotate).
+        // 1) Check selected annotation handles first (Line endpoints / Symbol corner & rotate / Text leader & move-only).
         if settings.show_annotations
-            && let Some(ah) = self.hit_test_annot_handle(screen_x, screen_y)
+            && let Some(ah) = self.hit_test_annot_handle_scaled(
+                screen_x,
+                screen_y,
+                settings.text_size_scale(),
+            )
             && let Some(an) = self.selected_annotation().cloned()
         {
             self.gesture = Some(DragGesture::AnnotHandleDrag {
@@ -1204,14 +1619,37 @@ impl EditorState {
 
         // 3) Hit test annotations (when visible & not currently editing polygon vertices).
         if self.editing_poly_fp_id.is_none()
-            && let Some(annot_id) = self.hit_test_annotation(world, settings.show_annotations)
+            && let Some(annot_id) = self.hit_test_annotation_scaled(
+                world,
+                settings.show_annotations,
+                settings.text_size_scale(),
+            )
         {
-            self.select_annotation(&annot_id);
-            if let Some(an) = self.selected_annotation().cloned() {
+            if ctrl_held {
+                self.toggle_select_annotation(&annot_id, true);
+                return None;
+            }
+            if !self.is_annotation_selected(&annot_id) {
+                self.select_annotation(&annot_id);
+            }
+            let origs: Vec<(String, Annotation)> = self
+                .active_floor()
+                .map(|fl| {
+                    self.selected_annotations
+                        .iter()
+                        .filter_map(|id| {
+                            fl.annotations
+                                .iter()
+                                .find(|a| &a.id == id)
+                                .map(|a| (a.id.clone(), a.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !origs.is_empty() {
                 self.gesture = Some(DragGesture::AnnotMove {
-                    annot_id,
                     p0: world,
-                    orig: an,
+                    origs,
                     pre_snapshot: self.project.clone(),
                     moved: false,
                 });
@@ -1222,7 +1660,7 @@ impl EditorState {
         // 4) Hit test rooms front-to-back.
         if let Some(hit_pr_id) = self.hit_test_presence(world) {
             self.preview_fill_hex = None;
-            self.selected_annotation_id = None;
+            self.selected_annotations.clear();
             // If clicking a different room while in polygon vertex-edit mode, exit vertex-edit mode.
             if let Some(ref edit_fp) = self.editing_poly_fp_id {
                 let hit_fp = self
@@ -1324,7 +1762,7 @@ impl EditorState {
 
             // Idle hover detection
             self.hovered_annot_handle = if settings.show_annotations {
-                self.hit_test_annot_handle(screen_x, screen_y)
+                self.hit_test_annot_handle_scaled(screen_x, screen_y, settings.text_size_scale())
             } else {
                 None
             };
@@ -1345,7 +1783,11 @@ impl EditorState {
                     && self.editing_poly_fp_id.is_none()
                     && self.tool == Tool::Select
                 {
-                    self.hit_test_annotation(world, settings.show_annotations)
+                    self.hit_test_annotation_scaled(
+                        world,
+                        settings.show_annotations,
+                        settings.text_size_scale(),
+                    )
                 } else {
                     None
                 };
@@ -1570,9 +2012,8 @@ impl EditorState {
                 *current = world;
             }
             DragGesture::AnnotMove {
-                annot_id,
                 p0,
-                orig,
+                origs,
                 moved,
                 ..
             } => {
@@ -1581,13 +2022,15 @@ impl EditorState {
                 if dx.hypot(dy) * vp.zoom > 2.0 {
                     *moved = true;
                 }
-                if *moved {
-                    let mut updated = orig.clone();
-                    updated.translate(dx, dy);
-                    if let Some(fl) = self.project.floor_mut(&self.active_floor_id)
-                        && let Some(slot) = fl.annotations.iter_mut().find(|a| &a.id == annot_id)
-                    {
-                        *slot = updated;
+                if *moved
+                    && let Some(fl) = self.project.floor_mut(&self.active_floor_id)
+                {
+                    for (id, orig) in origs.iter() {
+                        let mut updated = orig.clone();
+                        updated.translate(dx, dy);
+                        if let Some(slot) = fl.annotations.iter_mut().find(|a| &a.id == id) {
+                            *slot = updated;
+                        }
                     }
                 }
             }
@@ -1649,6 +2092,31 @@ impl EditorState {
                                 snap_angle_45(base + (a1 - a0), false, self.shift_held);
                             *rotation = ang;
                             *snapped_45 = did_snap;
+                        }
+                        (
+                            AnnotationKind::Text {
+                                has_leader: true,
+                                leader_tip,
+                                leader_attach,
+                                ..
+                            },
+                            AnnotHandle::LeaderTip,
+                        ) => {
+                            let (snapped, attach, hits) =
+                                self.snap_leader_to_geometry(world, !self.alt_held);
+                            self.active_snaps = hits;
+                            *leader_tip = Some(snapped);
+                            *leader_attach = attach;
+                        }
+                        (
+                            AnnotationKind::Text { pos, .. },
+                            AnnotHandle::TextMoveOnly,
+                        ) => {
+                            if let AnnotationKind::Text { pos: orig_pos, .. } = orig.kind {
+                                let dx = world.x - p0.x;
+                                let dy = world.y - p0.y;
+                                *pos = Vec2::new(orig_pos.x + dx, orig_pos.y + dy);
+                            }
                         }
                         _ => {}
                     }
@@ -1735,6 +2203,10 @@ impl EditorState {
             } => {
                 if dragged {
                     let rect = BBox::from_points(start, current);
+                    // AutoCAD directional selection:
+                    // Left -> Right = Window (must be 100% contained inside the box)
+                    // Right -> Left = Crossing (any overlapping / touching portion selects the room)
+                    let left_to_right = current.x >= start.x;
                     let mut newly_selected = if additive {
                         self.selection.clone()
                     } else {
@@ -1742,13 +2214,20 @@ impl EditorState {
                     };
                     if let Some(floor) = self.active_floor() {
                         for pr in &floor.rooms {
-                            if let Some(fp) = self.project.footprint(&pr.fp_id)
-                                && fp.geometry.intersects_rect(rect)
-                                && !newly_selected.iter().any(|id| id == &pr.id)
-                            {
-                                newly_selected.push(pr.id.clone());
+                            if let Some(fp) = self.project.footprint(&pr.fp_id) {
+                                let matched = if left_to_right {
+                                    fp.geometry.is_contained_in_rect(rect)
+                                } else {
+                                    fp.geometry.intersects_rect_exact(rect)
+                                };
+                                if matched && !newly_selected.iter().any(|id| id == &pr.id) {
+                                    newly_selected.push(pr.id.clone());
+                                }
                             }
                         }
+                    }
+                    if !newly_selected.is_empty() || !additive {
+                        self.selected_annotations.clear();
                     }
                     self.selection = newly_selected;
                 }
@@ -1913,7 +2392,7 @@ impl EditorState {
         self.pending_text_placement = None;
         self.active_floor_id = floor_id.to_string();
         self.selection.clear();
-        self.selected_annotation_id = None;
+        self.selected_annotations.clear();
         self.hovered_presence_id = None;
         self.hovered_handle = None;
         self.hovered_annotation_id = None;
@@ -1935,7 +2414,7 @@ impl EditorState {
         self.project.floors.push(floor);
         self.active_floor_id = new_id.clone();
         self.selection.clear();
-        self.selected_annotation_id = None;
+        self.selected_annotations.clear();
         self.live_drift = None;
         self.commit_snapshot(before, before_fl, new_id);
         Toast::success(format!("{name} added — double-click its tab to rename"))
@@ -1999,6 +2478,20 @@ impl EditorState {
     // -------------------------------------------------------------------------
 
     pub fn nudge_selection(&mut self, dx: f64, dy: f64) {
+        if !self.selected_annotations.is_empty() {
+            let before = self.project.clone();
+            let fl = self.active_floor_id.clone();
+            let ids = self.selected_annotations.clone();
+            if let Some(floor) = self.project.floor_mut(&fl) {
+                for an in &mut floor.annotations {
+                    if ids.iter().any(|id| id == &an.id) {
+                        an.translate(dx, dy);
+                    }
+                }
+            }
+            self.commit_snapshot(before, fl.clone(), fl);
+            return;
+        }
         let fp_ids = self.selected_footprint_ids();
         if fp_ids.is_empty() {
             return;
@@ -2712,7 +3205,7 @@ impl EditorState {
     /// Bulk delete (Delete/Backspace key): deletes selected annotation if one is selected,
     /// or removes selected room presences from the current floor.
     pub fn delete_selected(&mut self) -> Option<Toast> {
-        if self.selected_annotation_id.is_some() {
+        if !self.selected_annotations.is_empty() {
             return self.delete_selected_annotation();
         }
         if self.selection.is_empty() {
@@ -2857,6 +3350,12 @@ impl EditorState {
         }
         let before = self.project.clone();
         let fl_id = self.active_floor_id.clone();
+        let (leader_tip, leader_attach) = if self.annot_config.text_has_leader {
+            let (tip, att) = self.compute_default_leader_tip(world);
+            (Some(tip), att)
+        } else {
+            (None, None)
+        };
         let an = Annotation::new(
             self.annot_config.color.clone(),
             self.annot_config.stroke_width,
@@ -2865,6 +3364,10 @@ impl EditorState {
                 content: trimmed.to_string(),
                 font_size: self.annot_config.text_size,
                 bold: self.annot_config.text_bold,
+                has_leader: self.annot_config.text_has_leader,
+                leader_tip,
+                leader_arrow: self.annot_config.text_leader_arrow,
+                leader_attach,
             },
         );
         let id = an.id.clone();
@@ -3022,6 +3525,105 @@ impl EditorState {
         }
     }
 
+    pub fn set_text_leader(&mut self, annot_id: &str, enable: bool) {
+        let cur = self
+            .active_floor()
+            .and_then(|f| f.annotations.iter().find(|a| a.id == annot_id))
+            .and_then(|a| {
+                if let AnnotationKind::Text {
+                    pos,
+                    has_leader,
+                    leader_tip,
+                    ..
+                } = &a.kind
+                {
+                    Some((*pos, *has_leader, *leader_tip))
+                } else {
+                    None
+                }
+            });
+        let Some((pos, cur_has, cur_tip)) = cur else {
+            return;
+        };
+        if cur_has == enable {
+            return;
+        }
+        let default_init = if enable && cur_tip.is_none() {
+            Some(self.compute_default_leader_tip(pos))
+        } else {
+            None
+        };
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(an) = self
+            .project
+            .floor_mut(&fl)
+            .and_then(|f| f.annotations.iter_mut().find(|a| a.id == annot_id))
+            && let AnnotationKind::Text {
+                has_leader,
+                leader_tip,
+                leader_attach,
+                ..
+            } = &mut an.kind
+        {
+            *has_leader = enable;
+            if let Some((tip, att)) = default_init {
+                *leader_tip = Some(tip);
+                *leader_attach = att;
+            }
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+    }
+
+    pub fn set_text_leader_arrow(&mut self, annot_id: &str, arrow: ArrowEnd) {
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let mut changed = false;
+        if let Some(an) = self
+            .project
+            .floor_mut(&fl)
+            .and_then(|f| f.annotations.iter_mut().find(|a| a.id == annot_id))
+            && let AnnotationKind::Text { leader_arrow, .. } = &mut an.kind
+            && *leader_arrow != arrow
+        {
+            *leader_arrow = arrow;
+            changed = true;
+        }
+        if changed {
+            self.commit_snapshot(before, fl.clone(), fl);
+        }
+    }
+
+    pub fn detach_text_leader(&mut self, annot_id: &str) {
+        let fl = self.active_floor_id.clone();
+        let resolved = self
+            .active_floor()
+            .and_then(|f| f.annotations.iter().find(|a| a.id == annot_id))
+            .and_then(|a| a.resolved_leader_tip(&self.project, &fl));
+        let before = self.project.clone();
+        let mut changed = false;
+        if let Some(an) = self
+            .project
+            .floor_mut(&fl)
+            .and_then(|f| f.annotations.iter_mut().find(|a| a.id == annot_id))
+            && let AnnotationKind::Text {
+                leader_tip,
+                leader_attach,
+                ..
+            } = &mut an.kind
+            && leader_attach.is_some()
+        {
+            if let Some(pt) = resolved {
+                *leader_tip = Some(pt);
+            }
+            *leader_attach = None;
+            changed = true;
+        }
+        if changed {
+            self.commit_snapshot(before, fl.clone(), fl);
+        }
+    }
+
     pub fn set_symbol_style(
         &mut self,
         annot_id: &str,
@@ -3074,22 +3676,299 @@ impl EditorState {
         }
     }
 
-    pub fn delete_selected_annotation(&mut self) -> Option<Toast> {
-        let id = self.selected_annotation_id.take()?;
+    pub fn set_selected_annotations_color(&mut self, hex: &str) -> Result<(), String> {
+        let norm = normalize_hex(hex).ok_or_else(|| "Invalid hex colour".to_string())?;
+        if self.selected_annotations.is_empty() {
+            return Ok(());
+        }
+        let ids: HashSet<String> = self.selected_annotations.iter().cloned().collect();
         let before = self.project.clone();
         let fl = self.active_floor_id.clone();
-        let removed = if let Some(floor) = self.project.floor_mut(&fl) {
+        let mut changed = false;
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            for an in &mut floor.annotations {
+                if ids.contains(&an.id) && an.color != norm {
+                    an.color = norm.clone();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.commit_snapshot(before, fl.clone(), fl);
+        }
+        Ok(())
+    }
+
+    pub fn set_selected_annotations_stroke_width(&mut self, width: f64) {
+        let clamped = width.clamp(1.0, 40.0);
+        if self.selected_annotations.is_empty() {
+            return;
+        }
+        let ids: HashSet<String> = self.selected_annotations.iter().cloned().collect();
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let mut changed = false;
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            for an in &mut floor.annotations {
+                if ids.contains(&an.id) && (an.stroke_width - clamped).abs() > 1e-4 {
+                    an.stroke_width = clamped;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.commit_snapshot(before, fl.clone(), fl);
+        }
+    }
+
+    pub fn set_selected_annotations_line_style(
+        &mut self,
+        start_arrow: Option<ArrowEnd>,
+        end_arrow: Option<ArrowEnd>,
+        dashed: Option<bool>,
+    ) {
+        if self.selected_annotations.is_empty() {
+            return;
+        }
+        let ids: HashSet<String> = self.selected_annotations.iter().cloned().collect();
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let mut changed = false;
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            for an in &mut floor.annotations {
+                if ids.contains(&an.id)
+                    && let AnnotationKind::Line {
+                        start_arrow: sa,
+                        end_arrow: ea,
+                        dashed: d,
+                        ..
+                    } = &mut an.kind
+                {
+                    if let Some(v) = start_arrow
+                        && *sa != v
+                    {
+                        *sa = v;
+                        changed = true;
+                    }
+                    if let Some(v) = end_arrow
+                        && *ea != v
+                    {
+                        *ea = v;
+                        changed = true;
+                    }
+                    if let Some(v) = dashed
+                        && *d != v
+                    {
+                        *d = v;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.commit_snapshot(before, fl.clone(), fl);
+        }
+    }
+
+    pub fn set_selected_annotations_text_style(
+        &mut self,
+        font_size: Option<f64>,
+        bold: Option<bool>,
+    ) {
+        if self.selected_annotations.is_empty() {
+            return;
+        }
+        let ids: HashSet<String> = self.selected_annotations.iter().cloned().collect();
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let mut changed = false;
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            for an in &mut floor.annotations {
+                if ids.contains(&an.id)
+                    && let AnnotationKind::Text {
+                        font_size: fs,
+                        bold: b,
+                        ..
+                    } = &mut an.kind
+                {
+                    if let Some(v) = font_size {
+                        let c = v.clamp(8.0, 64.0);
+                        if (*fs - c).abs() > 1e-4 {
+                            *fs = c;
+                            changed = true;
+                        }
+                    }
+                    if let Some(v) = bold
+                        && *b != v
+                    {
+                        *b = v;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.commit_snapshot(before, fl.clone(), fl);
+        }
+    }
+
+    pub fn set_selected_annotations_text_leader(&mut self, enable: bool) {
+        if self.selected_annotations.is_empty() {
+            return;
+        }
+        let ids = self.selected_annotations.clone();
+        let defaults: Vec<_> = ids
+            .iter()
+            .filter_map(|id| {
+                self.active_floor()
+                    .and_then(|f| f.annotations.iter().find(|a| &a.id == id))
+                    .and_then(|an| match &an.kind {
+                        AnnotationKind::Text {
+                            pos,
+                            has_leader,
+                            leader_tip,
+                            ..
+                        } if *has_leader != enable => {
+                            let def = if enable && leader_tip.is_none() {
+                                Some(self.compute_default_leader_tip(*pos))
+                            } else {
+                                None
+                            };
+                            Some((id.clone(), def))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        if defaults.is_empty() {
+            return;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            for (id, def) in defaults {
+                if let Some(an) = floor.annotations.iter_mut().find(|a| a.id == id)
+                    && let AnnotationKind::Text {
+                        has_leader,
+                        leader_tip,
+                        leader_attach,
+                        ..
+                    } = &mut an.kind
+                {
+                    *has_leader = enable;
+                    if let Some((tip, att)) = def {
+                        *leader_tip = Some(tip);
+                        *leader_attach = att;
+                    }
+                }
+            }
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+    }
+
+    pub fn set_selected_annotations_text_leader_arrow(&mut self, arrow: ArrowEnd) {
+        if self.selected_annotations.is_empty() {
+            return;
+        }
+        let ids: HashSet<String> = self.selected_annotations.iter().cloned().collect();
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let mut changed = false;
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            for an in &mut floor.annotations {
+                if ids.contains(&an.id)
+                    && let AnnotationKind::Text { leader_arrow, .. } = &mut an.kind
+                    && *leader_arrow != arrow
+                {
+                    *leader_arrow = arrow;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.commit_snapshot(before, fl.clone(), fl);
+        }
+    }
+
+    pub fn set_selected_annotations_symbol_style(
+        &mut self,
+        symbol: Option<SymbolKind>,
+        filled: Option<bool>,
+        rotation_deg: Option<f64>,
+    ) {
+        if self.selected_annotations.is_empty() {
+            return;
+        }
+        let ids: HashSet<String> = self.selected_annotations.iter().cloned().collect();
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let mut changed = false;
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            for an in &mut floor.annotations {
+                if ids.contains(&an.id)
+                    && let AnnotationKind::Symbol {
+                        symbol: sym,
+                        filled: f,
+                        rotation: r,
+                        ..
+                    } = &mut an.kind
+                {
+                    if let Some(v) = symbol
+                        && *sym != v
+                    {
+                        *sym = v;
+                        if !v.is_enclosed() {
+                            *f = false;
+                        }
+                        changed = true;
+                    }
+                    if let Some(v) = filled
+                        && sym.is_enclosed()
+                        && *f != v
+                    {
+                        *f = v;
+                        changed = true;
+                    }
+                    if let Some(deg) = rotation_deg
+                        && deg.is_finite()
+                    {
+                        let rad = normalize_angle_rad(deg.to_radians());
+                        if (*r - rad).abs() > 1e-6 {
+                            *r = rad;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.commit_snapshot(before, fl.clone(), fl);
+        }
+    }
+
+    pub fn delete_selected_annotation(&mut self) -> Option<Toast> {
+        if self.selected_annotations.is_empty() {
+            return None;
+        }
+        let ids: HashSet<String> = self.selected_annotations.drain(..).collect();
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let removed_count = if let Some(floor) = self.project.floor_mut(&fl) {
             let n = floor.annotations.len();
-            floor.annotations.retain(|a| a.id != id);
-            floor.annotations.len() < n
+            floor.annotations.retain(|a| !ids.contains(&a.id));
+            n.saturating_sub(floor.annotations.len())
         } else {
-            false
+            0
         };
-        if !removed {
+        if removed_count == 0 {
             return None;
         }
         self.commit_snapshot(before, fl.clone(), fl);
-        Some(Toast::info("Annotation removed"))
+        if removed_count == 1 {
+            Some(Toast::info("Annotation removed"))
+        } else {
+            Some(Toast::info(format!("Removed {removed_count} annotations")))
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -3107,6 +3986,7 @@ impl EditorState {
         let (restored, target_floor) = self.history.undo(current, &cur_fl)?;
         self.project = restored;
         self.active_floor_id = target_floor;
+        self.sync_attached_leaders();
         self.prune_stale_selection();
         self.live_drift = None;
         self.preview_fill_hex = None;
@@ -3122,6 +4002,7 @@ impl EditorState {
         let (restored, target_floor) = self.history.redo(current, &cur_fl)?;
         self.project = restored;
         self.active_floor_id = target_floor;
+        self.sync_attached_leaders();
         self.prune_stale_selection();
         self.live_drift = None;
         self.preview_fill_hex = None;

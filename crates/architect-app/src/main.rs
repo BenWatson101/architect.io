@@ -23,7 +23,7 @@ use architect_core::export::{
     ExportOptions, ExportScale, ExportScope, PageSizePreset,
 };
 use architect_core::model::{
-    AnnotationKind, AppSettings, PresenceRole, Project, ShapeGeometry, Vec2,
+    AnnotationKind, AppSettings, PresenceRole, Project, ShapeGeometry, Vec2, TEXT_SIZE_STEPS,
 };
 use architect_core::storage::LocalStore;
 use architect_core::units::{format_length_input, parse_area, parse_length};
@@ -1045,14 +1045,34 @@ impl ArchitectApp {
                 self.save_settings();
                 Task::none()
             }
+            Message::ToggleArea(on) => {
+                self.settings.show_area = on;
+                self.save_settings();
+                Task::none()
+            }
+            Message::IncreaseTextSize => {
+                let max_step = TEXT_SIZE_STEPS as u8;
+                if self.settings.text_size_step < max_step {
+                    self.settings.text_size_step += 1;
+                    self.save_settings();
+                }
+                Task::none()
+            }
+            Message::DecreaseTextSize => {
+                if self.settings.text_size_step > 1 {
+                    self.settings.text_size_step -= 1;
+                    self.save_settings();
+                }
+                Task::none()
+            }
             Message::ToggleAnnotations(on) => {
                 self.settings.show_annotations = on;
                 self.save_settings();
                 if !on
                     && let Screen::Editor(ed) = &mut self.screen
-                    && ed.selected_annotation_id.is_some()
+                    && !ed.selected_annotations.is_empty()
                 {
-                    ed.selected_annotation_id = None;
+                    ed.selected_annotations.clear();
                     self.inspector_ui.sync_from_anchor(ed, &self.settings);
                 }
                 Task::none()
@@ -1451,8 +1471,8 @@ impl ArchitectApp {
             Message::SetAnnotColor(hex) => {
                 if let Some(norm) = normalize_hex(&hex) {
                     if let Screen::Editor(ed) = &mut self.screen {
-                        if let Some(id) = ed.selected_annotation_id.clone() {
-                            let _ = ed.set_annotation_color(&id, &norm);
+                        if !ed.selected_annotations.is_empty() {
+                            let _ = ed.set_selected_annotations_color(&norm);
                         }
                         if ed.tool == Tool::AnnotHighlighter {
                             ed.annot_config.highlighter_color = norm.clone();
@@ -1479,8 +1499,8 @@ impl ArchitectApp {
                     return Task::none();
                 };
                 if let Screen::Editor(ed) = &mut self.screen {
-                    if let Some(id) = ed.selected_annotation_id.clone() {
-                        let _ = ed.set_annotation_color(&id, &norm);
+                    if !ed.selected_annotations.is_empty() {
+                        let _ = ed.set_selected_annotations_color(&norm);
                     }
                     if ed.tool == Tool::AnnotHighlighter {
                         ed.annot_config.highlighter_color = norm.clone();
@@ -1495,8 +1515,8 @@ impl ArchitectApp {
             }
             Message::SetAnnotStrokeWidth(w) => {
                 if let Screen::Editor(ed) = &mut self.screen {
-                    if let Some(id) = ed.selected_annotation_id.clone() {
-                        ed.set_annotation_stroke_width(&id, w);
+                    if !ed.selected_annotations.is_empty() {
+                        ed.set_selected_annotations_stroke_width(w);
                     } else if ed.tool == Tool::AnnotHighlighter {
                         ed.annot_config.highlighter_width = w;
                     } else {
@@ -1508,8 +1528,8 @@ impl ArchitectApp {
             }
             Message::SetAnnotLineStartArrow(arrow) => {
                 if let Screen::Editor(ed) = &mut self.screen {
-                    if let Some(id) = ed.selected_annotation_id.clone() {
-                        ed.set_line_style(&id, Some(arrow), None, None);
+                    if !ed.selected_annotations.is_empty() {
+                        ed.set_selected_annotations_line_style(Some(arrow), None, None);
                     }
                     if ed.tool == Tool::AnnotLine {
                         ed.annot_config.start_arrow = arrow;
@@ -1520,8 +1540,8 @@ impl ArchitectApp {
             }
             Message::SetAnnotLineEndArrow(arrow) => {
                 if let Screen::Editor(ed) = &mut self.screen {
-                    if let Some(id) = ed.selected_annotation_id.clone() {
-                        ed.set_line_style(&id, None, Some(arrow), None);
+                    if !ed.selected_annotations.is_empty() {
+                        ed.set_selected_annotations_line_style(None, Some(arrow), None);
                     }
                     if ed.tool == Tool::AnnotLine {
                         ed.annot_config.end_arrow = arrow;
@@ -1532,8 +1552,8 @@ impl ArchitectApp {
             }
             Message::ToggleAnnotLineDashed(v) => {
                 if let Screen::Editor(ed) = &mut self.screen {
-                    if let Some(id) = ed.selected_annotation_id.clone() {
-                        ed.set_line_style(&id, None, None, Some(v));
+                    if !ed.selected_annotations.is_empty() {
+                        ed.set_selected_annotations_line_style(None, None, Some(v));
                     }
                     if ed.tool == Tool::AnnotLine {
                         ed.annot_config.line_dashed = v;
@@ -1549,7 +1569,7 @@ impl ArchitectApp {
             Message::CommitAnnotTextContent => {
                 let txt = self.inspector_ui.annot_text_buf.clone();
                 if let Screen::Editor(ed) = &mut self.screen
-                    && let Some(id) = ed.selected_annotation_id.clone()
+                    && let Some(id) = ed.anchor_annotation_id().map(str::to_string)
                 {
                     ed.update_annotation_text(&id, &txt);
                 }
@@ -1558,8 +1578,8 @@ impl ArchitectApp {
             }
             Message::SetAnnotTextSize(sz) => {
                 if let Screen::Editor(ed) = &mut self.screen {
-                    if let Some(id) = ed.selected_annotation_id.clone() {
-                        ed.set_text_style(&id, Some(sz), None);
+                    if !ed.selected_annotations.is_empty() {
+                        ed.set_selected_annotations_text_style(Some(sz), None);
                     } else {
                         ed.annot_config.text_size = sz;
                     }
@@ -1569,8 +1589,8 @@ impl ArchitectApp {
             }
             Message::ToggleAnnotTextBold(b) => {
                 if let Screen::Editor(ed) = &mut self.screen {
-                    if let Some(id) = ed.selected_annotation_id.clone() {
-                        ed.set_text_style(&id, None, Some(b));
+                    if !ed.selected_annotations.is_empty() {
+                        ed.set_selected_annotations_text_style(None, Some(b));
                     } else {
                         ed.annot_config.text_bold = b;
                     }
@@ -1578,10 +1598,41 @@ impl ArchitectApp {
                 self.sync_editor_after_mutation(false);
                 Task::none()
             }
+            Message::ToggleAnnotTextLeader(v) => {
+                if let Screen::Editor(ed) = &mut self.screen {
+                    if !ed.selected_annotations.is_empty() {
+                        ed.set_selected_annotations_text_leader(v);
+                    } else {
+                        ed.annot_config.text_has_leader = v;
+                    }
+                }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::SetAnnotTextLeaderArrow(arrow) => {
+                if let Screen::Editor(ed) = &mut self.screen {
+                    if !ed.selected_annotations.is_empty() {
+                        ed.set_selected_annotations_text_leader_arrow(arrow);
+                    } else {
+                        ed.annot_config.text_leader_arrow = arrow;
+                    }
+                }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::DetachAnnotTextLeader => {
+                if let Screen::Editor(ed) = &mut self.screen
+                    && let Some(id) = ed.anchor_annotation_id().map(str::to_string)
+                {
+                    ed.detach_text_leader(&id);
+                }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
             Message::SetAnnotSymbolKind(sym) => {
                 if let Screen::Editor(ed) = &mut self.screen {
-                    if let Some(id) = ed.selected_annotation_id.clone() {
-                        ed.set_symbol_style(&id, Some(sym), None, None);
+                    if !ed.selected_annotations.is_empty() {
+                        ed.set_selected_annotations_symbol_style(Some(sym), None, None);
                     }
                     if ed.tool == Tool::AnnotSymbol {
                         ed.annot_config.symbol = sym;
@@ -1595,8 +1646,8 @@ impl ArchitectApp {
             }
             Message::ToggleAnnotSymbolFilled(filled) => {
                 if let Screen::Editor(ed) = &mut self.screen {
-                    if let Some(id) = ed.selected_annotation_id.clone() {
-                        ed.set_symbol_style(&id, None, Some(filled), None);
+                    if !ed.selected_annotations.is_empty() {
+                        ed.set_selected_annotations_symbol_style(None, Some(filled), None);
                     }
                     if ed.tool == Tool::AnnotSymbol {
                         ed.annot_config.symbol_filled = filled;
@@ -1615,9 +1666,9 @@ impl ArchitectApp {
                 match raw.parse::<f64>() {
                     Ok(deg) if deg.is_finite() => {
                         if let Screen::Editor(ed) = &mut self.screen
-                            && let Some(id) = ed.selected_annotation_id.clone()
+                            && !ed.selected_annotations.is_empty()
                         {
-                            ed.set_symbol_style(&id, None, None, Some(deg));
+                            ed.set_selected_annotations_symbol_style(None, None, Some(deg));
                         }
                         self.inspector_ui.annot_sym_rot_invalid = false;
                         self.sync_editor_after_mutation(true);
@@ -2548,7 +2599,7 @@ impl ArchitectApp {
                 self.inspector_ui.sync_from_anchor(ed, &self.settings);
                 return Task::none();
             }
-            if !ed.selection.is_empty() || ed.selected_annotation_id.is_some() {
+            if !ed.selection.is_empty() || !ed.selected_annotations.is_empty() {
                 ed.clear_selection();
                 self.inspector_ui.sync_from_anchor(ed, &self.settings);
             }

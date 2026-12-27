@@ -217,6 +217,45 @@ pub fn segments_intersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
     false
 }
 
+/// Project `pt` onto segment `(a, b)`, returning `(closest_point, t_in_0_1, distance)`.
+pub fn project_point_to_segment(pt: Vec2, a: Vec2, b: Vec2) -> (Vec2, f64, f64) {
+    let abx = b.x - a.x;
+    let aby = b.y - a.y;
+    let len2 = abx * abx + aby * aby;
+    if len2 <= 1e-12 {
+        return (a, 0.0, pt.dist(a));
+    }
+    let t = (((pt.x - a.x) * abx + (pt.y - a.y) * aby) / len2).clamp(0.0, 1.0);
+    let closest = Vec2::new(a.x + abx * t, a.y + aby * t);
+    (closest, t, pt.dist(closest))
+}
+
+pub type LeaderPolyline = ((f64, f64), Option<(f64, f64)>, (f64, f64));
+
+/// Compute a crisp architectural leader polyline `(start, optional_elbow, tip)` in 2D screen or sheet units.
+/// Uses a horizontal shoulder next to the text label when the tip is laterally clear of the text box.
+pub fn compute_leader_elbow(
+    text_center: (f64, f64),
+    text_half_w: f64,
+    tip: (f64, f64),
+    shoulder_len: f64,
+    gap: f64,
+) -> LeaderPolyline {
+    let dx = tip.0 - text_center.0;
+    let dir = if dx >= 0.0 { 1.0 } else { -1.0 };
+    let start_x = text_center.0 + dir * (text_half_w + gap);
+    let elbow_x = start_x + dir * shoulder_len;
+    if dx.abs() >= text_half_w + gap + shoulder_len * 0.65 {
+        ((start_x, text_center.1), Some((elbow_x, text_center.1)), tip)
+    } else {
+        // Tip sits almost directly above or below text: exit cleanly from top/bottom center.
+        let dy = tip.1 - text_center.1;
+        let v_dir = if dy >= 0.0 { 1.0 } else { -1.0 };
+        let start_y = text_center.1 + v_dir * (gap + 7.0);
+        ((text_center.0, start_y), None, tip)
+    }
+}
+
 /// True if two adjacent edges `(a -> shared)` and `(shared -> c)` fold 180° back onto each other.
 pub fn adjacent_segments_overlap(a: Vec2, shared: Vec2, c: Vec2) -> bool {
     let u = Vec2::new(a.x - shared.x, a.y - shared.y);
@@ -948,6 +987,31 @@ impl ShapeGeometry {
         }
     }
 
+    /// True strictly when `pt` lies inside the filled interior of this shape by more than `inset_m`.
+    /// Returns `false` for points on shared snapped walls, corners, L-shape notches, or concave pockets.
+    pub fn contains_point_strict(&self, pt: Vec2, inset_m: f64) -> bool {
+        let inset = inset_m.max(1e-4);
+        match self {
+            ShapeGeometry::Circle { cx, cy, r } => {
+                *r > inset && pt.dist(Vec2::new(*cx, *cy)) < *r - inset
+            }
+            _ => {
+                if !self.hit_test(pt, 0.0) {
+                    return false;
+                }
+                let Some(poly) = self.outline_polygon() else {
+                    return false;
+                };
+                for i in 0..poly.len() {
+                    if dist_to_segment(pt, poly[i], poly[(i + 1) % poly.len()]) <= inset {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
     /// True exact intersection between this room's filled geometry and an axis-aligned rectangle `r`.
     /// Crucially ignores the empty notch of an L-shape and empty corners of rotated shapes/triangles/polygons!
     pub fn intersects_rect_exact(&self, r: BBox) -> bool {
@@ -966,6 +1030,32 @@ impl ShapeGeometry {
                     return false;
                 };
                 polygon_intersects_rect(&poly, r)
+            }
+        }
+    }
+
+    /// True iff this entire room's geometry lies completely inside axis-aligned rectangle `r`
+    /// (AutoCAD-style Left-to-Right window selection).
+    pub fn is_contained_in_rect(&self, r: BBox) -> bool {
+        const EPS: f64 = 1e-6;
+        match self {
+            ShapeGeometry::Circle { cx, cy, r: rad } => {
+                cx - rad >= r.x - EPS
+                    && cx + rad <= r.max_x() + EPS
+                    && cy - rad >= r.y - EPS
+                    && cy + rad <= r.max_y() + EPS
+            }
+            _ => {
+                let Some(poly) = self.outline_polygon() else {
+                    return false;
+                };
+                !poly.is_empty()
+                    && poly.iter().all(|p| {
+                        p.x >= r.x - EPS
+                            && p.x <= r.max_x() + EPS
+                            && p.y >= r.y - EPS
+                            && p.y <= r.max_y() + EPS
+                    })
             }
         }
     }
