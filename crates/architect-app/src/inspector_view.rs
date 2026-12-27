@@ -1447,64 +1447,85 @@ fn view_floors_section<'a>(
         .on_press(Message::DuplicateRoom),
     );
 
-    if ui.confirming_orphan_remove {
+    if editor.selection.len() > 1 {
         sec = sec.push(
-            container(
-                column![
-                    text("Removing this room leaves openings on other floors without an occupied room below.")
-                        .size(11)
-                        .color(theme::DRIFT_AMBER_LIGHT),
-                    row![
-                        button(text("Remove anyway").size(11))
-                            .padding([5, 9])
-                            .style(theme::btn_danger)
-                            .on_press(Message::ConfirmRemoveFromCurrentFloor),
-                        button(text("Cancel").size(11))
-                            .padding([5, 9])
-                            .style(theme::btn_secondary)
-                            .on_press(Message::CancelRemoveFromCurrentFloor),
-                    ]
-                    .spacing(6),
+            button(
+                row![
+                    icons::trash(13.0, theme::DANGER_RED_LIGHT),
+                    text(format!(
+                        "Remove {} selected from this floor",
+                        editor.selection.len()
+                    ))
+                    .size(11),
                 ]
-                .spacing(7),
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
             )
-            .padding(9)
-            .width(Length::Fill)
-            .style(theme::sub_surface),
-        );
-    } else {
-        let remove_btn = button(text("Remove from this floor").size(11))
             .padding([6, 10])
             .width(Length::Fill)
-            .style(theme::btn_secondary)
-            .on_press_maybe(can_remove_here.then_some(Message::AskRemoveFromCurrentFloor));
-        if can_remove_here {
-            sec = sec.push(remove_btn);
+            .style(theme::btn_danger)
+            .on_press(Message::DeleteSelectedFromFloor),
+        );
+    } else {
+        if ui.confirming_orphan_remove {
+            sec = sec.push(
+                container(
+                    column![
+                        text("Removing this room leaves openings on other floors without an occupied room below.")
+                            .size(11)
+                            .color(theme::DRIFT_AMBER_LIGHT),
+                        row![
+                            button(text("Remove anyway").size(11))
+                                .padding([5, 9])
+                                .style(theme::btn_danger)
+                                .on_press(Message::ConfirmRemoveFromCurrentFloor),
+                            button(text("Cancel").size(11))
+                                .padding([5, 9])
+                                .style(theme::btn_secondary)
+                                .on_press(Message::CancelRemoveFromCurrentFloor),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(7),
+                )
+                .padding(9)
+                .width(Length::Fill)
+                .style(theme::sub_surface),
+            );
         } else {
-            sec = sec.push(tooltip(
-                remove_btn,
-                container(text("Only on this floor — use Delete room everywhere").size(10))
-                    .padding([4, 8])
-                    .style(theme::tooltip_box),
-                tooltip::Position::Top,
-            ));
+            let remove_btn = button(text("Remove from this floor").size(11))
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(theme::btn_secondary)
+                .on_press_maybe(can_remove_here.then_some(Message::AskRemoveFromCurrentFloor));
+            if can_remove_here {
+                sec = sec.push(remove_btn);
+            } else {
+                sec = sec.push(tooltip(
+                    remove_btn,
+                    container(text("Only on this floor — use Delete room everywhere").size(10))
+                        .padding([4, 8])
+                        .style(theme::tooltip_box),
+                    tooltip::Position::Top,
+                ));
+            }
         }
-    }
 
-    sec = sec.push(
-        button(
-            row![
-                icons::trash(13.0, theme::DANGER_RED_LIGHT),
-                text("Delete room everywhere").size(11),
-            ]
-            .spacing(6)
-            .align_y(alignment::Vertical::Center),
-        )
-        .padding([6, 10])
-        .width(Length::Fill)
-        .style(theme::btn_danger)
-        .on_press(Message::DeleteRoomEverywhere),
-    );
+        sec = sec.push(
+            button(
+                row![
+                    icons::trash(13.0, theme::DANGER_RED_LIGHT),
+                    text("Delete room everywhere").size(11),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(theme::btn_danger)
+            .on_press(Message::DeleteRoomEverywhere),
+        );
+    }
 
     sec.into()
 }

@@ -2,6 +2,7 @@
 
 pub mod color;
 pub mod editor;
+pub mod export;
 pub mod geometry;
 pub mod history;
 pub mod model;
@@ -497,5 +498,133 @@ mod tests {
         assert!(future_json.exists());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn export_svg_png_and_multipage_vector_pdf_succeed() {
+        use crate::export::{
+            export_separate_files_to_dir, render_pdf, render_png, render_svg, ExportFormat,
+            ExportOptions, ExportScope, PngScale,
+        };
+
+        let demos = demo_projects();
+        let hillside = &demos[0];
+        let ground_id = &hillside.floors[0].id;
+        let settings = AppSettings::default();
+
+        // 1. Clean single-floor SVG export (area-lock badges OFF by default!)
+        let svg_opts = ExportOptions {
+            format: ExportFormat::Svg,
+            scope: ExportScope::CurrentFloor,
+            include_grid: true,
+            include_title_block: true,
+            include_trace_below: false,
+            include_lock_badges: false,
+            png_scale: PngScale::X1,
+        };
+        let svg = render_svg(hillside, ground_id, &settings, &svg_opts).unwrap();
+        assert!(svg.starts_with("<?xml"));
+        assert!(svg.contains("<svg "));
+        assert!(svg.contains("Hillside Residence"));
+        assert!(svg.contains("Living room"));
+        assert!(!svg.contains("LOCK 12.90"));
+
+        // Opt-in lock badge toggle works when explicitly enabled
+        let svg_with_locks = render_svg(
+            hillside,
+            ground_id,
+            &settings,
+            &ExportOptions {
+                include_lock_badges: true,
+                ..svg_opts.clone()
+            },
+        )
+        .unwrap();
+        assert!(svg_with_locks.contains("LOCK 12.90"));
+
+        // 2. Combined multi-floor SVG & High-DPI PNG board (all 3 floors on one scaled board!)
+        let combined_svg_opts = ExportOptions {
+            format: ExportFormat::Svg,
+            scope: ExportScope::AllFloorsCombined,
+            ..svg_opts.clone()
+        };
+        let combined_svg = render_svg(hillside, ground_id, &settings, &combined_svg_opts).unwrap();
+        assert!(combined_svg.contains("Ground floor"));
+        assert!(combined_svg.contains("First floor"));
+        assert!(combined_svg.contains("Roof terrace"));
+        assert!(combined_svg.contains("Living room (opening)"));
+        assert!(!combined_svg.contains("LOCK 12.90"));
+
+        let combined_png_opts = ExportOptions {
+            format: ExportFormat::Png,
+            scope: ExportScope::AllFloorsCombined,
+            png_scale: PngScale::X2,
+            ..svg_opts.clone()
+        };
+        let combined_png = render_png(hillside, ground_id, &settings, &combined_png_opts).unwrap();
+        assert!(combined_png.len() > 5_000);
+        assert_eq!(&combined_png[..8], b"\x89PNG\r\n\x1a\n");
+
+        // 3. Single-floor clean 2x PNG
+        let single_png = render_png(
+            hillside,
+            ground_id,
+            &settings,
+            &ExportOptions {
+                format: ExportFormat::Png,
+                png_scale: PngScale::X2,
+                ..svg_opts.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(&single_png[..8], b"\x89PNG\r\n\x1a\n");
+
+        // 4. Multi-page Vector PDF export (all 3 floors, clean by default)
+        let pdf_opts = ExportOptions {
+            format: ExportFormat::Pdf,
+            scope: ExportScope::AllFloorsCombined,
+            ..svg_opts.clone()
+        };
+        let pdf = render_pdf(hillside, ground_id, &settings, &pdf_opts).unwrap();
+        let pdf_text = String::from_utf8_lossy(&pdf);
+        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf_text.contains("/Count 3"));
+        assert!(pdf_text.contains("Hillside Residence"));
+        assert!(pdf_text.contains(r"Living room \(opening\)"));
+        assert!(!pdf_text.contains("LOCK 12.90"));
+        assert!(pdf_text.contains("xref"));
+        assert!(pdf_text.ends_with("%%EOF\n"));
+
+        // 5. Batch separate-files export to a folder
+        let batch_dir = std::env::temp_dir().join(format!(
+            "architect_io_batch_{}",
+            crate::model::now_ms()
+        ));
+        let files = export_separate_files_to_dir(
+            &batch_dir,
+            hillside,
+            &settings,
+            &ExportOptions {
+                format: ExportFormat::Svg,
+                scope: ExportScope::AllFloorsSeparate,
+                ..svg_opts
+            },
+        )
+        .unwrap();
+        assert_eq!(files.len(), 3);
+        for f in &files {
+            assert!(f.exists());
+        }
+        let _ = std::fs::remove_dir_all(&batch_dir);
+
+        if let Some(dump_dir) = std::env::var_os("ARCHITECT_DUMP_EXPORTS_DIR") {
+            let dir = std::path::PathBuf::from(dump_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            std::fs::write(dir.join("hillside_ground.svg"), svg.as_bytes()).unwrap();
+            std::fs::write(dir.join("hillside_ground_2x.png"), &single_png).unwrap();
+            std::fs::write(dir.join("hillside_all_floors_combined.svg"), combined_svg.as_bytes()).unwrap();
+            std::fs::write(dir.join("hillside_all_floors_combined.png"), &combined_png).unwrap();
+            std::fs::write(dir.join("hillside_all_floors.pdf"), &pdf).unwrap();
+        }
     }
 }

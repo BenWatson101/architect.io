@@ -24,7 +24,7 @@ cargo build --release --bin architect-io
   - Canonical `f64` meter geometry (`Rect`, `Circle`, `Tri`, axis-aligned `L`) with shape-generic resize handles and exact-when-feasible **Footprint Area Lock** (snap-then-invert, min-clamp amber drift, triangle parallel-edge vertex locus, L-shape proportional area scaling).
   - CAD snapping engine (`Vertex / Midpoint / Center > Alignment > Grid`) with screen-pixel tolerance, adaptive ×5 low-zoom grid coarsening, and `Alt` per-drag bypass.
   - Multi-floor shared footprints (Option B): one canonical `Footprint` with per-floor `Presence` roles (`Room here` vs `Opening to below`), occupied-only area accounting, orphan-opening delete guard, and floor-local back-to-front layer ordering.
-  - Floor-aware snapshot undo/redo history, unit-aware formatter/parser (`m`, `cm`, `mm`, `ft+in` with fractional inches), WCAG 2.2 contrast validation, and atomic local storage with portable `.arch.json` import/copy.
+  - Floor-aware snapshot undo/redo history, unit-aware formatter/parser (`m`, `cm`, `mm`, `ft+in` with fractional inches), WCAG 2.2 contrast validation, atomic local storage with portable `.arch.json` import/copy, and architectural sheet export (**Multi-Page Vector PDF**, **High-DPI PNG**, and **Vector SVG**) with title blocks and graphic scale bars.
 - **`crates/architect-app`** — Native **Iced 0.14** desktop application styled in **The Drafting Desk** design system:
   - Project Register home page with live content-fitted mini-plan Canvas thumbnails, inline create/rename/delete, and portable file import.
   - Infinite edge-to-edge drafting paper canvas with GPU vector rendering, collision-aware 3-line room annotations, live cursor measurement chip, marquee selection, Ctrl+click multi-select, double-click inline rename, and lower-floor alignment trace (`Below`).
@@ -45,5 +45,6 @@ cargo build --release --bin architect-io
 | `Ctrl + A` / `Ctrl + D` | Select all on floor / Duplicate anchor room |
 | `Delete` / `Backspace` | Remove selected presence(s) from current floor |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo (auto-navigates to affected floor) |
+| `Ctrl + E` | Export floor plan as Vector PDF (single or all floors), PNG, or SVG |
 | `Escape` | Cancel in-flight drag, close popover/modal, or clear selection |
 | `?` | Open reference guide |

@@ -5,6 +5,7 @@ use crate::icons;
 use crate::messages::{GridChoice, Message};
 use crate::theme;
 use architect_core::editor::{EditorState, Toast, Tool};
+use architect_core::export::{ExportFormat, ExportOptions, ExportScope, PngScale};
 use architect_core::model::AppSettings;
 use architect_core::units::{format_area, format_length, UnitSystem, GRID_PRESETS_METERS};
 use iced::alignment;
@@ -276,6 +277,24 @@ pub fn view_header<'a>(
         tooltip::Position::Bottom,
     );
 
+    let export_btn = tooltip(
+        button(
+            row![
+                icons::export(13.0, theme::TEXT_PRIMARY),
+                text("Export").size(11),
+            ]
+            .spacing(5)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([6, 10])
+        .style(theme::btn_secondary)
+        .on_press(Message::ToggleExportModal(true)),
+        container(text("Export as PDF, PNG, or SVG (Ctrl+E)").size(11))
+            .padding([4, 8])
+            .style(theme::tooltip_box),
+        tooltip::Position::Bottom,
+    );
+
     let save_copy_btn = tooltip(
         button(text("Save copy").size(11))
             .padding([6, 9])
@@ -314,6 +333,7 @@ pub fn view_header<'a>(
             unit_picker,
             undo_btn,
             redo_btn,
+            export_btn,
             save_copy_btn,
             help_btn,
         ]
@@ -790,6 +810,7 @@ pub fn view_help_modal<'a>() -> Element<'a, Message> {
                         shortcut("Ctrl + D", "Duplicate anchor room"),
                         shortcut("Delete / Backsp", "Remove selected presence(s) from this floor"),
                         shortcut("Ctrl+Z / Ctrl+Y", "Undo / Redo (auto-navigates to affected floor)"),
+                        shortcut("Ctrl + E", "Export current floor or all floors (PDF / PNG / SVG)"),
                         shortcut("Escape", "Cancel drag mid-gesture, close popover, or clear selection"),
                     ]
                     .spacing(6),
@@ -814,6 +835,287 @@ pub fn view_help_modal<'a>() -> Element<'a, Message> {
             .style(theme::modal_backdrop),
     )
     .on_press(Message::ToggleHelp(false))
+    .into()
+}
+
+pub fn view_export_modal<'a>(
+    editor: &'a EditorState,
+    opts: &'a ExportOptions,
+    busy: bool,
+) -> Element<'a, Message> {
+    let floor_name = editor
+        .active_floor()
+        .map(|f| f.name.as_str())
+        .unwrap_or("Floor");
+    let floor_count = editor.project.floors.len();
+    let has_floor_below = editor
+        .project
+        .floor_below(&editor.active_floor_id)
+        .is_some();
+
+    // Format segmented buttons
+    let mut format_row = row![].spacing(6);
+    for &fmt in ExportFormat::ALL {
+        let active = opts.format == fmt;
+        format_row = format_row.push(
+            button(
+                text(fmt.label())
+                    .size(12)
+                    .color(if active { Color::WHITE } else { theme::TEXT_PRIMARY }),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(if active {
+                theme::btn_primary
+            } else {
+                theme::btn_secondary
+            })
+            .on_press(Message::SetExportFormat(fmt)),
+        );
+    }
+
+    let mut body = column![
+        text("FORMAT").size(10).color(theme::TEXT_MUTED),
+        format_row,
+    ]
+    .spacing(8);
+
+    // Scope selector for ALL formats when project has multiple floors
+    if floor_count > 1 {
+        let cur_active = opts.scope == ExportScope::CurrentFloor;
+        let comb_active = opts.scope == ExportScope::AllFloorsCombined;
+        let sep_active = opts.scope == ExportScope::AllFloorsSeparate;
+
+        let combined_label = match opts.format {
+            ExportFormat::Pdf => format!("All floors ({floor_count} pages)"),
+            ExportFormat::Png | ExportFormat::Svg => "All floors (1 sheet)".to_string(),
+        };
+
+        body = body.push(text("FLOORS").size(10).color(theme::TEXT_MUTED));
+        body = body.push(
+            row![
+                button(text("Current floor").size(11))
+                    .padding([7, 8])
+                    .width(Length::Fill)
+                    .style(if cur_active {
+                        theme::btn_primary
+                    } else {
+                        theme::btn_secondary
+                    })
+                    .on_press(Message::SetExportScope(ExportScope::CurrentFloor)),
+                button(text(combined_label).size(11))
+                    .padding([7, 8])
+                    .width(Length::Fill)
+                    .style(if comb_active {
+                        theme::btn_primary
+                    } else {
+                        theme::btn_secondary
+                    })
+                    .on_press(Message::SetExportScope(ExportScope::AllFloorsCombined)),
+                button(text(format!("Separate ({floor_count} files)")).size(11))
+                    .padding([7, 8])
+                    .width(Length::Fill)
+                    .style(if sep_active {
+                        theme::btn_primary
+                    } else {
+                        theme::btn_secondary
+                    })
+                    .on_press(Message::SetExportScope(ExportScope::AllFloorsSeparate)),
+            ]
+            .spacing(6),
+        );
+    }
+
+    // Resolution selector for PNG
+    if opts.format == ExportFormat::Png {
+        body = body.push(text("RESOLUTION").size(10).color(theme::TEXT_MUTED));
+        let mut scale_row = row![].spacing(6);
+        for sc in [PngScale::X1, PngScale::X2, PngScale::X3] {
+            let active = opts.png_scale == sc;
+            scale_row = scale_row.push(
+                button(text(sc.label()).size(11).font(Font::MONOSPACE))
+                    .padding([6, 8])
+                    .width(Length::Fill)
+                    .style(if active {
+                        theme::btn_primary
+                    } else {
+                        theme::btn_secondary
+                    })
+                    .on_press(Message::SetExportPngScale(sc)),
+            );
+        }
+        body = body.push(scale_row);
+    }
+
+    // Sheet options
+    let trace_enabled = has_floor_below
+        || (opts.scope != ExportScope::CurrentFloor && floor_count > 1);
+    let trace_cb: Element<'a, Message> = if trace_enabled {
+        checkbox(opts.include_trace_below)
+            .label("Include lower-floor alignment trace")
+            .size(14)
+            .text_size(12)
+            .spacing(7)
+            .style(theme::checkbox_style)
+            .on_toggle(Message::ToggleExportTrace)
+            .into()
+    } else {
+        checkbox(false)
+            .label("Include lower-floor alignment trace (no floor below)")
+            .size(14)
+            .text_size(12)
+            .spacing(7)
+            .style(theme::checkbox_style)
+            .into()
+    };
+
+    body = body.push(text("SHEET OPTIONS").size(10).color(theme::TEXT_MUTED));
+    body = body.push(
+        column![
+            checkbox(opts.include_grid)
+                .label("Include drafting grid")
+                .size(14)
+                .text_size(12)
+                .spacing(7)
+                .style(theme::checkbox_style)
+                .on_toggle(Message::ToggleExportGrid),
+            checkbox(opts.include_title_block)
+                .label("Include architectural title block & scale bar")
+                .size(14)
+                .text_size(12)
+                .spacing(7)
+                .style(theme::checkbox_style)
+                .on_toggle(Message::ToggleExportTitleBlock),
+            trace_cb,
+            checkbox(opts.include_lock_badges)
+                .label("Include area-lock badges on rooms")
+                .size(14)
+                .text_size(12)
+                .spacing(7)
+                .style(theme::checkbox_style)
+                .on_toggle(Message::ToggleExportLockBadges),
+        ]
+        .spacing(8),
+    );
+
+    // Output specification preview
+    let spec_line = match (opts.format, opts.scope) {
+        (ExportFormat::Pdf, ExportScope::CurrentFloor) => {
+            format!("A4 Landscape · 1 page ({floor_name}) · Vector PDF 1.4")
+        }
+        (ExportFormat::Pdf, ExportScope::AllFloorsCombined) => {
+            format!("A4 Landscape · {floor_count} pages (all floors) · Vector PDF 1.4")
+        }
+        (ExportFormat::Pdf, ExportScope::AllFloorsSeparate) => {
+            format!("{floor_count} separate A4 Landscape PDF files saved to chosen folder")
+        }
+        (ExportFormat::Png, ExportScope::CurrentFloor) => {
+            let (w, h, _) = opts.png_pixel_dimensions(1);
+            format!("{w} × {h} px · Anti-aliased PNG · Floor: {floor_name}")
+        }
+        (ExportFormat::Png, ExportScope::AllFloorsCombined) => {
+            let (w, h, _) = opts.png_pixel_dimensions(floor_count);
+            format!("{w} × {h} px · Combined {floor_count}-floor board at unified scale")
+        }
+        (ExportFormat::Png, ExportScope::AllFloorsSeparate) => {
+            let (w, h, _) = opts.png_pixel_dimensions(1);
+            format!("{floor_count} separate PNG files ({w} × {h} px each) in chosen folder")
+        }
+        (ExportFormat::Svg, ExportScope::CurrentFloor) => {
+            let (w, h) = opts.svg_logical_dimensions(1);
+            format!("{w:.0} × {h:.0} viewBox · Vector SVG · Floor: {floor_name}")
+        }
+        (ExportFormat::Svg, ExportScope::AllFloorsCombined) => {
+            let (w, h) = opts.svg_logical_dimensions(floor_count);
+            format!("{w:.0} × {h:.0} viewBox · Combined {floor_count}-floor SVG at unified scale")
+        }
+        (ExportFormat::Svg, ExportScope::AllFloorsSeparate) => {
+            format!("{floor_count} separate Vector SVG files saved to chosen folder")
+        }
+    };
+
+    body = body.push(
+        container(
+            text(spec_line)
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(theme::TEXT_SECONDARY),
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(theme::sub_surface),
+    );
+
+    let export_cta = if busy {
+        "Exporting…".to_string()
+    } else if opts.scope == ExportScope::AllFloorsSeparate && floor_count > 1 {
+        format!("Choose folder ({floor_count} files)…")
+    } else {
+        format!("Export {}…", opts.format.extension().to_ascii_uppercase())
+    };
+
+    let card = container(
+        column![
+            row![
+                column![
+                    text("Export Floor Plan").size(16).color(theme::TEXT_PRIMARY),
+                    text("Render architectural sheets as Vector PDF, PNG, or SVG")
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(2),
+                space::horizontal(),
+                button(text("✕").size(13))
+                    .padding([5, 10])
+                    .style(theme::btn_secondary)
+                    .on_press(Message::ToggleExportModal(false)),
+            ]
+            .align_y(alignment::Vertical::Center),
+            container(space::horizontal())
+                .height(Length::Fixed(1.0))
+                .width(Length::Fill)
+                .style(theme::hairline_divider),
+            body,
+            container(space::horizontal())
+                .height(Length::Fixed(1.0))
+                .width(Length::Fill)
+                .style(theme::hairline_divider),
+            row![
+                space::horizontal(),
+                button(text("Cancel").size(12))
+                    .padding([7, 14])
+                    .style(theme::btn_secondary)
+                    .on_press(Message::ToggleExportModal(false)),
+                button(
+                    row![
+                        icons::export(13.0, Color::WHITE),
+                        text(export_cta).size(12).color(Color::WHITE),
+                    ]
+                    .spacing(6)
+                    .align_y(alignment::Vertical::Center),
+                )
+                .padding([7, 16])
+                .style(theme::btn_primary)
+                .on_press_maybe((!busy).then_some(Message::RunExportDialog)),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
+        ]
+        .spacing(14),
+    )
+    .padding(20)
+    .width(Length::Fixed(480.0))
+    .style(theme::modal_card);
+
+    mouse_area(
+        container(mouse_area(card).on_press(Message::Noop))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::modal_backdrop),
+    )
+    .on_press(Message::ToggleExportModal(false))
     .into()
 }
 

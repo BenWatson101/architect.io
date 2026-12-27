@@ -90,6 +90,7 @@ name = "architect-core"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "resvg",
  "serde",
  "serde_json",
 ]

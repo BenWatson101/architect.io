@@ -17,13 +17,17 @@ use architect_core::color::{
     normalize_hex, rgb_to_hex, rgb_to_hsv,
 };
 use architect_core::editor::{EditorState, GeometryNumericEdit, Toast, Tool};
+use architect_core::export::{
+    export_separate_files_to_dir, export_to_file, ExportOptions, ExportScope,
+};
 use architect_core::model::{AppSettings, PresenceRole, Project};
 use architect_core::storage::LocalStore;
 use architect_core::units::{format_length_input, parse_area, parse_length};
 use canvas_view::DraftingCanvas;
 use chrome_views::{
-    view_empty_floor_card, view_header, view_help_modal, view_inline_canvas_rename,
-    view_status_bar, view_toast, view_tool_rail, HeaderUiState, SavePillState,
+    view_empty_floor_card, view_export_modal, view_header, view_help_modal,
+    view_inline_canvas_rename, view_status_bar, view_toast, view_tool_rail, HeaderUiState,
+    SavePillState,
 };
 use iced::keyboard::{self, key::Named, Key};
 use iced::widget::{canvas, column, container, operation, row, space, stack, Id};
@@ -74,6 +78,9 @@ struct ArchitectApp {
     inspector_ui: InspectorUiState,
     inline_rename: Option<InlineCanvasRename>,
     help_open: bool,
+    export_open: bool,
+    export_busy: bool,
+    export_opts: ExportOptions,
 
     canvas_size: (f64, f64),
     ctrl_held: bool,
@@ -110,6 +117,9 @@ impl ArchitectApp {
                 inspector_ui: InspectorUiState::default(),
                 inline_rename: None,
                 help_open: false,
+                export_open: false,
+                export_busy: false,
+                export_opts: ExportOptions::default(),
                 canvas_size: (920.0, 720.0),
                 ctrl_held: false,
                 shift_held: false,
@@ -229,6 +239,8 @@ impl ArchitectApp {
         self.inspector_ui.sync_from_anchor(&ed, &self.settings);
         self.inline_rename = None;
         self.help_open = false;
+        self.export_open = false;
+        self.export_busy = false;
         self.screen = Screen::Editor(Box::new(ed));
     }
 
@@ -401,6 +413,7 @@ impl ArchitectApp {
                 self.flush_active_project_save();
                 self.inline_rename = None;
                 self.help_open = false;
+                self.export_open = false;
                 self.screen = Screen::Register;
                 Task::none()
             }
@@ -607,6 +620,134 @@ impl ArchitectApp {
             }
             Message::ToggleHelp(open) => {
                 self.help_open = open;
+                if open {
+                    self.export_open = false;
+                }
+                Task::none()
+            }
+            Message::ToggleExportModal(open) => {
+                if open {
+                    if let Screen::Editor(ed) = &self.screen {
+                        self.export_opts.include_grid = self.settings.grid;
+                        self.export_opts.include_trace_below = ed.trace_below;
+                        if ed.project.floors.len() <= 1 {
+                            self.export_opts.scope = ExportScope::CurrentFloor;
+                        }
+                    }
+                    self.help_open = false;
+                }
+                self.export_open = open;
+                Task::none()
+            }
+            Message::SetExportFormat(fmt) => {
+                self.export_opts.format = fmt;
+                Task::none()
+            }
+            Message::SetExportScope(scope) => {
+                self.export_opts.scope = scope;
+                Task::none()
+            }
+            Message::SetExportPngScale(sc) => {
+                self.export_opts.png_scale = sc;
+                Task::none()
+            }
+            Message::ToggleExportGrid(v) => {
+                self.export_opts.include_grid = v;
+                Task::none()
+            }
+            Message::ToggleExportTitleBlock(v) => {
+                self.export_opts.include_title_block = v;
+                Task::none()
+            }
+            Message::ToggleExportTrace(v) => {
+                self.export_opts.include_trace_below = v;
+                Task::none()
+            }
+            Message::ToggleExportLockBadges(v) => {
+                self.export_opts.include_lock_badges = v;
+                Task::none()
+            }
+            Message::RunExportDialog => {
+                let Screen::Editor(ed) = &self.screen else {
+                    return Task::none();
+                };
+                self.export_busy = true;
+                let project = ed.project.clone();
+                let active_floor_id = ed.active_floor_id.clone();
+                let settings = self.settings.clone();
+                let opts = self.export_opts.clone();
+
+                if opts.scope == ExportScope::AllFloorsSeparate && project.floors.len() > 1 {
+                    return Task::perform(
+                        async move {
+                            let picked = rfd::AsyncFileDialog::new()
+                                .set_title("Choose folder for exported floor sheets")
+                                .pick_folder()
+                                .await;
+                            match picked {
+                                Some(handle) => {
+                                    let dir = handle.path().to_path_buf();
+                                    export_separate_files_to_dir(&dir, &project, &settings, &opts)
+                                        .map(|files| {
+                                            Some(format!(
+                                                "{} files saved to {}",
+                                                files.len(),
+                                                dir.display()
+                                            ))
+                                        })
+                                }
+                                None => Ok(None),
+                            }
+                        },
+                        Message::ExportFinished,
+                    );
+                }
+
+                let floor_slug = ed
+                    .active_floor()
+                    .map(|f| sanitize_filename(&f.name))
+                    .unwrap_or_else(|| "floor".into());
+                let proj_slug = sanitize_filename(&project.name);
+                let ext = opts.format.extension();
+                let suggested = if opts.scope == ExportScope::AllFloorsCombined
+                    && project.floors.len() > 1
+                {
+                    format!("{proj_slug}-all-floors.{ext}")
+                } else {
+                    format!("{proj_slug}-{floor_slug}.{ext}")
+                };
+                let filter_name = opts.format.label();
+
+                Task::perform(
+                    async move {
+                        let picked = rfd::AsyncFileDialog::new()
+                            .set_title("Export floor plan")
+                            .set_file_name(&suggested)
+                            .add_filter(filter_name, &[ext])
+                            .save_file()
+                            .await;
+                        match picked {
+                            Some(handle) => {
+                                let path = handle.path().to_path_buf();
+                                export_to_file(&path, &project, &active_floor_id, &settings, &opts)
+                                    .map(|()| Some(path.display().to_string()))
+                            }
+                            None => Ok(None),
+                        }
+                    },
+                    Message::ExportFinished,
+                )
+            }
+            Message::ExportFinished(res) => {
+                self.export_busy = false;
+                match res {
+                    Ok(Some(path)) => {
+                        self.export_open = false;
+                        self.show_toast(Toast::success(format!("Exported to {path}")));
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.show_toast(Toast::error(format!("Export failed: {e}"))),
+                }
                 Task::none()
             }
 
@@ -1430,6 +1571,16 @@ impl ArchitectApp {
                 self.inspector_ui.confirming_orphan_remove = false;
                 Task::none()
             }
+            Message::DeleteSelectedFromFloor => {
+                let toast = if let Screen::Editor(ed) = &mut self.screen {
+                    ed.delete_selected()
+                } else {
+                    None
+                };
+                self.maybe_toast(toast);
+                self.sync_editor_after_mutation(true);
+                Task::none()
+            }
             Message::DeleteRoomEverywhere => {
                 self.inspector_ui.confirming_orphan_remove = false;
                 let toast = if let Screen::Editor(ed) = &mut self.screen {
@@ -1520,7 +1671,7 @@ impl ArchitectApp {
                     return Task::none();
                 }
 
-                if self.help_open {
+                if self.help_open || self.export_open {
                     return Task::none();
                 }
 
@@ -1543,6 +1694,7 @@ impl ArchitectApp {
                                 return Task::none();
                             }
                             "d" => return self.update(Message::DuplicateRoom),
+                            "e" => return self.update(Message::ToggleExportModal(true)),
                             "s" => {
                                 if self.flush_active_project_save() {
                                     self.show_toast(Toast::success("Saved"));
@@ -1604,6 +1756,10 @@ impl ArchitectApp {
     fn handle_escape(&mut self) -> Task<Message> {
         if self.help_open {
             self.help_open = false;
+            return Task::none();
+        }
+        if self.export_open {
+            self.export_open = false;
             return Task::none();
         }
         if self.inline_rename.is_some() {
@@ -1684,7 +1840,7 @@ impl ArchitectApp {
                     editor: ed,
                     settings: &self.settings,
                     ctrl_held: self.ctrl_held,
-                    modal_open: self.help_open,
+                    modal_open: self.help_open || self.export_open,
                 })
                 .width(Length::Fill)
                 .height(Length::Fill);
@@ -1755,8 +1911,32 @@ impl ArchitectApp {
         if self.help_open {
             layers.push(view_help_modal());
         }
+        if self.export_open
+            && let Screen::Editor(ed) = &self.screen
+        {
+            layers.push(view_export_modal(ed, &self.export_opts, self.export_busy));
+        }
 
         stack(layers).width(Length::Fill).height(Length::Fill).into()
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('-');
+    if trimmed.is_empty() {
+        "plan".into()
+    } else {
+        trimmed.to_string()
     }
 }
 

@@ -1,6 +1,7 @@
 //! Unified application messages for Architect.io.
 
 use architect_core::editor::{LayerAction, Tool};
+use architect_core::export::{ExportFormat, ExportScope, PngScale};
 use architect_core::model::{PresenceRole, Project};
 use architect_core::units::{format_grid_step, UnitSystem};
 use std::fmt;
@@ -97,6 +98,18 @@ pub enum Message {
     RetrySave,
     SaveCopyDialog,
     ProjectCopySaved(Result<Option<String>, String>),
+
+    // --- Export (PDF / PNG / SVG) ---
+    ToggleExportModal(bool),
+    SetExportFormat(ExportFormat),
+    SetExportScope(ExportScope),
+    SetExportPngScale(PngScale),
+    ToggleExportGrid(bool),
+    ToggleExportTitleBlock(bool),
+    ToggleExportTrace(bool),
+    ToggleExportLockBadges(bool),
+    RunExportDialog,
+    ExportFinished(Result<Option<String>, String>),
 
     // --- Tool Rail & Status Bar ---
     SelectTool(Tool),
@@ -208,6 +221,7 @@ pub enum Message {
     AskRemoveFromCurrentFloor,
     ConfirmRemoveFromCurrentFloor,
     CancelRemoveFromCurrentFloor,
+    DeleteSelectedFromFloor,
     DeleteRoomEverywhere,
 
     // --- System / Global ---
