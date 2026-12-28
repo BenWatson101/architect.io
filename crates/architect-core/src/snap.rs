@@ -4,7 +4,7 @@
 //! Tolerance is fixed in screen pixels (~8 px) converted to world meters by zoom.
 
 use crate::geometry::{Axis, SnapProvider};
-use crate::model::{BBox, Project, Vec2};
+use crate::model::{BBox, Project, ShapeGeometry, Vec2};
 
 pub const SNAP_TOLERANCE_PX: f64 = 8.0;
 pub const MIN_GRID_CELL_PX: f64 = 14.0;
@@ -78,6 +78,7 @@ pub struct SnapContext {
     tol_world: f64,
     grid_step: Option<f64>,
     candidates: Vec<CandidatePoint>,
+    edges: Vec<(Vec2, Vec2)>,
     hits: Vec<SnapHit>,
 }
 
@@ -104,6 +105,7 @@ impl SnapContext {
         };
 
         let mut candidates = Vec::new();
+        let mut edges = Vec::new();
         if enabled
             && let Some(floor) = project.floor(floor_id) {
                 for pr in &floor.rooms {
@@ -113,6 +115,15 @@ impl SnapContext {
                     let Some(fp) = project.footprint(&pr.fp_id) else {
                         continue;
                     };
+                    if let Some(poly) = fp.geometry.outline_polygon() {
+                        for i in 0..poly.len() {
+                            let a = poly[i];
+                            let b = poly[(i + 1) % poly.len()];
+                            if a.dist(b) > 1e-6 {
+                                edges.push((a, b));
+                            }
+                        }
+                    }
                     for pt in fp.geometry.points() {
                         candidates.push(CandidatePoint {
                             pos: pt,
@@ -140,6 +151,7 @@ impl SnapContext {
             tol_world,
             grid_step,
             candidates,
+            edges,
             hits: Vec::new(),
         }
     }
@@ -173,6 +185,25 @@ impl SnapContext {
         }
     }
 
+    /// Snap a moving anchor shape (actual vertices + center for direct point snaps, plus
+    /// bounding-box alignment & grid fallback) and return snapped `(dx, dy)`.
+    pub fn snap_geom_move(&mut self, geom0: &ShapeGeometry, dx: f64, dy: f64) -> (f64, f64) {
+        if !self.enabled {
+            return (dx, dy);
+        }
+
+        let bbox0 = geom0.bbox();
+        let mut key_points: Vec<Vec2> = geom0
+            .points()
+            .into_iter()
+            .map(|p| Vec2::new(p.x + dx, p.y + dy))
+            .collect();
+        let moved_center = geom0.center();
+        key_points.push(Vec2::new(moved_center.x + dx, moved_center.y + dy));
+
+        self.snap_move_with_key_points(bbox0, &key_points, dx, dy)
+    }
+
     /// Snap a moving anchor bounding box (corners, center, and edges) and return snapped `(dx, dy)`.
     pub fn snap_bbox_move(&mut self, bbox0: BBox, dx: f64, dy: f64) -> (f64, f64) {
         if !self.enabled {
@@ -185,7 +216,6 @@ impl SnapContext {
             w: bbox0.w,
             h: bbox0.h,
         };
-
         let key_points = [
             Vec2::new(moved.x, moved.y),
             Vec2::new(moved.max_x(), moved.y),
@@ -193,10 +223,26 @@ impl SnapContext {
             Vec2::new(moved.x, moved.max_y()),
             moved.center(),
         ];
+        self.snap_move_with_key_points(bbox0, &key_points, dx, dy)
+    }
+
+    fn snap_move_with_key_points(
+        &mut self,
+        bbox0: BBox,
+        key_points: &[Vec2],
+        dx: f64,
+        dy: f64,
+    ) -> (f64, f64) {
+        let moved = BBox {
+            x: bbox0.x + dx,
+            y: bbox0.y + dy,
+            w: bbox0.w,
+            h: bbox0.h,
+        };
 
         // 1. Direct point-to-point snap (Vertex / Midpoint / Center)
         let mut best_pt: Option<(u8, f64, Vec2, CandidatePoint)> = None;
-        for kp in key_points {
+        for &kp in key_points {
             for &cand in &self.candidates {
                 let d = kp.dist(cand.pos);
                 if d <= self.tol_world {
@@ -472,6 +518,237 @@ impl SnapProvider for SnapContext {
         }
 
         val
+    }
+
+    fn snap_along_axis(
+        &mut self,
+        origin: Vec2,
+        dir: Vec2,
+        raw_dist: f64,
+        half_span: f64,
+        min_dist: f64,
+        max_dist: f64,
+    ) -> f64 {
+        if !self.enabled {
+            return raw_dist;
+        }
+        let len = dir.x.hypot(dir.y);
+        if len <= 1e-12 {
+            return raw_dist;
+        }
+        let dir = Vec2::new(dir.x / len, dir.y / len);
+        let perp = Vec2::new(-dir.y, dir.x);
+        let axis_aligned = dir.x.abs() < 1e-6 || dir.y.abs() < 1e-6;
+
+        // 1. Direct edge-contact snap: any candidate Vertex / Midpoint / Center physically
+        // touching the moving edge segment (within `half_span + tol_world` perpendicular).
+        let mut best_contact: Option<(u8, f64, f64, CandidatePoint)> = None;
+        for &cand in &self.candidates {
+            let rel_x = cand.pos.x - origin.x;
+            let rel_y = cand.pos.y - origin.y;
+            let cand_dist = rel_x * dir.x + rel_y * dir.y;
+            if cand_dist < min_dist - 1e-6 || cand_dist > max_dist + 1e-6 {
+                continue;
+            }
+            let d = (cand_dist - raw_dist).abs();
+            if d <= self.tol_world {
+                let perp_offset = (rel_x * perp.x + rel_y * perp.y).abs();
+                if perp_offset <= half_span + self.tol_world {
+                    let better = match best_contact {
+                        None => true,
+                        Some((bp, bd, _, _)) => cand.priority < bp || (cand.priority == bp && d < bd),
+                    };
+                    if better {
+                        best_contact = Some((cand.priority, d, cand_dist, cand));
+                    }
+                }
+            }
+        }
+        if let Some((_, _, cand_dist, cand)) = best_contact {
+            self.hits.push(SnapHit {
+                point: cand.pos,
+                kind: cand.kind,
+                guides: Vec::new(),
+            });
+            return cand_dist;
+        }
+
+        // 2. Geometry alignment:
+        //    - Vertical (`AlignX`) and horizontal (`AlignY`) alignment lines from other rooms'
+        //      vertices, midpoints, and centers intersecting the dragged handle or either corner
+        //      of the moving edge.
+        //    - Collinear parallel-wall alignment for co-rotated rooms.
+        // Tuple: (priority, dist_along_dir, anchor_idx, snapped_dist, hit_pt, source_pt, kind)
+        let anchors = [
+            origin,
+            Vec2::new(origin.x + perp.x * half_span, origin.y + perp.y * half_span),
+            Vec2::new(origin.x - perp.x * half_span, origin.y - perp.y * half_span),
+        ];
+        let mut best_align: Option<(u8, f64, usize, f64, Vec2, Vec2, SnapKind)> = None;
+        let consider_align = |best: &mut Option<(u8, f64, usize, f64, Vec2, Vec2, SnapKind)>,
+                              prio: u8,
+                              d: f64,
+                              a_idx: usize,
+                              t: f64,
+                              hit_pt: Vec2,
+                              src_pt: Vec2,
+                              kind: SnapKind| {
+            let better = match *best {
+                None => true,
+                Some((bp, bd, ba, _, _, _, _)) => {
+                    prio < bp
+                        || (prio == bp
+                            && (d + 1e-4 < bd || ((d - bd).abs() <= 1e-4 && a_idx < ba)))
+                }
+            };
+            if better {
+                *best = Some((prio, d, a_idx, t, hit_pt, src_pt, kind));
+            }
+        };
+
+        for (a_idx, &anchor) in anchors.iter().enumerate() {
+            for &cand in &self.candidates {
+                if dir.x.abs() > 1e-6 {
+                    let t = (cand.pos.x - anchor.x) / dir.x;
+                    if t >= min_dist - 1e-6 && t <= max_dist + 1e-6 {
+                        let d = (t - raw_dist).abs();
+                        if d <= self.tol_world {
+                            let q = Vec2::new(anchor.x + dir.x * t, anchor.y + dir.y * t);
+                            consider_align(
+                                &mut best_align,
+                                cand.priority,
+                                d,
+                                a_idx,
+                                t,
+                                q,
+                                cand.pos,
+                                SnapKind::AlignX,
+                            );
+                        }
+                    }
+                }
+                if dir.y.abs() > 1e-6 {
+                    let t = (cand.pos.y - anchor.y) / dir.y;
+                    if t >= min_dist - 1e-6 && t <= max_dist + 1e-6 {
+                        let d = (t - raw_dist).abs();
+                        if d <= self.tol_world {
+                            let q = Vec2::new(anchor.x + dir.x * t, anchor.y + dir.y * t);
+                            consider_align(
+                                &mut best_align,
+                                cand.priority,
+                                d,
+                                a_idx,
+                                t,
+                                q,
+                                cand.pos,
+                                SnapKind::AlignY,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if !axis_aligned {
+            let parallel_kind = if dir.x.abs() >= dir.y.abs() {
+                SnapKind::AlignX
+            } else {
+                SnapKind::AlignY
+            };
+            for &(a, b) in &self.edges {
+                let ex = b.x - a.x;
+                let ey = b.y - a.y;
+                let elen = ex.hypot(ey);
+                if elen <= 1e-6 {
+                    continue;
+                }
+                let cos_angle = ((ex * dir.x + ey * dir.y) / elen).abs();
+                if cos_angle > 0.009 {
+                    continue;
+                }
+                let mid_x = (a.x + b.x) * 0.5;
+                let mid_y = (a.y + b.y) * 0.5;
+                let wall_dist = (mid_x - origin.x) * dir.x + (mid_y - origin.y) * dir.y;
+                if wall_dist < min_dist - 1e-6 || wall_dist > max_dist + 1e-6 {
+                    continue;
+                }
+                let d = (wall_dist - raw_dist).abs();
+                if d <= self.tol_world {
+                    let edge_mid = Vec2::new(origin.x + dir.x * wall_dist, origin.y + dir.y * wall_dist);
+                    let src_pt = if a.dist(edge_mid) <= b.dist(edge_mid) { a } else { b };
+                    let c_pos = Vec2::new(edge_mid.x + perp.x * half_span, edge_mid.y + perp.y * half_span);
+                    let c_neg = Vec2::new(edge_mid.x - perp.x * half_span, edge_mid.y - perp.y * half_span);
+                    let hit_pt = if src_pt.dist(c_pos) <= src_pt.dist(c_neg) { c_pos } else { c_neg };
+                    consider_align(
+                        &mut best_align,
+                        0,
+                        d,
+                        0,
+                        wall_dist,
+                        hit_pt,
+                        src_pt,
+                        parallel_kind,
+                    );
+                }
+            }
+        }
+
+        if let Some((_, _, _, snapped_dist, hit_pt, src_pt, kind)) = best_align {
+            self.hits.push(SnapHit {
+                point: hit_pt,
+                kind,
+                guides: vec![SnapGuide {
+                    from: src_pt,
+                    to: hit_pt,
+                    kind,
+                }],
+            });
+            return snapped_dist;
+        }
+
+        // 3. World grid line fallback (consistent with unrotated shapes: snaps the handle
+        //    directly onto the nearest visible vertical or horizontal grid line, with no extra
+        //    teal measurement line).
+        if let Some(step) = self.grid_step {
+            let mut best_grid: Option<(f64, f64)> = None; // (dist, snapped_t)
+            if dir.x.abs() > 1e-6 {
+                let raw_x = origin.x + dir.x * raw_dist;
+                let gx = (raw_x / step).round() * step;
+                let t = (gx - origin.x) / dir.x;
+                let d = (t - raw_dist).abs();
+                if d <= self.tol_world && t >= min_dist - 1e-6 && t <= max_dist + 1e-6 {
+                    best_grid = Some((d, t));
+                }
+            }
+            if dir.y.abs() > 1e-6 {
+                let raw_y = origin.y + dir.y * raw_dist;
+                let gy = (raw_y / step).round() * step;
+                let t = (gy - origin.y) / dir.y;
+                let d = (t - raw_dist).abs();
+                if d <= self.tol_world
+                    && t >= min_dist - 1e-6
+                    && t <= max_dist + 1e-6
+                    && best_grid.is_none_or(|(bd, _)| d < bd)
+                {
+                    best_grid = Some((d, t));
+                }
+            }
+
+            if let Some((_, snapped_dist)) = best_grid {
+                let hit_pt = Vec2::new(
+                    origin.x + dir.x * snapped_dist,
+                    origin.y + dir.y * snapped_dist,
+                );
+                self.hits.push(SnapHit {
+                    point: hit_pt,
+                    kind: SnapKind::Grid,
+                    guides: Vec::new(),
+                });
+                return snapped_dist;
+            }
+        }
+
+        raw_dist
     }
 
     fn snap_radius(&mut self, r: f64, center: Vec2) -> f64 {

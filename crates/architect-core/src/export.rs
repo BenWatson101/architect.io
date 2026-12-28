@@ -10,7 +10,7 @@ use crate::model::{
     Annotation, AnnotationKind, AppSettings, ArrowEnd, BBox, Floor, Footprint, PresenceRole,
     Project, ShapeGeometry, Vec2,
 };
-use crate::units::{format_area, format_length, UnitSystem, METERS_PER_FOOT};
+use crate::units::{format_area_compact, UnitSystem, METERS_PER_FOOT};
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::Write as _;
@@ -965,9 +965,9 @@ fn choose_scale_bar(scale_units_per_m: f64, max_bar_units: f64, unit: UnitSystem
                 }
             }
             let lbl = if chosen < 1.0 {
-                format!("{:.0} in", chosen * 12.0)
+                format!("{:.0}in", chosen * 12.0)
             } else {
-                format!("{chosen:.0} ft")
+                format!("{chosen:.0}ft")
             };
             (chosen * METERS_PER_FOOT, lbl)
         }
@@ -982,9 +982,9 @@ fn choose_scale_bar(scale_units_per_m: f64, max_bar_units: f64, unit: UnitSystem
                 }
             }
             let lbl = if chosen < 1.0 {
-                format!("{:.0} cm", chosen * 100.0)
+                format!("{:.0}cm", chosen * 100.0)
             } else {
-                format!("{chosen:.0} m")
+                format!("{chosen:.0}m")
             };
             (chosen, lbl)
         }
@@ -1279,7 +1279,7 @@ pub fn build_export_preview_sheets(
                         "{} floors · {} {room_word} · {}{open_note}",
                         pstats.floor_count,
                         pstats.total_occupied_presences,
-                        format_area(pstats.total_occupied_area, settings.unit)
+                        format_area_compact(pstats.total_occupied_area, settings.unit)
                     );
                     let (bar_m, bar_label) = choose_scale_bar(px_per_m, 180.0, settings.unit);
                     let bar_px = (bar_m * px_per_m).min(180.0);
@@ -1732,7 +1732,7 @@ fn render_combined_svg(
             "{} floors · {} {room_word} · {}{open_note}",
             pstats.floor_count,
             pstats.total_occupied_presences,
-            format_area(pstats.total_occupied_area, settings.unit)
+            format_area_compact(pstats.total_occupied_area, settings.unit)
         );
         let subtitle = format!(
             "All {} floors · Unified scale ({})",
@@ -1773,7 +1773,7 @@ fn format_floor_stats_line(stats: crate::model::FloorStats, unit: UnitSystem) ->
     format!(
         "{} {room_word} · {}{open_note}",
         stats.occupied_count,
-        format_area(stats.occupied_area, unit)
+        format_area_compact(stats.occupied_area, unit)
     )
 }
 
@@ -1962,7 +1962,7 @@ fn write_svg_floor_viewport(
             continue;
         }
 
-        let dims_str = fp.geometry.dims_readout(settings.unit);
+        let dims_str = fp.geometry.dims_readout_compact(settings.unit);
         let has_dims = show_dims && !dims_str.is_empty();
         if show_label || has_dims || show_area {
             let mut lines: Vec<(String, f64, &str, &str, &str)> = Vec::new();
@@ -1995,7 +1995,7 @@ fn write_svg_floor_viewport(
                     ("400", "#52616D")
                 };
                 lines.push((
-                    format_area(fp.geometry.area(), settings.unit),
+                    format_area_compact(fp.geometry.area(), settings.unit),
                     (11.0 * ts).clamp(4.5, 56.0),
                     "Consolas, Courier New, monospace",
                     area_weight,
@@ -2676,7 +2676,7 @@ fn build_pdf_page_stream(
             continue;
         }
 
-        let dims_str = fp.geometry.dims_readout(settings.unit);
+        let dims_str = fp.geometry.dims_readout_compact(settings.unit);
         let has_dims = show_dims && !dims_str.is_empty();
         if show_label || has_dims || show_area {
             struct PdfLine {
@@ -2713,7 +2713,7 @@ fn build_pdf_page_stream(
                     ("F3", (mr, mg, mb))
                 };
                 lines.push(PdfLine {
-                    content: format_area(fp.geometry.area(), settings.unit),
+                    content: format_area_compact(fp.geometry.area(), settings.unit),
                     font: area_font,
                     size: (7.8 * ts).clamp(3.8, 42.0),
                     rgb: area_rgb,
@@ -2839,7 +2839,6 @@ fn build_pdf_page_stream(
         write_pdf_text_right(&mut buf, "F1", 7.8, rx, py(row2_y), &footer_meta);
     }
 
-    let _ = format_length;
     buf
 }
 

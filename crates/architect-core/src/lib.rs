@@ -23,7 +23,10 @@ mod tests {
     };
     use crate::snap::SnapContext;
     use crate::storage::LocalStore;
-    use crate::units::{format_area, format_length, parse_area, parse_length, UnitSystem};
+    use crate::units::{
+        format_area, format_area_compact, format_length, format_length_compact, parse_area,
+        parse_length, UnitSystem,
+    };
 
     #[test]
     fn inv1_rect_area_lock_exact_and_min_clamp_drift() {
@@ -230,6 +233,39 @@ mod tests {
 
         assert_eq!(format_length(6.4, UnitSystem::Meters), "6.40 m");
         assert_eq!(format_area(10.0, UnitSystem::Centimeters), "10.00 m²");
+
+        // Compact canvas & export formatting omits the space between number and unit
+        assert_eq!(format_length_compact(3.8, UnitSystem::Meters), "3.80m");
+        assert_eq!(format_length_compact(3.8, UnitSystem::Centimeters), "380cm");
+        assert_eq!(format_length_compact(3.8, UnitSystem::Millimeters), "3800mm");
+        assert_eq!(format_area_compact(11.34, UnitSystem::Meters), "11.34m²");
+        assert_eq!(format_area_compact(10.0, UnitSystem::Centimeters), "10.00m²");
+        assert!(format_area_compact(10.0, UnitSystem::FeetInches).ends_with("ft²"));
+        assert!(!format_area_compact(10.0, UnitSystem::FeetInches).contains(' '));
+
+        let circle = ShapeGeometry::Circle {
+            cx: 0.0,
+            cy: 0.0,
+            r: 1.9,
+        };
+        assert_eq!(circle.dims_readout_compact(UnitSystem::Meters), "Ø 3.80m");
+        assert_eq!(circle.dims_readout(UnitSystem::Meters), "Ø 3.80 m");
+
+        // L-rooms omit the "(L)" suffix in both UI and canvas/export readouts
+        let l_shape = ShapeGeometry::L {
+            x: 0.0,
+            y: 0.0,
+            w: 5.0,
+            h: 4.0,
+            leg_w: 2.0,
+            leg_h: 2.0,
+            rotation: 0.0,
+        };
+        assert_eq!(l_shape.dims_readout(UnitSystem::Meters), "5.00 m × 4.00 m");
+        assert_eq!(
+            l_shape.dims_readout_compact(UnitSystem::Meters),
+            "5.00m × 4.00m"
+        );
     }
 
     #[test]
@@ -548,7 +584,8 @@ mod tests {
         )
         .unwrap();
         assert!(!svg_with_locks.contains("LOCK 12.90"));
-        assert!(svg_with_locks.contains(r##"font-weight="700" fill="#2F6B4F">12.90"##));
+        assert!(svg_with_locks.contains(r##"font-weight="700" fill="#2F6B4F">12.90m²<"##));
+        assert!(!svg.contains("(L)"), "L-room labels must not include (L)");
 
         // 2. Combined multi-floor SVG & High-DPI PNG board (all 3 floors on one scaled board!)
         let combined_svg_opts = ExportOptions {
@@ -1396,39 +1433,39 @@ mod tests {
             ..ExportOptions::default()
         };
 
-        // 1. Default: Label, Dims, and Area all visible
+        // 1. Default: Label, Dims, and Area all visible (compact no-space unit format on exports)
         let svg_all = render_svg(&ed.project, &f0_id, &settings, &svg_opts).unwrap();
         assert!(svg_all.contains(">Kitchen<"));
-        assert!(svg_all.contains(">5.00 m × 4.00 m<"));
-        assert!(svg_all.contains(">20.00 m²<"));
+        assert!(svg_all.contains(">5.00m × 4.00m<"));
+        assert!(svg_all.contains(">20.00m²<"));
 
         // 2. Hide Dims ONLY -> Label and Area remain visible!
         ed.set_footprint_annotations(&fp_id, None, Some(false), None);
         let svg_no_dims = render_svg(&ed.project, &f0_id, &settings, &svg_opts).unwrap();
         assert!(svg_no_dims.contains(">Kitchen<"));
-        assert!(!svg_no_dims.contains("5.00 m × 4.00 m"));
-        assert!(svg_no_dims.contains(">20.00 m²<"));
+        assert!(!svg_no_dims.contains("5.00m × 4.00m"));
+        assert!(svg_no_dims.contains(">20.00m²<"));
         let pdf_no_dims = String::from_utf8_lossy(
             &render_pdf(&ed.project, &f0_id, &settings, &pdf_opts).unwrap(),
         )
         .into_owned();
         assert!(pdf_no_dims.contains("(Kitchen)"));
-        assert!(!pdf_no_dims.contains("5.00 m"));
-        assert!(pdf_no_dims.contains("20.00 m"));
+        assert!(!pdf_no_dims.contains("5.00m"));
+        assert!(pdf_no_dims.contains("20.00m"));
 
         // 3. Hide Label too -> ONLY Area visible!
         ed.set_footprint_annotations(&fp_id, Some(false), None, None);
         let svg_area_only = render_svg(&ed.project, &f0_id, &settings, &svg_opts).unwrap();
         assert!(!svg_area_only.contains(">Kitchen<"));
-        assert!(!svg_area_only.contains("5.00 m × 4.00 m"));
-        assert!(svg_area_only.contains(">20.00 m²<"));
+        assert!(!svg_area_only.contains("5.00m × 4.00m"));
+        assert!(svg_area_only.contains(">20.00m²<"));
 
         // 4. Show Dims, hide Area -> ONLY Dims visible!
         ed.set_footprint_annotations(&fp_id, Some(false), Some(true), Some(false));
         let svg_dims_only = render_svg(&ed.project, &f0_id, &settings, &svg_opts).unwrap();
         assert!(!svg_dims_only.contains(">Kitchen<"));
-        assert!(svg_dims_only.contains(">5.00 m × 4.00 m<"));
-        assert!(!svg_dims_only.contains("20.00 m²"));
+        assert!(svg_dims_only.contains(">5.00m × 4.00m<"));
+        assert!(!svg_dims_only.contains("20.00m²"));
 
         // 5. Undo restores previous state (area-only)
         ed.undo();
@@ -1823,15 +1860,15 @@ mod tests {
         };
         let svg_area_only = render_svg(&proj, &f0_id, &settings, &opts_svg).unwrap();
         assert!(svg_area_only.contains(">Studio<"));
-        assert!(!svg_area_only.contains("5.00 m × 4.00 m"));
-        assert!(svg_area_only.contains(">20.00 m²<"));
+        assert!(!svg_area_only.contains("5.00m × 4.00m"));
+        assert!(svg_area_only.contains(">20.00m²<"));
 
         // 3. Global Dims ON + Area OFF -> dims shown, area hidden!
         settings.show_dims = true;
         settings.show_area = false;
         let svg_dims_only = render_svg(&proj, &f0_id, &settings, &opts_svg).unwrap();
-        assert!(svg_dims_only.contains(">5.00 m × 4.00 m<"));
-        assert!(!svg_dims_only.contains("20.00 m²"));
+        assert!(svg_dims_only.contains(">5.00m × 4.00m<"));
+        assert!(!svg_dims_only.contains("20.00m²"));
 
         // 4. Exports inherit annotative text_size_step (step 1 vs step 20)
         settings.show_area = true;
@@ -2051,5 +2088,464 @@ mod tests {
         ed.pointer_move(f64::from(lx_clip1), f64::from(ly_clip1), &settings);
         ed.pointer_up();
         assert!(ed.selection.is_empty());
+    }
+
+    #[test]
+    fn rotated_rect_and_l_resize_and_move_preserve_snapping() {
+        use crate::geometry::rotate_pt;
+        use crate::snap::SnapKind;
+
+        let mut proj = Project::new_empty("RotatedSnapTest");
+
+        // Room A: slightly rotated 10° rectangle (4.0 x 2.0)
+        let rot_10 = 10.0_f64.to_radians();
+        let rect_a = Footprint::new(
+            "Tilted Rect",
+            ShapeGeometry::Rect {
+                x: 1.0,
+                y: 2.0,
+                w: 4.0,
+                h: 2.0,
+                rotation: rot_10,
+            },
+        );
+        // Room B: reference room at x = 8.0..11.0, y = 2.0..5.0 (left wall at x = 8.0)
+        let rect_b = Footprint::new(
+            "Ref Room",
+            ShapeGeometry::Rect {
+                x: 8.0,
+                y: 2.0,
+                w: 3.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        // Room C: rotated 20° L-shape
+        let rot_20 = 20.0_f64.to_radians();
+        let l_room = Footprint::new(
+            "Tilted L",
+            ShapeGeometry::L {
+                x: 1.0,
+                y: 8.0,
+                w: 4.0,
+                h: 3.0,
+                leg_w: 1.5,
+                leg_h: 1.2,
+                rotation: rot_20,
+            },
+        );
+
+        let a_id = rect_a.id.clone();
+        let c_id = l_room.id.clone();
+        let pr_a = Presence::new(&a_id, PresenceRole::Occupied);
+        let pr_b = Presence::new(&rect_b.id, PresenceRole::Occupied);
+        let pr_c = Presence::new(&c_id, PresenceRole::Occupied);
+        let pr_a_id = pr_a.id.clone();
+        let pr_c_id = pr_c.id.clone();
+        proj.floors[0].rooms.extend([pr_a, pr_b, pr_c]);
+        proj.footprints.extend([rect_a, rect_b, l_room]);
+
+        let settings = AppSettings {
+            snap: true,
+            grid: true,
+            grid_step_m: 0.5,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 0.0;
+        ed.viewport_mut().pan_y = 0.0;
+        ed.viewport_mut().zoom = 40.0; // tol_world = 8 / 40 = 0.20 m
+
+        // 1. Elongate 10°-rotated Rect E handle in open space -> snaps handle onto the nearest
+        //    visible world grid line (x = 6.50 m) with NO extra measurement bracket line!
+        ed.select_presence(&pr_a_id, false);
+        let g0 = ed.project.footprint(&a_id).unwrap().geometry.clone();
+        let pivot0 = Vec2::new(3.0, 3.0);
+        let w_mid0 = rotate_pt(Vec2::new(1.0, 3.0), pivot0, rot_10);
+        let u10 = Vec2::new(rot_10.cos(), rot_10.sin());
+        let e_handle = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (hx, hy) = ed.viewport().w2s(e_handle.pos);
+        // Drag so handle approaches vertical grid line x = 6.50 m (far from Room B at x = 8..11)
+        let t_grid_x = (6.50 - w_mid0.x) / u10.x;
+        let raw_target_grid = Vec2::new(
+            w_mid0.x + u10.x * (t_grid_x - 0.05),
+            w_mid0.y + u10.y * (t_grid_x - 0.05),
+        );
+        let (tx, ty) = ed.viewport().w2s(raw_target_grid);
+        ed.pointer_down(f64::from(hx), f64::from(hy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.active_snaps
+                .iter()
+                .any(|h| h.kind == SnapKind::Grid && h.guides.is_empty()),
+            "Expected clean world-Grid snap with no extra bracket on tilted Rect resize, got {:?}",
+            ed.active_snaps
+        );
+        ed.pointer_up();
+        if let ShapeGeometry::Rect { x, y, w, h, rotation } = ed.project.footprint(&a_id).unwrap().geometry {
+            let e_mid1 = rotate_pt(Vec2::new(x + w, y + h * 0.5), Vec2::new(x + w * 0.5, y + h * 0.5), rotation);
+            assert!(
+                (e_mid1.x - 6.5).abs() < 1e-6,
+                "Expected handle snapped onto vertical grid line x=6.50m, got x={}",
+                e_mid1.x
+            );
+            assert!((h - 2.0).abs() < 1e-6);
+            // West edge midpoint remained pinned in world space!
+            let w_mid1 = rotate_pt(Vec2::new(x, y + h * 0.5), Vec2::new(x + w * 0.5, y + h * 0.5), rotation);
+            assert!(w_mid1.dist(w_mid0) < 1e-6);
+        } else {
+            panic!("Expected Rect");
+        }
+
+        // 2. Elongate 10°-rotated Rect E handle toward Room B's VERTICAL wall line (x = 8.0) ->
+        //    snaps handle onto x = 8.0 with a vertical dashed AlignX guide from Room B's corner!
+        let t_align_x = (8.0 - w_mid0.x) / u10.x;
+        let e_handle2 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (hx2, hy2) = ed.viewport().w2s(e_handle2.pos);
+        let near_align_x = Vec2::new(
+            w_mid0.x + u10.x * (t_align_x - 0.06),
+            w_mid0.y + u10.y * (t_align_x - 0.06),
+        );
+        let (tx2, ty2) = ed.viewport().w2s(near_align_x);
+        ed.pointer_down(f64::from(hx2), f64::from(hy2), false, false, &settings);
+        ed.pointer_move(f64::from(tx2), f64::from(ty2), &settings);
+        assert!(
+            ed.active_snaps.iter().any(|h| {
+                matches!(
+                    h.kind,
+                    SnapKind::Vertex | SnapKind::Midpoint | SnapKind::AlignX | SnapKind::AlignY
+                )
+            }),
+            "Expected geometry alignment snap to Room B vertical line x=8.0, got {:?}",
+            ed.active_snaps
+        );
+        ed.pointer_up();
+        if let ShapeGeometry::Rect { x, y, w, h, rotation } = ed.project.footprint(&a_id).unwrap().geometry {
+            let e_mid2 = rotate_pt(Vec2::new(x + w, y + h * 0.5), Vec2::new(x + w * 0.5, y + h * 0.5), rotation);
+            // Either handle/corner aligned with Room B's x=8.0 wall or moving edge touched Room B's midpoint (8, 3.5)!
+            let corners = ed.project.footprint(&a_id).unwrap().geometry.outline_polygon().unwrap();
+            let on_wall_8 = (e_mid2.x - 8.0).abs() < 1e-5
+                || (corners[1].x - 8.0).abs() < 1e-5
+                || (corners[2].x - 8.0).abs() < 1e-5
+                || (w - ((8.0 - w_mid0.x) * u10.x + (3.5 - w_mid0.y) * u10.y)).abs() < 1e-5
+                || (w - ((8.0 - w_mid0.x) * u10.x + (5.0 - w_mid0.y) * u10.y)).abs() < 1e-5;
+            assert!(on_wall_8, "Expected East edge aligned with Room B x=8.0, got e_mid={e_mid2:?}");
+        }
+
+        // 2b. Vertical/horizontal alignment when Room B is far above (y = -5..-2, x = 8..11):
+        //     dragging tilted Rect E handle crosses x = 8.0 -> emits strict VERTICAL AlignX line!
+        let mut align_proj = Project::new_empty("TiltedOrthoAlignTest");
+        let tilted = Footprint::new(
+            "Tilted",
+            ShapeGeometry::Rect {
+                x: 1.0,
+                y: 4.0,
+                w: 4.0,
+                h: 2.0,
+                rotation: 30.0_f64.to_radians(),
+            },
+        );
+        let upper = Footprint::new(
+            "Upper Ref",
+            ShapeGeometry::Rect {
+                x: 8.0,
+                y: -4.0,
+                w: 3.0,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        let tilted_id = tilted.id.clone();
+        let pr_t = Presence::new(&tilted_id, PresenceRole::Occupied);
+        let pr_t_id = pr_t.id.clone();
+        align_proj.floors[0]
+            .rooms
+            .extend([pr_t, Presence::new(&upper.id, PresenceRole::Occupied)]);
+        align_proj.footprints.extend([tilted, upper]);
+        let mut aed = EditorState::open(align_proj);
+        aed.viewport_mut().pan_x = 0.0;
+        aed.viewport_mut().pan_y = 0.0;
+        aed.viewport_mut().zoom = 40.0;
+        aed.select_presence(&pr_t_id, false);
+        let r30 = 30.0_f64.to_radians();
+        let u30 = Vec2::new(r30.cos(), r30.sin());
+        let w_mid_30 = rotate_pt(Vec2::new(1.0, 5.0), Vec2::new(3.0, 5.0), r30);
+        let t_x8 = (8.0 - w_mid_30.x) / u30.x;
+        let eh30 = aed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (ehx, ehy) = aed.viewport().w2s(eh30.pos);
+        let near_x8 = Vec2::new(
+            w_mid_30.x + u30.x * (t_x8 - 0.05),
+            w_mid_30.y + u30.y * (t_x8 - 0.05),
+        );
+        let (nx8, ny8) = aed.viewport().w2s(near_x8);
+        aed.pointer_down(f64::from(ehx), f64::from(ehy), false, false, &settings);
+        aed.pointer_move(f64::from(nx8), f64::from(ny8), &settings);
+        let align_hit = aed
+            .active_snaps
+            .iter()
+            .find(|h| h.kind == SnapKind::AlignX)
+            .expect("Expected vertical AlignX snap to Upper Ref x=8.0");
+        assert_eq!(align_hit.guides.len(), 1);
+        assert!((align_hit.guides[0].from.x - 8.0).abs() < 1e-6);
+        assert!((align_hit.guides[0].to.x - 8.0).abs() < 1e-6);
+        aed.pointer_up();
+        let eh30_after = aed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        assert!(
+            (eh30_after.pos.x - 8.0).abs() < 1e-6,
+            "Expected E handle snapped to vertical line x=8.0, got {:?}",
+            eh30_after.pos
+        );
+
+        // 3. Drag unlocked SE corner of 10°-rotated Rect near Room B's bottom-left vertex (8.0, 5.0) -> SE corner lands EXACTLY on (8.0, 5.0)!
+        let target_v = Vec2::new(8.0, 5.0);
+        ed.project.footprint_mut(&a_id).unwrap().geometry = g0.clone();
+        let se_handle = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::SE)
+            .unwrap();
+        let (shx, shy) = ed.viewport().w2s(se_handle.pos);
+        let (stx, sty) = ed.viewport().w2s(Vec2::new(7.94, 4.95));
+        ed.pointer_down(f64::from(shx), f64::from(shy), false, false, &settings);
+        ed.pointer_move(f64::from(stx), f64::from(sty), &settings);
+        assert!(
+            ed.active_snaps.iter().any(|h| h.kind == SnapKind::Vertex),
+            "Expected direct Vertex snap on SE corner drag"
+        );
+        ed.pointer_up();
+        let corners = ed.project.footprint(&a_id).unwrap().geometry.outline_polygon().unwrap();
+        assert!(
+            corners[2].dist(target_v) < 1e-6,
+            "Expected SE corner at (8,5), got {:?}",
+            corners[2]
+        );
+
+        // 4. 45°-rotated Rect with Area Lock ON (8.0 m²): E drag snaps cleanly onto vertical grid line
+        //    AND inverts compensator h so area == 8.00 m² EXACTLY!
+        let fp_a = ed.project.footprint_mut(&a_id).unwrap();
+        fp_a.geometry = ShapeGeometry::Rect {
+            x: 1.0,
+            y: 2.0,
+            w: 4.0,
+            h: 2.0,
+            rotation: std::f64::consts::FRAC_PI_4,
+        };
+        fp_a.area_lock = true;
+        fp_a.area_target = Some(8.0);
+        let e_45 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (e45x, e45y) = ed.viewport().w2s(e_45.pos);
+        let u45 = Vec2::new(
+            std::f64::consts::FRAC_PI_4.cos(),
+            std::f64::consts::FRAC_PI_4.sin(),
+        );
+        let w_mid_45 = rotate_pt(
+            Vec2::new(1.0, 3.0),
+            Vec2::new(3.0, 3.0),
+            std::f64::consts::FRAC_PI_4,
+        );
+        // Drag near grid line x = 5.50 m
+        let t_45_x = (5.50 - w_mid_45.x) / u45.x;
+        let drag_45 = Vec2::new(
+            w_mid_45.x + u45.x * (t_45_x - 0.04),
+            w_mid_45.y + u45.y * (t_45_x - 0.04),
+        );
+        let (d45x, d45y) = ed.viewport().w2s(drag_45);
+        ed.pointer_down(f64::from(e45x), f64::from(e45y), false, false, &settings);
+        ed.pointer_move(f64::from(d45x), f64::from(d45y), &settings);
+        ed.pointer_up();
+        let locked_geom = ed.project.footprint(&a_id).unwrap().geometry.clone();
+        if let ShapeGeometry::Rect { w, h, .. } = locked_geom {
+            assert!((w * h - 8.0).abs() < AREA_EPS, "Expected exact locked area 8.0, got {}", w * h);
+        }
+
+        // 5. 90°-rotated Rect snaps E edge directly to world Y grid line!
+        let fp_a = ed.project.footprint_mut(&a_id).unwrap();
+        fp_a.area_lock = false;
+        fp_a.area_target = None;
+        fp_a.geometry = ShapeGeometry::Rect {
+            x: 1.0,
+            y: 2.0,
+            w: 4.0,
+            h: 2.0,
+            rotation: std::f64::consts::FRAC_PI_2,
+        };
+        let e_90 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap(); // at (3.0, 5.0)
+        let (e90x, e90y) = ed.viewport().w2s(e_90.pos);
+        // Drag downward toward y = 6.46 -> snaps to world grid line y = 6.50!
+        let (d90x, d90y) = ed.viewport().w2s(Vec2::new(3.0, 6.46));
+        ed.pointer_down(f64::from(e90x), f64::from(e90y), false, false, &settings);
+        ed.pointer_move(f64::from(d90x), f64::from(d90y), &settings);
+        ed.pointer_up();
+        let e_90_after = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        assert!(
+            (e_90_after.pos.y - 6.5).abs() < 1e-6,
+            "Expected 90°-rotated East edge on world grid y=6.5, got {}",
+            e_90_after.pos.y
+        );
+
+        // 6. Rotated 20° L-shape E handle snaps to world grid line AND preserves exact area lock!
+        ed.select_presence(&pr_c_id, false);
+        let l_area0 = ed.project.footprint(&c_id).unwrap().geometry.area();
+        ed.toggle_area_lock(&c_id, true);
+        let l_e = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (lex, ley) = ed.viewport().w2s(l_e.pos);
+        let u20 = Vec2::new(rot_20.cos(), rot_20.sin());
+        // Pull outward so E handle approaches vertical grid line x = 5.50 m (keeps nh > min_h)
+        let dt_l = (5.50 - l_e.pos.x) / u20.x;
+        let drag_l = Vec2::new(
+            l_e.pos.x + u20.x * (dt_l - 0.04),
+            l_e.pos.y + u20.y * (dt_l - 0.04),
+        );
+        let (dlx, dly) = ed.viewport().w2s(drag_l);
+        ed.pointer_down(f64::from(lex), f64::from(ley), false, false, &settings);
+        ed.pointer_move(f64::from(dlx), f64::from(dly), &settings);
+        assert!(
+            ed.active_snaps
+                .iter()
+                .any(|h| h.kind == SnapKind::Grid && h.guides.is_empty()),
+            "Expected clean Grid snap on rotated L-shape resize, got {:?}",
+            ed.active_snaps
+        );
+        ed.pointer_up();
+        let l_after = ed.project.footprint(&c_id).unwrap().geometry.clone();
+        assert!((l_after.area() - l_area0).abs() < AREA_EPS);
+
+        // 7. Moving a 45°-rotated Rect near Room B's vertex (8.0, 2.0) snaps actual rotated corner vertex-to-vertex!
+        ed.select_presence(&pr_a_id, false);
+        ed.project.footprint_mut(&a_id).unwrap().geometry = ShapeGeometry::Rect {
+            x: 2.0,
+            y: 1.0,
+            w: 3.0,
+            h: 2.0,
+            rotation: std::f64::consts::FRAC_PI_4,
+        };
+        let pts_before = ed.project.footprint(&a_id).unwrap().geometry.outline_polygon().unwrap();
+        let center_before = ed.project.footprint(&a_id).unwrap().geometry.center();
+        let corner_ne = pts_before[1]; // actual rotated NE vertex
+        let target_b_tl = Vec2::new(8.0, 2.0);
+        // Move so corner_ne lands within 0.05 m of (8.0, 2.0)
+        let move_dx = (target_b_tl.x - corner_ne.x) - 0.05;
+        let move_dy = (target_b_tl.y - corner_ne.y) + 0.04;
+        let (mx0, my0) = ed.viewport().w2s(center_before);
+        let (mx1, my1) = ed.viewport().w2s(Vec2::new(center_before.x + move_dx, center_before.y + move_dy));
+        ed.pointer_down(f64::from(mx0), f64::from(my0), false, false, &settings);
+        ed.pointer_move(f64::from(mx1), f64::from(my1), &settings);
+        assert!(
+            ed.active_snaps.iter().any(|h| h.kind == SnapKind::Vertex),
+            "Expected vertex-to-vertex snap when moving 45°-rotated Rect"
+        );
+        ed.pointer_up();
+        let pts_after = ed.project.footprint(&a_id).unwrap().geometry.outline_polygon().unwrap();
+        assert!(
+            pts_after[1].dist(target_b_tl) < 1e-6,
+            "Expected rotated NE corner snapped to (8,2), got {:?}",
+            pts_after[1]
+        );
+
+        // 8. Distant parallel-wall alignment: two 45°-rotated rooms separated across the floor
+        //    snap collinearly wall-to-wall with a crisp Align guide!
+        let mut parallel_proj = Project::new_empty("ParallelWallAlignTest");
+        let r_a = Footprint::new(
+            "Wing A",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 2.0,
+                rotation: std::f64::consts::FRAC_PI_4,
+            },
+        );
+        // Place Wing B 6m perpendicular along v45, with its East wall at dist = 5.30m from Wing A's West wall
+        let u45 = Vec2::new(
+            std::f64::consts::FRAC_PI_4.cos(),
+            std::f64::consts::FRAC_PI_4.sin(),
+        );
+        let v45 = Vec2::new(-u45.y, u45.x);
+        let a_w_mid = rotate_pt(
+            Vec2::new(0.0, 1.0),
+            Vec2::new(2.0, 1.0),
+            std::f64::consts::FRAC_PI_4,
+        );
+        let b_center = Vec2::new(
+            a_w_mid.x + u45.x * 3.3 + v45.x * 6.0,
+            a_w_mid.y + u45.y * 3.3 + v45.y * 6.0,
+        ); // w = 4.0 -> East wall at dist = 3.3 + 2.0 = 5.30 m from a_w_mid!
+        let r_b = Footprint::new(
+            "Wing B",
+            ShapeGeometry::Rect {
+                x: b_center.x - 2.0,
+                y: b_center.y - 1.0,
+                w: 4.0,
+                h: 2.0,
+                rotation: std::f64::consts::FRAC_PI_4,
+            },
+        );
+        let ra_id = r_a.id.clone();
+        let pra = Presence::new(&ra_id, PresenceRole::Occupied);
+        let pra_id = pra.id.clone();
+        let prb = Presence::new(&r_b.id, PresenceRole::Occupied);
+        parallel_proj.floors[0].rooms.extend([pra, prb]);
+        parallel_proj.footprints.extend([r_a, r_b]);
+
+        let mut ped = EditorState::open(parallel_proj);
+        ped.viewport_mut().pan_x = 0.0;
+        ped.viewport_mut().pan_y = 0.0;
+        ped.viewport_mut().zoom = 40.0;
+        ped.select_presence(&pra_id, false);
+
+        let pe = ped
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (pex, pey) = ped.viewport().w2s(pe.pos);
+        // Drag near w = 5.24 m (within 0.06 m of Wing B's parallel East wall at 5.30 m!)
+        let p_drag = Vec2::new(a_w_mid.x + u45.x * 5.24, a_w_mid.y + u45.y * 5.24);
+        let (pdx, pdy) = ped.viewport().w2s(p_drag);
+        ped.pointer_down(f64::from(pex), f64::from(pey), false, false, &settings);
+        ped.pointer_move(f64::from(pdx), f64::from(pdy), &settings);
+        assert!(
+            ped.active_snaps.iter().any(|h| {
+                matches!(h.kind, SnapKind::AlignX | SnapKind::AlignY) && !h.guides.is_empty()
+            }),
+            "Expected collinear parallel-wall Align snap with visible guide line, got {:?}",
+            ped.active_snaps
+        );
+        ped.pointer_up();
+        if let ShapeGeometry::Rect { w, .. } = ped.project.footprint(&ra_id).unwrap().geometry {
+            assert!((w - 5.3).abs() < 1e-6, "Expected parallel-wall aligned w=5.30m, got {w}");
+        }
     }
 }

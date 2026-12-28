@@ -15,7 +15,7 @@ use architect_core::model::{
     ShapeGeometry, SymbolKind, Vec2,
 };
 use architect_core::snap::{effective_grid_step, SnapKind};
-use architect_core::units::{format_area, format_length};
+use architect_core::units::{format_area_compact, format_length_compact};
 use iced::alignment;
 use iced::font;
 use iced::keyboard;
@@ -1352,12 +1352,12 @@ fn draw_room_annotations(
 
     // Build stacked block: Room Name / Dims / Area (each independently toggleable, annotative text size).
     // When area is locked, bold the area number in green (or amber if drifted) — NO green box above!
-    let dims_str = fp.geometry.dims_readout(settings.unit);
+    let dims_str = fp.geometry.dims_readout_compact(settings.unit);
     let has_dims = show_dims && !dims_str.is_empty();
     let area_str = if fp.area_lock && editor.is_footprint_drifted(fp) {
-        format!("{} !", format_area(fp.geometry.area(), settings.unit))
+        format!("{} !", format_area_compact(fp.geometry.area(), settings.unit))
     } else {
-        format_area(fp.geometry.area(), settings.unit)
+        format_area_compact(fp.geometry.area(), settings.unit)
     };
 
     if show_label || has_dims || show_area {
@@ -1484,9 +1484,9 @@ fn draw_snap_overlays(frame: &mut Frame, editor: &EditorState, vp: Viewport) {
     if editor.active_snaps.is_empty() {
         return;
     }
-    let dash = [4.0_f32, 3.0_f32];
+    let dash = [5.0_f32, 3.5_f32];
     let guide_stroke = Stroke {
-        width: 1.2,
+        width: 1.4,
         style: canvas::Style::Solid(theme::SNAP_TEAL),
         line_dash: LineDash {
             segments: &dash,
@@ -1504,6 +1504,13 @@ fn draw_snap_overlays(frame: &mut Frame, editor: &EditorState, vp: Viewport) {
                 &Path::line(Point::new(x0, y0), Point::new(x1, y1)),
                 guide_stroke,
             );
+            if matches!(g.kind, SnapKind::AlignX | SnapKind::AlignY) {
+                // Anchor ring on the source target (`g.from`) so it's immediately clear which
+                // corner/edge on the other room this snap line is aligning to.
+                let anchor_dot = Path::circle(Point::new(x0, y0), 3.4);
+                frame.fill(&anchor_dot, Color::WHITE);
+                frame.stroke(&anchor_dot, marker_stroke);
+            }
         }
 
         let (sx, sy) = vp.w2s(hit.point);
@@ -1550,12 +1557,14 @@ fn draw_snap_overlays(frame: &mut Frame, editor: &EditorState, vp: Viewport) {
     if let Some(first) = editor.active_snaps.first() {
         let (sx, sy) = vp.w2s(first.point);
         let label = first.kind.label();
-        let w = (label.len() as f32 * 6.5 + 10.0).max(40.0);
-        let pill = Path::rectangle(Point::new(sx + 8.0, sy - 18.0), Size::new(w, 16.0));
+        let w = (label.len() as f32 * 6.5 + 12.0).max(42.0);
+        // Place snap pill below-right of the snap point so it never collides with the
+        // live measurement chip rendered above-right of the cursor.
+        let pill = Path::rectangle(Point::new(sx + 10.0, sy + 10.0), Size::new(w, 16.0));
         frame.fill(&pill, theme::SNAP_TEAL);
         frame.fill_text(Text {
             content: label.to_string(),
-            position: Point::new(sx + 8.0 + w * 0.5, sy - 10.0),
+            position: Point::new(sx + 10.0 + w * 0.5, sy + 18.0),
             color: Color::WHITE,
             size: iced::Pixels(9.5),
             font: Font::MONOSPACE,
@@ -1601,7 +1610,7 @@ fn draw_measurement_chip(
             Some((
                 format!(
                     "{alt_prefix}L {} (Ctrl+Z undo, Esc cancel)",
-                    format_length(seg, settings.unit),
+                    format_length_compact(seg, settings.unit),
                 ),
                 ChipTone::Neutral,
             ))
@@ -1627,8 +1636,8 @@ fn draw_measurement_chip(
                     (
                         format!(
                             "{alt_prefix}X {}  Y {}{count_str}",
-                            format_length(b.x, settings.unit),
-                            format_length(b.y, settings.unit)
+                            format_length_compact(b.x, settings.unit),
+                            format_length_compact(b.y, settings.unit)
                         ),
                         ChipTone::Neutral,
                     )
@@ -1652,8 +1661,8 @@ fn draw_measurement_chip(
             }
             DragGesture::Resize { fp_id, moved, .. } if *moved => {
                 editor.project.footprint(fp_id).map(|fp| {
-                    let dims = fp.geometry.dims_readout(settings.unit);
-                    let area = format_area(fp.geometry.area(), settings.unit);
+                    let dims = fp.geometry.dims_readout_compact(settings.unit);
+                    let area = format_area_compact(fp.geometry.area(), settings.unit);
                     let summary = if dims.is_empty() {
                         area
                     } else {
@@ -1685,14 +1694,14 @@ fn draw_measurement_chip(
                     ShapeGeometry::Circle { r, .. } => {
                         format!(
                             "{alt_prefix}R {} · {}",
-                            format_length(*r, settings.unit),
-                            format_area(current.area(), settings.unit)
+                            format_length_compact(*r, settings.unit),
+                            format_area_compact(current.area(), settings.unit)
                         )
                     }
                     _ => format!(
                         "{alt_prefix}{} · {}",
-                        current.dims_readout(settings.unit),
-                        format_area(current.area(), settings.unit)
+                        current.dims_readout_compact(settings.unit),
+                        format_area_compact(current.area(), settings.unit)
                     ),
                 };
                 Some((detail, ChipTone::Neutral))

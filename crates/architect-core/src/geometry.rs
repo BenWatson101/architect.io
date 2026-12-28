@@ -3,7 +3,7 @@
 //! free-draw simple-polygon validation, and exact per-shape collision/hit testing.
 
 use crate::model::{BBox, ShapeGeometry, ShapeKind, SymbolKind, Vec2};
-use crate::units::{format_length, UnitSystem};
+use crate::units::{format_length, format_length_compact, UnitSystem};
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
 
 /// Minimum non-degenerate dimension for room sides, circle radius, and L arms/notches (meters).
@@ -68,6 +68,18 @@ pub struct DragResult {
 pub trait SnapProvider {
     fn snap_point(&mut self, p: Vec2) -> Vec2;
     fn snap_scalar(&mut self, val: f64, axis: Axis, other_coord: f64) -> f64;
+    /// Snap a 1D resize distance `raw_dist` measured from `origin` along unit vector `dir`.
+    /// `half_span` is half the length of the moving edge perpendicular to `dir`; candidates
+    /// outside `[min_dist, max_dist]` are ignored so snap hits match reachable geometry.
+    fn snap_along_axis(
+        &mut self,
+        origin: Vec2,
+        dir: Vec2,
+        raw_dist: f64,
+        half_span: f64,
+        min_dist: f64,
+        max_dist: f64,
+    ) -> f64;
     fn snap_radius(&mut self, r: f64, center: Vec2) -> f64;
     fn snap_on_line(&mut self, projected: Vec2, origin: Vec2, dir_x: f64, dir_y: f64) -> Vec2;
 }
@@ -81,6 +93,17 @@ impl SnapProvider for NoSnap {
     }
     fn snap_scalar(&mut self, val: f64, _axis: Axis, _other_coord: f64) -> f64 {
         val
+    }
+    fn snap_along_axis(
+        &mut self,
+        _origin: Vec2,
+        _dir: Vec2,
+        raw_dist: f64,
+        _half_span: f64,
+        _min_dist: f64,
+        _max_dist: f64,
+    ) -> f64 {
+        raw_dist
     }
     fn snap_radius(&mut self, r: f64, _center: Vec2) -> f64 {
         r
@@ -1133,65 +1156,175 @@ impl ShapeGeometry {
                 h,
                 rotation,
             } if rotation.abs() > 1e-12 => {
-                // Rotate pointer into local unrotated rect frame, solve exact resize,
-                // then anchor-preserve the opposite edge/corner in world space.
+                // World-space oriented resize with full CAD snapping along the rotated axes
+                // (INV1: snap DRIVEN dimension first, then invert compensator without snapping).
+                let (x, y, w, h, rot) = (*x, *y, *w, *h, *rotation);
                 let pivot0 = Vec2::new(x + w * 0.5, y + h * 0.5);
-                let local_ptr = rotate_pt(pointer, pivot0, -*rotation);
-                let local_p0 = rotate_pt(p0, pivot0, -*rotation);
-                let unrot = ShapeGeometry::Rect {
-                    x: *x,
-                    y: *y,
-                    w: *w,
-                    h: *h,
-                    rotation: 0.0,
+                let (sin_r, cos_r) = rot.sin_cos();
+                let u = Vec2::new(cos_r, sin_r); // local +X (East)
+                let v = Vec2::new(-sin_r, cos_r); // local +Y (South)
+                let to_world = |lx: f64, ly: f64| rotate_pt(Vec2::new(lx, ly), pivot0, rot);
+                let dot = |a: Vec2, b: Vec2| a.x * b.x + a.y * b.y;
+                let sub = |a: Vec2, b: Vec2| Vec2::new(a.x - b.x, a.y - b.y);
+                let compensate = |driven: f64| -> (f64, Option<f64>) {
+                    let c = target_area / driven;
+                    if c < MIN_DIM {
+                        (MIN_DIM, Some(driven * MIN_DIM))
+                    } else {
+                        (c, None)
+                    }
                 };
-                let mut no_snap = NoSnap;
-                let mut res = ShapeGeometry::drag_handle(
-                    &unrot,
-                    handle,
-                    local_ptr,
-                    local_p0,
-                    locked,
-                    target_area,
-                    &mut no_snap,
-                );
-                if let ShapeGeometry::Rect {
-                    x: nx,
-                    y: ny,
-                    w: nw,
-                    h: nh,
-                    ..
-                } = res.geometry
-                {
-                    let (a0, a1) = match handle {
-                        HandleId::E => (Vec2::new(*x, y + h * 0.5), Vec2::new(nx, ny + nh * 0.5)),
-                        HandleId::W => (
-                            Vec2::new(x + w, y + h * 0.5),
-                            Vec2::new(nx + nw, ny + nh * 0.5),
-                        ),
-                        HandleId::S => (Vec2::new(x + w * 0.5, *y), Vec2::new(nx + nw * 0.5, ny)),
-                        HandleId::N => (
-                            Vec2::new(x + w * 0.5, y + h),
-                            Vec2::new(nx + nw * 0.5, ny + nh),
-                        ),
-                        HandleId::SE => (Vec2::new(*x, *y), Vec2::new(nx, ny)),
-                        HandleId::SW => (Vec2::new(x + w, *y), Vec2::new(nx + nw, ny)),
-                        HandleId::NE => (Vec2::new(*x, y + h), Vec2::new(nx, ny + nh)),
-                        HandleId::NW => (Vec2::new(x + w, y + h), Vec2::new(nx + nw, ny + nh)),
-                        _ => (pivot0, Vec2::new(nx + nw * 0.5, ny + nh * 0.5)),
-                    };
-                    let world_a0 = rotate_pt(a0, pivot0, *rotation);
-                    let pivot1 = Vec2::new(nx + nw * 0.5, ny + nh * 0.5);
-                    let world_a1 = rotate_pt(a1, pivot1, *rotation);
-                    res.geometry = ShapeGeometry::Rect {
-                        x: nx + (world_a0.x - world_a1.x),
-                        y: ny + (world_a0.y - world_a1.y),
-                        w: nw,
-                        h: nh,
-                        rotation: *rotation,
-                    };
+
+                match handle {
+                    HandleId::E | HandleId::W => {
+                        let (origin, dir) = if handle == HandleId::E {
+                            (to_world(x, y + h * 0.5), u)
+                        } else {
+                            (to_world(x + w, y + h * 0.5), Vec2::new(-u.x, -u.y))
+                        };
+                        let raw_w = dot(sub(pointer, origin), dir);
+                        let snapped_w = snap.snap_along_axis(
+                            origin,
+                            dir,
+                            raw_w,
+                            h * 0.5,
+                            MIN_DIM,
+                            f64::INFINITY,
+                        );
+                        let nw = snapped_w.max(MIN_DIM);
+                        let (nh, drift) = if locked { compensate(nw) } else { (h, None) };
+                        let pivot1 = Vec2::new(
+                            origin.x + dir.x * (nw * 0.5),
+                            origin.y + dir.y * (nw * 0.5),
+                        );
+                        DragResult {
+                            geometry: ShapeGeometry::Rect {
+                                x: pivot1.x - nw * 0.5,
+                                y: pivot1.y - nh * 0.5,
+                                w: nw,
+                                h: nh,
+                                rotation: rot,
+                            },
+                            drift,
+                            rejected: false,
+                        }
+                    }
+                    HandleId::N | HandleId::S => {
+                        let (origin, dir) = if handle == HandleId::S {
+                            (to_world(x + w * 0.5, y), v)
+                        } else {
+                            (to_world(x + w * 0.5, y + h), Vec2::new(-v.x, -v.y))
+                        };
+                        let raw_h = dot(sub(pointer, origin), dir);
+                        let snapped_h = snap.snap_along_axis(
+                            origin,
+                            dir,
+                            raw_h,
+                            w * 0.5,
+                            MIN_DIM,
+                            f64::INFINITY,
+                        );
+                        let nh = snapped_h.max(MIN_DIM);
+                        let (nw, drift) = if locked { compensate(nh) } else { (w, None) };
+                        let pivot1 = Vec2::new(
+                            origin.x + dir.x * (nh * 0.5),
+                            origin.y + dir.y * (nh * 0.5),
+                        );
+                        DragResult {
+                            geometry: ShapeGeometry::Rect {
+                                x: pivot1.x - nw * 0.5,
+                                y: pivot1.y - nh * 0.5,
+                                w: nw,
+                                h: nh,
+                                rotation: rot,
+                            },
+                            drift,
+                            rejected: false,
+                        }
+                    }
+                    HandleId::NE | HandleId::NW | HandleId::SE | HandleId::SW => {
+                        let (fixed_lx, fixed_ly, sx_sign, sy_sign) = match handle {
+                            HandleId::SE => (x, y, 1.0, 1.0),
+                            HandleId::SW => (x + w, y, -1.0, 1.0),
+                            HandleId::NE => (x, y + h, 1.0, -1.0),
+                            HandleId::NW => (x + w, y + h, -1.0, -1.0),
+                            _ => unreachable!(),
+                        };
+                        let world_fixed = to_world(fixed_lx, fixed_ly);
+                        let dir_x = Vec2::new(u.x * sx_sign, u.y * sx_sign);
+                        let dir_y = Vec2::new(v.x * sy_sign, v.y * sy_sign);
+                        let raw_dx = dot(sub(pointer, world_fixed), dir_x);
+                        let raw_dy = dot(sub(pointer, world_fixed), dir_y);
+
+                        let (nw, nh, drift) = if !locked {
+                            let q = snap.snap_point(pointer);
+                            (
+                                dot(sub(q, world_fixed), dir_x).max(MIN_DIM),
+                                dot(sub(q, world_fixed), dir_y).max(MIN_DIM),
+                                None,
+                            )
+                        } else {
+                            let dominant_x =
+                                dot(sub(pointer, p0), u).abs() >= dot(sub(pointer, p0), v).abs();
+                            if dominant_x {
+                                let orig_x = Vec2::new(
+                                    world_fixed.x + dir_y.x * (h * 0.5),
+                                    world_fixed.y + dir_y.y * (h * 0.5),
+                                );
+                                let nw = snap
+                                    .snap_along_axis(
+                                        orig_x,
+                                        dir_x,
+                                        raw_dx,
+                                        h * 0.5,
+                                        MIN_DIM,
+                                        f64::INFINITY,
+                                    )
+                                    .max(MIN_DIM);
+                                let (nh, d) = compensate(nw);
+                                (nw, nh, d)
+                            } else {
+                                let orig_y = Vec2::new(
+                                    world_fixed.x + dir_x.x * (w * 0.5),
+                                    world_fixed.y + dir_x.y * (w * 0.5),
+                                );
+                                let nh = snap
+                                    .snap_along_axis(
+                                        orig_y,
+                                        dir_y,
+                                        raw_dy,
+                                        w * 0.5,
+                                        MIN_DIM,
+                                        f64::INFINITY,
+                                    )
+                                    .max(MIN_DIM);
+                                let (nw, d) = compensate(nh);
+                                (nw, nh, d)
+                            }
+                        };
+
+                        let pivot1 = Vec2::new(
+                            world_fixed.x + dir_x.x * (nw * 0.5) + dir_y.x * (nh * 0.5),
+                            world_fixed.y + dir_x.y * (nw * 0.5) + dir_y.y * (nh * 0.5),
+                        );
+                        DragResult {
+                            geometry: ShapeGeometry::Rect {
+                                x: pivot1.x - nw * 0.5,
+                                y: pivot1.y - nh * 0.5,
+                                w: nw,
+                                h: nh,
+                                rotation: rot,
+                            },
+                            drift,
+                            rejected: false,
+                        }
+                    }
+                    _ => DragResult {
+                        geometry: g0.clone(),
+                        drift: None,
+                        rejected: false,
+                    },
                 }
-                res
             }
             ShapeGeometry::Rect {
                 x,
@@ -1397,52 +1530,186 @@ impl ShapeGeometry {
                 leg_h,
                 rotation,
             } if rotation.abs() > 1e-12 => {
+                // World-space oriented resize for rotated L-shapes with full snapping (INV1 + INV2).
+                let (x, y, w, h, leg_w, leg_h, rot) = (*x, *y, *w, *h, *leg_w, *leg_h, *rotation);
                 let pivot0 = Vec2::new(x + w * 0.5, y + h * 0.5);
-                let local_ptr = rotate_pt(pointer, pivot0, -*rotation);
-                let local_p0 = rotate_pt(p0, pivot0, -*rotation);
-                let unrot = ShapeGeometry::L {
-                    x: *x,
-                    y: *y,
-                    w: *w,
-                    h: *h,
-                    leg_w: *leg_w,
-                    leg_h: *leg_h,
-                    rotation: 0.0,
-                };
-                let mut no_snap = NoSnap;
-                let mut res = ShapeGeometry::drag_handle(
-                    &unrot,
-                    handle,
-                    local_ptr,
-                    local_p0,
-                    locked,
-                    target_area,
-                    &mut no_snap,
-                );
-                if let ShapeGeometry::L {
-                    x: nx,
-                    y: ny,
-                    w: nw,
-                    h: nh,
-                    leg_w: nlw,
-                    leg_h: nlh,
-                    ..
-                } = res.geometry
-                {
-                    let world_a0 = rotate_pt(Vec2::new(*x, *y), pivot0, *rotation);
-                    let pivot1 = Vec2::new(nx + nw * 0.5, ny + nh * 0.5);
-                    let world_a1 = rotate_pt(Vec2::new(nx, ny), pivot1, *rotation);
-                    res.geometry = ShapeGeometry::L {
-                        x: nx + (world_a0.x - world_a1.x),
-                        y: ny + (world_a0.y - world_a1.y),
-                        w: nw,
-                        h: nh,
-                        leg_w: nlw,
-                        leg_h: nlh,
-                        rotation: *rotation,
-                    };
+                let (sin_r, cos_r) = rot.sin_cos();
+                let u = Vec2::new(cos_r, sin_r);
+                let v = Vec2::new(-sin_r, cos_r);
+                let world_tl = rotate_pt(Vec2::new(x, y), pivot0, rot);
+                let dot = |a: Vec2, b: Vec2| a.x * b.x + a.y * b.y;
+                let sub = |a: Vec2, b: Vec2| Vec2::new(a.x - b.x, a.y - b.y);
+                let min_w = leg_w + MIN_DIM;
+                let min_h = leg_h + MIN_DIM;
+
+                match handle {
+                    HandleId::E => {
+                        let origin = Vec2::new(
+                            world_tl.x + v.x * (h - leg_h * 0.5),
+                            world_tl.y + v.y * (h - leg_h * 0.5),
+                        );
+                        let raw_w = dot(sub(pointer, origin), u);
+                        let nw = snap
+                            .snap_along_axis(origin, u, raw_w, leg_h * 0.5, min_w, f64::INFINITY)
+                            .max(min_w);
+                        let mut nh = h;
+                        let mut drift = None;
+                        if locked {
+                            let c = leg_h + (target_area - nw * leg_h) / leg_w;
+                            if c < min_h {
+                                nh = min_h;
+                                drift = Some(l_area(nw, nh, leg_w, leg_h));
+                            } else {
+                                nh = c;
+                            }
+                        }
+                        let pivot1 = Vec2::new(
+                            world_tl.x + u.x * (nw * 0.5) + v.x * (nh * 0.5),
+                            world_tl.y + u.y * (nw * 0.5) + v.y * (nh * 0.5),
+                        );
+                        DragResult {
+                            geometry: ShapeGeometry::L {
+                                x: pivot1.x - nw * 0.5,
+                                y: pivot1.y - nh * 0.5,
+                                w: nw,
+                                h: nh,
+                                leg_w,
+                                leg_h,
+                                rotation: rot,
+                            },
+                            drift,
+                            rejected: false,
+                        }
+                    }
+                    HandleId::S => {
+                        let origin = Vec2::new(
+                            world_tl.x + u.x * (w * 0.5),
+                            world_tl.y + u.y * (w * 0.5),
+                        );
+                        let raw_h = dot(sub(pointer, origin), v);
+                        let nh = snap
+                            .snap_along_axis(origin, v, raw_h, w * 0.5, min_h, f64::INFINITY)
+                            .max(min_h);
+                        let mut nw = w;
+                        let mut drift = None;
+                        if locked {
+                            let c = leg_w + (target_area - leg_w * nh) / leg_h;
+                            if c < min_w {
+                                nw = min_w;
+                                drift = Some(l_area(nw, nh, leg_w, leg_h));
+                            } else {
+                                nw = c;
+                            }
+                        }
+                        let pivot1 = Vec2::new(
+                            world_tl.x + u.x * (nw * 0.5) + v.x * (nh * 0.5),
+                            world_tl.y + u.y * (nw * 0.5) + v.y * (nh * 0.5),
+                        );
+                        DragResult {
+                            geometry: ShapeGeometry::L {
+                                x: pivot1.x - nw * 0.5,
+                                y: pivot1.y - nh * 0.5,
+                                w: nw,
+                                h: nh,
+                                leg_w,
+                                leg_h,
+                                rotation: rot,
+                            },
+                            drift,
+                            rejected: false,
+                        }
+                    }
+                    HandleId::InnerNotch => {
+                        let max_leg_w = (w - MIN_DIM).max(MIN_DIM);
+                        let max_leg_h = (h - MIN_DIM).max(MIN_DIM);
+                        let world_bl = Vec2::new(world_tl.x + v.x * h, world_tl.y + v.y * h);
+                        let neg_v = Vec2::new(-v.x, -v.y);
+                        let raw_leg_w = dot(sub(pointer, world_tl), u);
+                        let raw_leg_h = dot(sub(pointer, world_bl), neg_v);
+                        let n_leg_w;
+                        let n_leg_h;
+                        let mut drift = None;
+
+                        if !locked {
+                            let q = snap.snap_point(pointer);
+                            n_leg_w = dot(sub(q, world_tl), u).clamp(MIN_DIM, max_leg_w);
+                            n_leg_h = dot(sub(q, world_bl), neg_v).clamp(MIN_DIM, max_leg_h);
+                        } else {
+                            let dominant_x =
+                                dot(sub(pointer, p0), u).abs() >= dot(sub(pointer, p0), v).abs();
+                            if dominant_x {
+                                let orig_x = Vec2::new(
+                                    world_tl.x + v.x * ((h - leg_h) * 0.5),
+                                    world_tl.y + v.y * ((h - leg_h) * 0.5),
+                                );
+                                n_leg_w = snap
+                                    .snap_along_axis(
+                                        orig_x,
+                                        u,
+                                        raw_leg_w,
+                                        (h - leg_h) * 0.5,
+                                        MIN_DIM,
+                                        max_leg_w,
+                                    )
+                                    .clamp(MIN_DIM, max_leg_w);
+                                let c = (target_area - n_leg_w * h) / (w - n_leg_w);
+                                if c < MIN_DIM {
+                                    n_leg_h = MIN_DIM;
+                                    drift = Some(l_area(w, h, n_leg_w, n_leg_h));
+                                } else if c > max_leg_h {
+                                    n_leg_h = max_leg_h;
+                                    drift = Some(l_area(w, h, n_leg_w, n_leg_h));
+                                } else {
+                                    n_leg_h = c;
+                                }
+                            } else {
+                                let orig_y = Vec2::new(
+                                    world_bl.x + u.x * (leg_w + (w - leg_w) * 0.5),
+                                    world_bl.y + u.y * (leg_w + (w - leg_w) * 0.5),
+                                );
+                                n_leg_h = snap
+                                    .snap_along_axis(
+                                        orig_y,
+                                        neg_v,
+                                        raw_leg_h,
+                                        (w - leg_w) * 0.5,
+                                        MIN_DIM,
+                                        max_leg_h,
+                                    )
+                                    .clamp(MIN_DIM, max_leg_h);
+                                let c = (target_area - n_leg_h * w) / (h - n_leg_h);
+                                if c < MIN_DIM {
+                                    n_leg_w = MIN_DIM;
+                                    drift = Some(l_area(w, h, n_leg_w, n_leg_h));
+                                } else if c > max_leg_w {
+                                    n_leg_w = max_leg_w;
+                                    drift = Some(l_area(w, h, n_leg_w, n_leg_h));
+                                } else {
+                                    n_leg_w = c;
+                                }
+                            }
+                        }
+
+                        DragResult {
+                            geometry: ShapeGeometry::L {
+                                x,
+                                y,
+                                w,
+                                h,
+                                leg_w: n_leg_w,
+                                leg_h: n_leg_h,
+                                rotation: rot,
+                            },
+                            drift,
+                            rejected: false,
+                        }
+                    }
+                    _ => DragResult {
+                        geometry: g0.clone(),
+                        drift: None,
+                        rejected: false,
+                    },
                 }
-                res
             }
             ShapeGeometry::L {
                 x,
@@ -1836,10 +2103,38 @@ impl ShapeGeometry {
                 format!("{} × {}", format_length(bb.w, unit), format_length(bb.h, unit))
             }
             ShapeGeometry::L { w, h, .. } => {
+                format!("{} × {}", format_length(*w, unit), format_length(*h, unit))
+            }
+            ShapeGeometry::Poly { .. } => String::new(),
+        }
+    }
+
+    /// Compact dimension readout with no space between number and unit (for canvas & exports).
+    pub fn dims_readout_compact(&self, unit: UnitSystem) -> String {
+        match self {
+            ShapeGeometry::Rect { w, h, .. } => {
                 format!(
-                    "{} × {} (L)",
-                    format_length(*w, unit),
-                    format_length(*h, unit)
+                    "{} × {}",
+                    format_length_compact(*w, unit),
+                    format_length_compact(*h, unit)
+                )
+            }
+            ShapeGeometry::Circle { r, .. } => {
+                format!("Ø {}", format_length_compact(2.0 * r, unit))
+            }
+            ShapeGeometry::Tri { .. } => {
+                let bb = self.bbox();
+                format!(
+                    "{} × {}",
+                    format_length_compact(bb.w, unit),
+                    format_length_compact(bb.h, unit)
+                )
+            }
+            ShapeGeometry::L { w, h, .. } => {
+                format!(
+                    "{} × {}",
+                    format_length_compact(*w, unit),
+                    format_length_compact(*h, unit)
                 )
             }
             ShapeGeometry::Poly { .. } => String::new(),

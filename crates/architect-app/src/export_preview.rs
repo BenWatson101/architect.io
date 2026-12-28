@@ -18,7 +18,7 @@ use architect_core::geometry::{compute_leader_elbow, symbol_primitives, SymbolPr
 use architect_core::model::{
     Annotation, AnnotationKind, AppSettings, ArrowEnd, PresenceRole, Project, ShapeGeometry, Vec2,
 };
-use architect_core::units::format_area;
+use architect_core::units::format_area_compact;
 use iced::alignment;
 use iced::font;
 use iced::mouse;
@@ -861,7 +861,7 @@ fn draw_preview_panel(
                     continue;
                 }
 
-                let dims_str = fp.geometry.dims_readout(settings.unit);
+                let dims_str = fp.geometry.dims_readout_compact(settings.unit);
                 let has_dims = show_dims && !dims_str.is_empty();
                 if show_label || has_dims || show_area {
                     let mut lines: Vec<(String, f32, Font, Color)> = Vec::new();
@@ -882,7 +882,7 @@ fn draw_preview_panel(
                             (Font::MONOSPACE, muted)
                         };
                         lines.push((
-                            format_area(fp.geometry.area(), settings.unit),
+                            format_area_compact(fp.geometry.area(), settings.unit),
                             dim_sz,
                             a_font,
                             a_col,

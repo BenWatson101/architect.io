@@ -105,7 +105,7 @@ fn format_feet_inches_parts(meters: f64, unicode: bool) -> String {
     }
 }
 
-/// Human-readable formatted length with unit suffix.
+/// Human-readable formatted length with unit suffix (for UI panels/status chrome).
 pub fn format_length(meters: f64, unit: UnitSystem) -> String {
     match unit {
         UnitSystem::Meters => format!("{meters:.2} m"),
@@ -120,6 +120,26 @@ pub fn format_length(meters: f64, unit: UnitSystem) -> String {
         UnitSystem::Millimeters => {
             let mm = (meters * 1000.0).round();
             format!("{mm:.0} mm")
+        }
+        UnitSystem::FeetInches => format_feet_inches_parts(meters, true),
+    }
+}
+
+/// Compact length with no space between number and unit (for canvas & exports).
+pub fn format_length_compact(meters: f64, unit: UnitSystem) -> String {
+    match unit {
+        UnitSystem::Meters => format!("{meters:.2}m"),
+        UnitSystem::Centimeters => {
+            let cm = meters * 100.0;
+            if (cm - cm.round()).abs() < 0.05 {
+                format!("{:.0}cm", cm.round())
+            } else {
+                format!("{cm:.1}cm")
+            }
+        }
+        UnitSystem::Millimeters => {
+            let mm = (meters * 1000.0).round();
+            format!("{mm:.0}mm")
         }
         UnitSystem::FeetInches => format_feet_inches_parts(meters, true),
     }
@@ -169,11 +189,19 @@ pub fn format_grid_step(meters: f64, unit: UnitSystem) -> String {
     }
 }
 
-/// Formatted area readout (`m²` for metric, `ft²` for imperial).
+/// Formatted area readout (`m²` for metric, `ft²` for imperial) for UI panels/status chrome.
 pub fn format_area(sq_meters: f64, unit: UnitSystem) -> String {
     match unit {
         UnitSystem::FeetInches => format!("{:.2} ft²", sq_meters * SQ_FEET_PER_SQ_METER),
         _ => format!("{sq_meters:.2} m²"),
+    }
+}
+
+/// Compact area readout with no space between number and unit (for canvas & exports).
+pub fn format_area_compact(sq_meters: f64, unit: UnitSystem) -> String {
+    match unit {
+        UnitSystem::FeetInches => format!("{:.2}ft²", sq_meters * SQ_FEET_PER_SQ_METER),
+        _ => format!("{sq_meters:.2}m²"),
     }
 }
 

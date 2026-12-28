@@ -1828,11 +1828,11 @@ impl EditorState {
                 }
                 if *moved {
                     let exclude: Vec<String> = orig_geoms.iter().map(|(id, _)| id.clone()).collect();
-                    let anchor_bbox = orig_geoms
+                    let anchor_geom = orig_geoms
                         .iter()
                         .find(|(id, _)| id == anchor_fp_id)
-                        .map(|(_, g)| g.bbox());
-                    let (dx, dy) = if let Some(bb) = anchor_bbox {
+                        .map(|(_, g)| g);
+                    let (dx, dy) = if let Some(g_anchor) = anchor_geom {
                         let mut snap_ctx = SnapContext::build(
                             &self.project,
                             &self.active_floor_id,
@@ -1842,7 +1842,7 @@ impl EditorState {
                             settings.grid_step_m,
                             vp.zoom,
                         );
-                        let res = snap_ctx.snap_bbox_move(bb, raw_dx, raw_dy);
+                        let res = snap_ctx.snap_geom_move(g_anchor, raw_dx, raw_dy);
                         self.active_snaps = snap_ctx.take_hits();
                         res
                     } else {
