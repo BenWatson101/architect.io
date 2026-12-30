@@ -9,7 +9,7 @@ use architect_core::export::{
     analyze_export_layout, format_scale_ratio, ExportFormat, ExportOptions, ExportScale,
     ExportScope, PageOrientation, PageSizePreset, PaperUnit, PngScale, STANDARD_EXPORT_SCALES,
 };
-use architect_core::model::{AppSettings, TEXT_SIZE_STEPS};
+use architect_core::model::{AppSettings, SnapOptionKind, VertexLock, TEXT_SIZE_STEPS};
 use architect_core::units::{format_area, format_length, UnitSystem, GRID_PRESETS_METERS};
 use iced::alignment;
 use iced::widget::{
@@ -244,7 +244,9 @@ pub fn view_header<'a>(
         .style(theme::pick_list_style)
         .menu_style(theme::pick_list_menu_style);
 
-    let can_undo = editor.history.can_undo() || editor.free_draw_draft.is_some();
+    let can_undo = editor.history.can_undo()
+        || editor.free_draw_draft.is_some()
+        || editor.annot_line_draft.is_some();
     let undo_btn = tooltip(
         button(icons::undo(
             14.0,
@@ -363,6 +365,7 @@ pub fn view_tool_rail<'a>(active_tool: Tool) -> Element<'a, Message> {
             Tool::L => icons::l_shape(16.0, col),
             Tool::FreeDraw => icons::free_draw(16.0, col),
             Tool::Glue => icons::glue(16.0, col),
+            Tool::Rotate => icons::rotate_tool(16.0, col),
             Tool::AnnotLine => icons::annot_line(16.0, col),
             Tool::AnnotText => icons::annot_text(16.0, col),
             Tool::AnnotScribble => icons::annot_scribble(16.0, col),
@@ -416,6 +419,11 @@ pub fn view_tool_rail<'a>(active_tool: Tool) -> Element<'a, Message> {
             "G",
             "Glue / unglue walls — click shared seam or two parallel walls (G)"
         ),
+        tool_btn(
+            Tool::Rotate,
+            "O",
+            "Rotate room (Revit 3-click) — pick pivot, ref ray, then angle (O)"
+        ),
         container(space::horizontal())
             .width(Length::Fixed(28.0))
             .height(Length::Fixed(1.0))
@@ -450,6 +458,7 @@ pub fn view_status_bar<'a>(
     editor: &'a EditorState,
     settings: &'a AppSettings,
     ui: &'a HeaderUiState,
+    snap_menu_open: bool,
 ) -> Element<'a, Message> {
     let coord_str = match editor.cursor_world {
         Some(w) => format!(
@@ -593,19 +602,69 @@ pub fn view_status_bar<'a>(
                 .width(Length::Fixed(1.0))
                 .height(Length::Fixed(16.0))
                 .style(theme::hairline_divider),
-            tooltip(
-                checkbox(settings.snap)
-                    .label("Snap")
-                    .size(13)
-                    .text_size(11)
-                    .spacing(5)
-                    .style(theme::checkbox_style)
-                    .on_toggle(Message::ToggleSnap),
-                container(text("Hold Alt during a drag to temporarily bypass snapping").size(11))
-                    .padding([4, 8])
-                    .style(theme::tooltip_box),
-                tooltip::Position::Top,
-            ),
+            row![
+                tooltip(
+                    button(
+                        row![
+                            icons::snap_toggle(
+                                12.5,
+                                if settings.snap {
+                                    Color::WHITE
+                                } else {
+                                    theme::TEXT_MUTED
+                                }
+                            ),
+                            text("Snap")
+                                .size(11)
+                                .color(if settings.snap {
+                                    Color::WHITE
+                                } else {
+                                    theme::TEXT_SECONDARY
+                                }),
+                        ]
+                        .spacing(5)
+                        .align_y(alignment::Vertical::Center),
+                    )
+                    .padding([3, 8])
+                    .style(if settings.snap {
+                        theme::btn_primary
+                    } else {
+                        theme::btn_secondary
+                    })
+                    .on_press(Message::ToggleSnap(!settings.snap)),
+                    container(text("Toggle object snapping (hold Alt during drag to bypass)").size(11))
+                        .padding([4, 8])
+                        .style(theme::tooltip_box),
+                    tooltip::Position::Top,
+                ),
+                tooltip(
+                    button(if snap_menu_open {
+                        icons::chevron_down(11.0, Color::WHITE)
+                    } else {
+                        icons::chevron_up(
+                            11.0,
+                            if settings.snap {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::TEXT_MUTED
+                            },
+                        )
+                    })
+                    .padding([4, 5])
+                    .style(if snap_menu_open {
+                        theme::btn_primary
+                    } else {
+                        theme::btn_secondary
+                    })
+                    .on_press(Message::ToggleSnapMenu),
+                    container(text("Snap options (AutoCAD OSNAP)").size(11))
+                        .padding([4, 8])
+                        .style(theme::tooltip_box),
+                    tooltip::Position::Top,
+                ),
+            ]
+            .spacing(2)
+            .align_y(alignment::Vertical::Center),
             checkbox(settings.grid)
                 .label("Grid")
                 .size(13)
@@ -720,6 +779,106 @@ pub fn view_status_bar<'a>(
     .into()
 }
 
+/// AutoCAD-style OSNAP drop-up menu anchored directly above the bottom Snap split button.
+pub fn view_snap_menu_dropup<'a>(settings: &'a AppSettings) -> Element<'a, Message> {
+    let icon_col_on = Color::from_rgb8(0xE8, 0xB2, 0x4A); // crisp warm CAD amber-gold
+    let icon_col_off = theme::TEXT_MUTED;
+
+    let mut rows = column![].spacing(1);
+    for &kind in SnapOptionKind::ALL {
+        let on = settings.snap_options.get(kind);
+        let ic_col = if on { icon_col_on } else { icon_col_off };
+        let ic = match kind {
+            SnapOptionKind::Vertex => icons::osnap_vertex(14.0, ic_col),
+            SnapOptionKind::Midpoint => icons::osnap_midpoint(14.0, ic_col),
+            SnapOptionKind::Center => icons::osnap_center(14.0, ic_col),
+            SnapOptionKind::Intersection => icons::osnap_intersection(14.0, ic_col),
+            SnapOptionKind::Edge => icons::osnap_edge(14.0, ic_col),
+            SnapOptionKind::Extension => icons::osnap_extension(14.0, ic_col),
+            SnapOptionKind::Perpendicular => icons::osnap_perpendicular(14.0, ic_col),
+            SnapOptionKind::Parallel => icons::osnap_parallel(14.0, ic_col),
+            SnapOptionKind::Grid => icons::osnap_grid(14.0, ic_col),
+        };
+        let check_slot: Element<'a, Message> = if on {
+            container(icons::check(12.0, Color::WHITE))
+                .width(Length::Fixed(16.0))
+                .center_x(Length::Fixed(16.0))
+                .into()
+        } else {
+            container(space::horizontal())
+                .width(Length::Fixed(16.0))
+                .into()
+        };
+        rows = rows.push(
+            button(
+                row![
+                    check_slot,
+                    container(ic)
+                        .width(Length::Fixed(18.0))
+                        .center_x(Length::Fixed(18.0)),
+                    text(kind.label())
+                        .size(11.5)
+                        .color(if on {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            )
+            .width(Length::Fill)
+            .padding([5, 9])
+            .style(theme::btn_ghost)
+            .on_press(Message::ToggleSnapOption(kind)),
+        );
+    }
+
+    let menu_card = container(
+        column![
+            rows,
+            container(space::horizontal())
+                .height(Length::Fixed(1.0))
+                .width(Length::Fill)
+                .style(theme::hairline_divider),
+            row![
+                button(text("All On").size(10.5).color(theme::TEXT_PRIMARY))
+                    .padding([3, 8])
+                    .style(theme::btn_ghost)
+                    .on_press(Message::SetAllSnapOptions(true)),
+                space::horizontal(),
+                button(text("All Off").size(10.5).color(theme::TEXT_SECONDARY))
+                    .padding([3, 8])
+                    .style(theme::btn_ghost)
+                    .on_press(Message::SetAllSnapOptions(false)),
+            ]
+            .padding([2, 4])
+            .align_y(alignment::Vertical::Center),
+        ]
+        .spacing(4),
+    )
+    .width(Length::Fixed(188.0))
+    .padding(Padding::from([5, 4]))
+    .style(theme::modal_card);
+
+    // Clicking anywhere outside closes the drop-up menu; clicks on the menu card padding are swallowed.
+    mouse_area(
+        container(mouse_area(menu_card).on_press(Message::NoOp))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(alignment::Horizontal::Left)
+        .align_y(alignment::Vertical::Bottom)
+        .padding(Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: 36.0,
+            left: 205.0,
+        }),
+    )
+    .on_press(Message::CloseSnapMenu)
+    .into()
+}
+
 pub fn view_empty_floor_card<'a>() -> Element<'a, Message> {
     let shape_btn = |tool: Tool, label: &'static str| {
         let ic = match tool {
@@ -767,13 +926,47 @@ pub fn view_poly_edit_banner<'a>() -> Element<'a, Message> {
     container(
         container(
             row![
-                text("Vertex Edit Mode · Drag vertices · Right-click edge to add · Right-click vertex to remove · Ctrl+Z undo")
+                text("Vertex & Lock Edit Mode · Drag vertices · Click lock icons to constrain · Right-click edge/vertex · Ctrl+Z undo")
                     .size(11)
                     .color(theme::TEXT_PRIMARY),
                 button(text("Done (Esc)").size(11))
                     .padding([4, 10])
                     .style(theme::btn_primary)
                     .on_press(Message::ExitPolyVertexEdit),
+            ]
+            .spacing(12)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([7, 14])
+        .style(theme::modal_card),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(alignment::Horizontal::Center)
+    .align_y(alignment::Vertical::Top)
+    .padding(Padding {
+        top: 12.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    })
+    .into()
+}
+
+pub fn view_custom_axis_banner<'a>(vertex_idx: usize) -> Element<'a, Message> {
+    container(
+        container(
+            row![
+                text(format!(
+                    "Custom Axis Lock (Vertex {}) · Click any straight wall on any room to align this vertex's lock axis",
+                    vertex_idx + 1
+                ))
+                .size(11)
+                .color(theme::TEXT_PRIMARY),
+                button(text("Cancel (Esc)").size(11))
+                    .padding([4, 10])
+                    .style(theme::btn_secondary)
+                    .on_press(Message::CancelCustomAxisPick),
             ]
             .spacing(12)
             .align_y(alignment::Vertical::Center),
@@ -802,8 +995,21 @@ pub enum PolyContextAction {
         world_x: f64,
         world_y: f64,
     },
-    RemoveVertex {
+    VertexLockMenu {
         fp_id: String,
+        vertex_idx: usize,
+        current_lock: VertexLock,
+        /// `Some(can_remove)` for Free-Draw polygons; `None` for Triangles or badge-click menus.
+        can_remove_vertex: Option<bool>,
+    },
+    InsertOnLineEdge {
+        annot_id: String,
+        after_idx: usize,
+        world_x: f64,
+        world_y: f64,
+    },
+    RemoveLineVertex {
+        annot_id: String,
         vertex_idx: usize,
         can_remove: bool,
     },
@@ -814,6 +1020,11 @@ pub fn view_poly_context_menu<'a>(
     screen_y: f32,
     action: &'a PolyContextAction,
 ) -> Element<'a, Message> {
+    let menu_w: f32 = match action {
+        PolyContextAction::VertexLockMenu { .. } => 218.0,
+        _ => 186.0,
+    };
+
     let menu_btn: Element<'a, Message> = match action {
         PolyContextAction::InsertOnEdge {
             fp_id,
@@ -838,15 +1049,170 @@ pub fn view_poly_context_menu<'a>(
             world_y: *world_y,
         })
         .into(),
-        PolyContextAction::RemoveVertex {
+        PolyContextAction::VertexLockMenu {
             fp_id,
+            vertex_idx,
+            current_lock,
+            can_remove_vertex,
+        } => {
+            let lock_btn = |lbl: String, target: VertexLock, active: bool| {
+                let prefix = if active { "● " } else { "○ " };
+                button(
+                    text(format!("{prefix}{lbl}"))
+                        .size(11.5)
+                        .color(if active { Color::WHITE } else { theme::TEXT_PRIMARY }),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(if active {
+                    theme::btn_primary
+                } else {
+                    theme::btn_secondary
+                })
+                .on_press(Message::SetVertexLock {
+                    fp_id: fp_id.clone(),
+                    vertex_idx: *vertex_idx,
+                    lock: target,
+                })
+            };
+
+            let custom_active = matches!(current_lock, VertexLock::AxisCustom { .. });
+            let custom_lbl = match current_lock {
+                VertexLock::AxisCustom { angle_rad } => {
+                    let deg = angle_rad.to_degrees().rem_euclid(180.0);
+                    format!("● Lock to custom axis ({deg:.0}°)…")
+                }
+                _ => "○ Lock to custom axis…".to_string(),
+            };
+
+            let mut list = column![
+                text(format!("VERTEX {} AREA LOCK", vertex_idx + 1))
+                    .size(9.5)
+                    .font(Font::MONOSPACE)
+                    .color(theme::TEXT_MUTED),
+                lock_btn(
+                    "Unlocked (free solver)".into(),
+                    VertexLock::Unlocked,
+                    *current_lock == VertexLock::Unlocked,
+                ),
+                lock_btn(
+                    "Free lock (fixed)".into(),
+                    VertexLock::Fixed,
+                    *current_lock == VertexLock::Fixed,
+                ),
+                lock_btn(
+                    "Lock to X-axis".into(),
+                    VertexLock::AxisX,
+                    *current_lock == VertexLock::AxisX,
+                ),
+                lock_btn(
+                    "Lock to Y-axis".into(),
+                    VertexLock::AxisY,
+                    *current_lock == VertexLock::AxisY,
+                ),
+                button(
+                    text(custom_lbl)
+                        .size(11.5)
+                        .color(if custom_active {
+                            Color::WHITE
+                        } else {
+                            theme::TEXT_PRIMARY
+                        }),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(if custom_active {
+                    theme::btn_primary
+                } else {
+                    theme::btn_secondary
+                })
+                .on_press(Message::StartCustomAxisPick {
+                    fp_id: fp_id.clone(),
+                    vertex_idx: *vertex_idx,
+                }),
+            ]
+            .spacing(4)
+            .width(Length::Fill);
+
+            if let Some(can_remove) = can_remove_vertex {
+                let lbl = if *can_remove {
+                    "Remove vertex"
+                } else {
+                    "Remove vertex (min 3)"
+                };
+                list = list.push(
+                    container(space::horizontal())
+                        .height(Length::Fixed(1.0))
+                        .width(Length::Fill)
+                        .style(theme::hairline_divider),
+                );
+                list = list.push(
+                    button(
+                        row![
+                            icons::trash(
+                                12.0,
+                                if *can_remove {
+                                    theme::DANGER_RED_LIGHT
+                                } else {
+                                    theme::TEXT_MUTED
+                                },
+                            ),
+                            text(lbl).size(11.5).color(if *can_remove {
+                                theme::DANGER_RED_LIGHT
+                            } else {
+                                theme::TEXT_MUTED
+                            }),
+                        ]
+                        .spacing(7)
+                        .align_y(alignment::Vertical::Center),
+                    )
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(if *can_remove {
+                        theme::btn_danger
+                    } else {
+                        theme::btn_secondary
+                    })
+                    .on_press_maybe(can_remove.then_some(Message::PolyMenuRemoveVertex {
+                        fp_id: fp_id.clone(),
+                        vertex_idx: *vertex_idx,
+                    })),
+                );
+            }
+            list.into()
+        }
+        PolyContextAction::InsertOnLineEdge {
+            annot_id,
+            after_idx,
+            world_x,
+            world_y,
+        } => button(
+            row![
+                icons::plus(12.0, Color::WHITE),
+                text("Add vertex here").size(12).color(theme::TEXT_PRIMARY),
+            ]
+            .spacing(7)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([7, 12])
+        .width(Length::Fill)
+        .style(theme::btn_secondary)
+        .on_press(Message::LineMenuInsertVertex {
+            annot_id: annot_id.clone(),
+            after_idx: *after_idx,
+            world_x: *world_x,
+            world_y: *world_y,
+        })
+        .into(),
+        PolyContextAction::RemoveLineVertex {
+            annot_id,
             vertex_idx,
             can_remove,
         } => {
             let lbl = if *can_remove {
                 "Remove vertex"
             } else {
-                "Remove vertex (min 3)"
+                "Remove vertex (min 2)"
             };
             button(
                 row![
@@ -876,8 +1242,8 @@ pub fn view_poly_context_menu<'a>(
             } else {
                 theme::btn_secondary
             })
-            .on_press_maybe(can_remove.then_some(Message::PolyMenuRemoveVertex {
-                fp_id: fp_id.clone(),
+            .on_press_maybe(can_remove.then_some(Message::LineMenuRemoveVertex {
+                annot_id: annot_id.clone(),
                 vertex_idx: *vertex_idx,
             }))
             .into()
@@ -885,8 +1251,8 @@ pub fn view_poly_context_menu<'a>(
     };
 
     let card = container(menu_btn)
-        .padding(5)
-        .width(Length::Fixed(186.0))
+        .padding(6)
+        .width(Length::Fixed(menu_w))
         .style(theme::modal_card);
 
     let pad_left = screen_x.max(8.0);

@@ -2,7 +2,9 @@
 //! INV6 (shape-generic resize pipeline), room rotation with 45° snapping,
 //! free-draw simple-polygon validation, and exact per-shape collision/hit testing.
 
-use crate::model::{BBox, LeaderTextAttachment, ShapeGeometry, ShapeKind, SymbolKind, Vec2};
+use crate::model::{
+    BBox, LeaderTextAttachment, ShapeGeometry, ShapeKind, SymbolKind, Vec2, VertexLock,
+};
 use crate::units::{format_length, format_length_compact, UnitSystem};
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
 
@@ -14,6 +16,13 @@ pub const MIN_POLY_AREA: f64 = 0.10;
 pub const AREA_EPS: f64 = 1e-6;
 /// Magnetic 45-degree rotation snap window (degrees).
 pub const ROTATE_SNAP_THRESHOLD_DEG: f64 = 8.0;
+/// Kill switch for numeric target-area edits on glued L-shape / Rectangle rooms:
+/// - Pass 1 ALWAYS adjusts free (unglued) walls first so glued walls stay stationary orthogonally.
+/// - When `true`, if free walls alone cannot satisfy the target area (e.g. all walls glued or
+///   free walls hit `MIN_DIM`), Pass 2 tries moving a single glued wall (and its coupled glued
+///   partners) orthogonally as a last resort.
+/// - Set to `false` to strictly forbid orthogonal glued-wall movement during target-area edits.
+pub const ALLOW_GLUED_WALL_ORTHO_FALLBACK_ON_AREA_TARGET: bool = true;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Axis {
@@ -68,8 +77,10 @@ pub struct DragResult {
     pub geometry: ShapeGeometry,
     /// When locked and min-clamp wins, holds the drifted actual area (`Some(actual_area)`).
     pub drift: Option<f64>,
-    /// True when the handle cannot move (e.g. locked circle radius or self-intersecting polygon vertex).
+    /// True when the handle cannot move (e.g. locked circle radius, self-intersecting polygon, or over-constrained locks).
     pub rejected: bool,
+    /// Optional human-readable reason why the drag was rejected (shown as mouse-following warning).
+    pub reject_reason: Option<String>,
 }
 
 /// Abstract snapping interface passed into the shape-generic drag pipeline (INV2).
@@ -275,32 +286,85 @@ pub fn text_lines(content: &str) -> Vec<&str> {
     lines
 }
 
-/// Compute `(half_w, half_h, line_h, attach_dy)` for a centered (single- or multi-line) text block,
-/// where `attach_dy` is the vertical offset from block center to the Revit-style leader attachment
-/// line (`Top` / `Middle` / `Bottom`).
+/// Estimate visual width (in px or pt) of a single line of proportional sans-serif text
+/// (calibrated to Segoe UI / Arial / Helvetica so `leader_gap = 0` essentially touches the glyphs).
+pub fn estimate_proportional_text_width(line: &str, font_size: f64, bold: bool) -> f64 {
+    let scale = if bold { 1.05 } else { 1.0 };
+    let mut em = 0.0;
+    for ch in line.chars() {
+        let w = match ch {
+            'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | ' ' | 'j' => 0.25,
+            'f' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' | '/' | '\\' | '"' => 0.34,
+            'm' | 'w' | 'M' | 'W' | 'Ø' | '@' | '%' => 0.78,
+            'A'..='Z' => 0.61,
+            '0'..='9' => 0.52,
+            _ => 0.48,
+        };
+        em += w;
+    }
+    em * font_size * scale
+}
+
+/// Metrics for a centered single- or multi-line text block.
+#[derive(Debug, Clone, Copy)]
+pub struct MultilineTextMetrics {
+    /// Half-width of the widest line in the block (used for selection box & hit testing).
+    pub block_half_w: f64,
+    /// Half-width at the attached line (`Top` -> first line, `Bottom` -> last line, `Middle` -> widest line)
+    /// so `leader_gap = 0` touches the visible glyphs right at the attachment row.
+    pub attach_half_w: f64,
+    /// Tight half-height of the rendered glyph block.
+    pub half_h: f64,
+    /// Line-to-line vertical pitch.
+    pub line_h: f64,
+    /// Vertical offset from block center to the first line's center (`-span/2 + line_h/2`).
+    pub first_line_dy: f64,
+    /// Vertical offset from block center to the Revit-style leader attachment line.
+    pub attach_dy: f64,
+}
+
+/// Compute proportional metrics for a centered (single- or multi-line) text block,
+/// honoring Revit-style leader attachment (`Top` / `Middle` / `Bottom`).
 pub fn multiline_text_metrics(
     content: &str,
     font_size: f64,
-    char_width_factor: f64,
+    bold: bool,
     attach: LeaderTextAttachment,
-) -> (f64, f64, f64, f64) {
+) -> MultilineTextMetrics {
     let lines = text_lines(content);
     let line_count = lines.len().max(1);
-    let max_chars = lines
+    let widths: Vec<f64> = lines
         .iter()
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(1)
-        .max(2);
-    let line_h = font_size * 1.28;
-    let half_w = (max_chars as f64 * font_size * char_width_factor) * 0.5;
-    let half_h = (line_count as f64 * line_h) * 0.5;
-    let attach_dy = match attach {
-        LeaderTextAttachment::Top => -half_h + line_h * 0.5,
-        LeaderTextAttachment::Middle => 0.0,
-        LeaderTextAttachment::Bottom => half_h - line_h * 0.5,
+        .map(|l| estimate_proportional_text_width(l, font_size, bold))
+        .collect();
+    let max_w = widths
+        .iter()
+        .copied()
+        .fold(font_size * 0.45, f64::max);
+    let line_h = font_size * 1.26;
+    let block_half_w = max_w * 0.5;
+    let attach_w = match attach {
+        LeaderTextAttachment::Top => widths.first().copied().unwrap_or(max_w).max(font_size * 0.45),
+        LeaderTextAttachment::Middle => max_w,
+        LeaderTextAttachment::Bottom => widths.last().copied().unwrap_or(max_w).max(font_size * 0.45),
     };
-    (half_w, half_h, line_h, attach_dy)
+    let attach_half_w = attach_w * 0.5;
+    let half_h = (line_count.saturating_sub(1) as f64 * line_h) * 0.5 + font_size * 0.45;
+    let span_half = (line_count as f64 * line_h) * 0.5;
+    let first_line_dy = -span_half + line_h * 0.5;
+    let attach_dy = match attach {
+        LeaderTextAttachment::Top => first_line_dy,
+        LeaderTextAttachment::Middle => 0.0,
+        LeaderTextAttachment::Bottom => span_half - line_h * 0.5,
+    };
+    MultilineTextMetrics {
+        block_half_w,
+        attach_half_w,
+        half_h,
+        line_h,
+        first_line_dy,
+        attach_dy,
+    }
 }
 
 /// Compute a crisp architectural leader polyline `(start, optional_elbow, tip)` in 2D screen or sheet units,
@@ -760,7 +824,7 @@ impl ShapeGeometry {
     }
 
     pub fn supports_area_lock(&self) -> bool {
-        !matches!(self, ShapeGeometry::Poly { .. })
+        true
     }
 
     pub fn rotation(&self) -> f64 {
@@ -1433,6 +1497,40 @@ impl ShapeGeometry {
         target_area: f64,
         snap: &mut dyn SnapProvider,
     ) -> DragResult {
+        Self::drag_handle_with_constraints(
+            g0,
+            handle,
+            pointer,
+            p0,
+            locked,
+            target_area,
+            snap,
+            &[],
+            0,
+            false,
+        )
+    }
+
+    /// Full constraint-aware handle drag:
+    /// - `vertex_locks`: per-vertex solver locks for `Tri` and `Poly` (projected-gradient solver).
+    /// - `frozen_edges`: bitmask of glued walls on `Rect` (`0..4`) or `L` (`0..6`) that must stay
+    ///   stationary so the area-lock compensator selects an unfrozen wall automatically.
+    /// - `respect_vertex_lock`: when `true` (e.g. `Shift` held mid-drag), constrains a dragged
+    ///   `Tri` or `Poly` vertex onto its own `VertexLock` (axis line through its original pre-drag
+    ///   position, or pinned at its original position for `Fixed`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag_handle_with_constraints(
+        g0: &ShapeGeometry,
+        handle: HandleId,
+        pointer: Vec2,
+        p0: Vec2,
+        locked: bool,
+        target_area: f64,
+        snap: &mut dyn SnapProvider,
+        vertex_locks: &[VertexLock],
+        frozen_edges: u8,
+        respect_vertex_lock: bool,
+    ) -> DragResult {
         match g0 {
             ShapeGeometry::Rect {
                 x,
@@ -1478,9 +1576,19 @@ impl ShapeGeometry {
                         );
                         let nw = snapped_w.max(MIN_DIM);
                         let (nh, drift) = if locked { compensate(nw) } else { (h, None) };
+                        // Respect glued North (0) or South (2) walls when compensating height!
+                        let n_frozen = (frozen_edges & (1 << 0)) != 0;
+                        let s_frozen = (frozen_edges & (1 << 2)) != 0;
+                        let ortho_shift = if locked && n_frozen && !s_frozen {
+                            (nh - h) * 0.5
+                        } else if locked && s_frozen && !n_frozen {
+                            -(nh - h) * 0.5
+                        } else {
+                            0.0
+                        };
                         let pivot1 = Vec2::new(
-                            origin.x + dir.x * (nw * 0.5),
-                            origin.y + dir.y * (nw * 0.5),
+                            origin.x + dir.x * (nw * 0.5) + v.x * ortho_shift,
+                            origin.y + dir.y * (nw * 0.5) + v.y * ortho_shift,
                         );
                         DragResult {
                             geometry: ShapeGeometry::Rect {
@@ -1492,6 +1600,7 @@ impl ShapeGeometry {
                             },
                             drift,
                             rejected: false,
+                            reject_reason: None,
                         }
                     }
                     HandleId::N | HandleId::S => {
@@ -1511,9 +1620,19 @@ impl ShapeGeometry {
                         );
                         let nh = snapped_h.max(MIN_DIM);
                         let (nw, drift) = if locked { compensate(nh) } else { (w, None) };
+                        // Respect glued West (3) or East (1) walls when compensating width!
+                        let e_frozen = (frozen_edges & (1 << 1)) != 0;
+                        let w_frozen = (frozen_edges & (1 << 3)) != 0;
+                        let ortho_shift = if locked && w_frozen && !e_frozen {
+                            (nw - w) * 0.5
+                        } else if locked && e_frozen && !w_frozen {
+                            -(nw - w) * 0.5
+                        } else {
+                            0.0
+                        };
                         let pivot1 = Vec2::new(
-                            origin.x + dir.x * (nh * 0.5),
-                            origin.y + dir.y * (nh * 0.5),
+                            origin.x + dir.x * (nh * 0.5) + u.x * ortho_shift,
+                            origin.y + dir.y * (nh * 0.5) + u.y * ortho_shift,
                         );
                         DragResult {
                             geometry: ShapeGeometry::Rect {
@@ -1525,6 +1644,7 @@ impl ShapeGeometry {
                             },
                             drift,
                             rejected: false,
+                            reject_reason: None,
                         }
                     }
                     HandleId::NE | HandleId::NW | HandleId::SE | HandleId::SW => {
@@ -1602,12 +1722,14 @@ impl ShapeGeometry {
                             },
                             drift,
                             rejected: false,
+                            reject_reason: None,
                         }
                     }
                     _ => DragResult {
                         geometry: g0.clone(),
                         drift: None,
                         rejected: false,
+                        reject_reason: None,
                     },
                 }
             }
@@ -1617,6 +1739,7 @@ impl ShapeGeometry {
                         geometry: g0.clone(),
                         drift: None,
                         rejected: true,
+                        reject_reason: Some("Unlock area before resizing circle radius".into()),
                     };
                 }
                 let raw_r = pointer.dist(Vec2::new(*cx, *cy));
@@ -1629,6 +1752,7 @@ impl ShapeGeometry {
                     },
                     drift: None,
                     rejected: false,
+                    reject_reason: None,
                 }
             }
             ShapeGeometry::Tri { v } => {
@@ -1638,6 +1762,7 @@ impl ShapeGeometry {
                         geometry: g0.clone(),
                         drift: None,
                         rejected: false,
+                        reject_reason: None,
                     };
                 };
                 if i >= 3 {
@@ -1645,52 +1770,35 @@ impl ShapeGeometry {
                         geometry: g0.clone(),
                         drift: None,
                         rejected: false,
+                        reject_reason: None,
                     };
                 }
-                let j = (i + 1) % 3;
-                let k = (i + 2) % 3;
-                let a = v[j];
-                let b = v[k];
-                let vi = v[i];
-                let ex = b.x - a.x;
-                let ey = b.y - a.y;
-
-                if !locked {
-                    let q = snap.snap_point(pointer);
-                    let mut nv = v;
-                    nv[i] = q;
-                    let candidate = ShapeGeometry::Tri { v: nv };
-                    if candidate.area() < 0.05 {
-                        return DragResult {
-                            geometry: g0.clone(),
-                            drift: None,
-                            rejected: false,
-                        };
-                    }
-                    return DragResult {
-                        geometry: candidate,
+                match drag_polygon_vertex_constrained(
+                    &v,
+                    i,
+                    pointer,
+                    locked,
+                    target_area,
+                    0.05,
+                    snap,
+                    vertex_locks,
+                    respect_vertex_lock,
+                    "Triangle vertices cannot be collinear",
+                ) {
+                    Ok(pts) => DragResult {
+                        geometry: ShapeGeometry::Tri {
+                            v: [pts[0], pts[1], pts[2]],
+                        },
                         drift: None,
                         rejected: false,
-                    };
-                }
-
-                let len2 = ex * ex + ey * ey;
-                if len2 <= 1e-12 {
-                    return DragResult {
+                        reject_reason: None,
+                    },
+                    Err(reason) => DragResult {
                         geometry: g0.clone(),
                         drift: None,
-                        rejected: false,
-                    };
-                }
-                let t = ((pointer.x - vi.x) * ex + (pointer.y - vi.y) * ey) / len2;
-                let proj = Vec2::new(vi.x + t * ex, vi.y + t * ey);
-                let snapped = snap.snap_on_line(proj, vi, ex, ey);
-                let mut nv = v;
-                nv[i] = snapped;
-                DragResult {
-                    geometry: ShapeGeometry::Tri { v: nv },
-                    drift: None,
-                    rejected: false,
+                        rejected: true,
+                        reject_reason: Some(reason),
+                    },
                 }
             }
             ShapeGeometry::L {
@@ -1704,8 +1812,8 @@ impl ShapeGeometry {
             } => {
                 // Unified 6-wall local parameterization `(west, mid_x, east, north, mid_y, south)`
                 // for all 12 handles (6 vertices + 6 edge midpoints) at 0° and any rotation angle.
-                // Every non-adjacent wall stays strictly fixed in world space so glued inner or
-                // outer walls never shift unexpectedly!
+                // Every non-adjacent wall stays strictly fixed in world space, and locked-area
+                // compensation automatically picks an unfrozen (unglued) wall!
                 let (x, y, w, h, leg_w, leg_h, rot) = (*x, *y, *w, *h, *leg_w, *leg_h, *rotation);
                 let pivot0 = Vec2::new(x + w * 0.5, y + h * 0.5);
                 let (sin_r, cos_r) = rot.sin_cos();
@@ -1722,9 +1830,6 @@ impl ShapeGeometry {
                 let mid_y0 = h - leg_h;
                 let south0 = h;
 
-                let area_of = |we: f64, mx: f64, ea: f64, no: f64, my: f64, so: f64| {
-                    (ea - we) * (so - no) - (ea - mx) * (my - no)
-                };
                 let build_l = |we: f64, mx: f64, ea: f64, no: f64, my: f64, so: f64| {
                     let nw = ea - we;
                     let nh = so - no;
@@ -1759,113 +1864,63 @@ impl ShapeGeometry {
                         .clamp(lo, hi)
                 };
 
-                let solve_east = |we: f64, mx: f64, no: f64, my: f64, so: f64| -> (f64, Option<f64>) {
-                    let raw = we + (target_area - (mx - we) * (my - no)) / (so - my);
-                    let lo = mx + MIN_DIM;
-                    if raw < lo {
-                        (lo, Some(area_of(we, mx, lo, no, my, so)))
-                    } else {
-                        (raw, None)
-                    }
-                };
-                let solve_west = |mx: f64, ea: f64, no: f64, my: f64, so: f64| -> (f64, Option<f64>) {
-                    let raw = mx - (target_area - (ea - mx) * (so - my)) / (so - no);
-                    let hi = mx - MIN_DIM;
-                    if raw > hi {
-                        (hi, Some(area_of(hi, mx, ea, no, my, so)))
-                    } else {
-                        (raw, None)
-                    }
-                };
-                let solve_north = |we: f64, mx: f64, ea: f64, my: f64, so: f64| -> (f64, Option<f64>) {
-                    let raw = my - (target_area - (ea - we) * (so - my)) / (mx - we);
-                    let hi = my - MIN_DIM;
-                    if raw > hi {
-                        (hi, Some(area_of(we, mx, ea, hi, my, so)))
-                    } else {
-                        (raw, None)
-                    }
-                };
-                let solve_south = |we: f64, mx: f64, ea: f64, no: f64, my: f64| -> (f64, Option<f64>) {
-                    let raw = my + (target_area - (mx - we) * (my - no)) / (ea - we);
-                    let lo = my + MIN_DIM;
-                    if raw < lo {
-                        (lo, Some(area_of(we, mx, ea, no, my, lo)))
-                    } else {
-                        (raw, None)
-                    }
-                };
-                let solve_mid_x = |we: f64, ea: f64, no: f64, my: f64, so: f64| -> (f64, Option<f64>) {
-                    let raw = (target_area - ea * (so - my) + we * (so - no)) / (my - no);
-                    let lo = we + MIN_DIM;
-                    let hi = ea - MIN_DIM;
-                    if raw < lo {
-                        (lo, Some(area_of(we, lo, ea, no, my, so)))
-                    } else if raw > hi {
-                        (hi, Some(area_of(we, hi, ea, no, my, so)))
-                    } else {
-                        (raw, None)
-                    }
-                };
-                let solve_mid_y = |we: f64, mx: f64, ea: f64, no: f64, so: f64| -> (f64, Option<f64>) {
-                    let raw = no + ((ea - we) * (so - no) - target_area) / (ea - mx);
-                    let lo = no + MIN_DIM;
-                    let hi = so - MIN_DIM;
-                    if raw < lo {
-                        (lo, Some(area_of(we, mx, ea, no, lo, so)))
-                    } else if raw > hi {
-                        (hi, Some(area_of(we, mx, ea, no, hi, so)))
-                    } else {
-                        (raw, None)
-                    }
-                };
-
                 let mut we = west0;
                 let mut mx = mid_x0;
                 let mut ea = east0;
                 let mut no = north0;
                 let mut my = mid_y0;
                 let mut so = south0;
-                let mut drift = None;
                 let dominant_x =
                     dot(sub(pointer, p0), u).abs() >= dot(sub(pointer, p0), v).abs();
 
-                match handle {
+                let comp_res: Result<Option<f64>, String> = match handle {
                     // --- 6 Edge Midpoints ---
                     HandleId::N => {
                         no = snap_y(snap, (we + mx) * 0.5, (mx - we) * 0.5, f64::NEG_INFINITY, my - MIN_DIM);
                         if locked {
-                            (ea, drift) = solve_east(we, mx, no, my, so);
+                            solve_l_compensator(0, None, &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
+                        } else {
+                            Ok(None)
                         }
                     }
                     HandleId::LInnerV => {
                         mx = snap_x(snap, (no + my) * 0.5, (my - no) * 0.5, we + MIN_DIM, ea - MIN_DIM);
                         if locked {
-                            (my, drift) = solve_mid_y(we, mx, ea, no, so);
+                            solve_l_compensator(1, None, &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
+                        } else {
+                            Ok(None)
                         }
                     }
                     HandleId::LInnerH => {
                         my = snap_y(snap, (mx + ea) * 0.5, (ea - mx) * 0.5, no + MIN_DIM, so - MIN_DIM);
                         if locked {
-                            (mx, drift) = solve_mid_x(we, ea, no, my, so);
+                            solve_l_compensator(2, None, &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
+                        } else {
+                            Ok(None)
                         }
                     }
                     HandleId::E => {
                         ea = snap_x(snap, (my + so) * 0.5, (so - my) * 0.5, mx + MIN_DIM, f64::INFINITY);
                         if locked {
-                            (so, drift) = solve_south(we, mx, ea, no, my);
+                            solve_l_compensator(3, None, &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
+                        } else {
+                            Ok(None)
                         }
                     }
                     HandleId::S => {
                         so = snap_y(snap, (we + ea) * 0.5, (ea - we) * 0.5, my + MIN_DIM, f64::INFINITY);
                         if locked {
-                            (ea, drift) = solve_east(we, mx, no, my, so);
+                            solve_l_compensator(4, None, &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
+                        } else {
+                            Ok(None)
                         }
                     }
                     HandleId::W => {
                         we = snap_x(snap, (no + so) * 0.5, (so - no) * 0.5, f64::NEG_INFINITY, mx - MIN_DIM);
                         if locked {
-                            (so, drift) = solve_south(we, mx, ea, no, my);
+                            solve_l_compensator(5, None, &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
+                        } else {
+                            Ok(None)
                         }
                     }
                     // --- 6 Vertices (Corners) ---
@@ -1874,12 +1929,13 @@ impl ShapeGeometry {
                             let q = snap.snap_point(pointer);
                             we = dot(sub(q, world_tl), u).min(mx - MIN_DIM);
                             no = dot(sub(q, world_tl), v).min(my - MIN_DIM);
+                            Ok(None)
                         } else if dominant_x {
                             we = snap_x(snap, (no + so) * 0.5, (so - no) * 0.5, f64::NEG_INFINITY, mx - MIN_DIM);
-                            (no, drift) = solve_north(we, mx, ea, my, so);
+                            solve_l_compensator(5, Some(0), &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
                         } else {
                             no = snap_y(snap, (we + mx) * 0.5, (mx - we) * 0.5, f64::NEG_INFINITY, my - MIN_DIM);
-                            (we, drift) = solve_west(mx, ea, no, my, so);
+                            solve_l_compensator(0, Some(5), &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
                         }
                     }
                     HandleId::LTopRight => {
@@ -1887,12 +1943,13 @@ impl ShapeGeometry {
                             let q = snap.snap_point(pointer);
                             mx = dot(sub(q, world_tl), u).clamp(we + MIN_DIM, ea - MIN_DIM);
                             no = dot(sub(q, world_tl), v).min(my - MIN_DIM);
+                            Ok(None)
                         } else if dominant_x {
                             mx = snap_x(snap, (no + my) * 0.5, (my - no) * 0.5, we + MIN_DIM, ea - MIN_DIM);
-                            (no, drift) = solve_north(we, mx, ea, my, so);
+                            solve_l_compensator(1, Some(0), &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
                         } else {
                             no = snap_y(snap, (we + mx) * 0.5, (mx - we) * 0.5, f64::NEG_INFINITY, my - MIN_DIM);
-                            (mx, drift) = solve_mid_x(we, ea, no, my, so);
+                            solve_l_compensator(0, Some(1), &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
                         }
                     }
                     HandleId::InnerNotch => {
@@ -1900,12 +1957,13 @@ impl ShapeGeometry {
                             let q = snap.snap_point(pointer);
                             mx = dot(sub(q, world_tl), u).clamp(we + MIN_DIM, ea - MIN_DIM);
                             my = dot(sub(q, world_tl), v).clamp(no + MIN_DIM, so - MIN_DIM);
+                            Ok(None)
                         } else if dominant_x {
                             mx = snap_x(snap, (no + my) * 0.5, (my - no) * 0.5, we + MIN_DIM, ea - MIN_DIM);
-                            (my, drift) = solve_mid_y(we, mx, ea, no, so);
+                            solve_l_compensator(1, Some(2), &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
                         } else {
                             my = snap_y(snap, (mx + ea) * 0.5, (ea - mx) * 0.5, no + MIN_DIM, so - MIN_DIM);
-                            (mx, drift) = solve_mid_x(we, ea, no, my, so);
+                            solve_l_compensator(2, Some(1), &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
                         }
                     }
                     HandleId::NE => {
@@ -1913,12 +1971,13 @@ impl ShapeGeometry {
                             let q = snap.snap_point(pointer);
                             ea = dot(sub(q, world_tl), u).max(mx + MIN_DIM);
                             my = dot(sub(q, world_tl), v).clamp(no + MIN_DIM, so - MIN_DIM);
+                            Ok(None)
                         } else if dominant_x {
                             ea = snap_x(snap, (my + so) * 0.5, (so - my) * 0.5, mx + MIN_DIM, f64::INFINITY);
-                            (my, drift) = solve_mid_y(we, mx, ea, no, so);
+                            solve_l_compensator(3, Some(2), &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
                         } else {
                             my = snap_y(snap, (mx + ea) * 0.5, (ea - mx) * 0.5, no + MIN_DIM, so - MIN_DIM);
-                            (ea, drift) = solve_east(we, mx, no, my, so);
+                            solve_l_compensator(2, Some(3), &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
                         }
                     }
                     HandleId::SE => {
@@ -1926,12 +1985,13 @@ impl ShapeGeometry {
                             let q = snap.snap_point(pointer);
                             ea = dot(sub(q, world_tl), u).max(mx + MIN_DIM);
                             so = dot(sub(q, world_tl), v).max(my + MIN_DIM);
+                            Ok(None)
                         } else if dominant_x {
                             ea = snap_x(snap, (my + so) * 0.5, (so - my) * 0.5, mx + MIN_DIM, f64::INFINITY);
-                            (so, drift) = solve_south(we, mx, ea, no, my);
+                            solve_l_compensator(3, Some(4), &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
                         } else {
                             so = snap_y(snap, (we + ea) * 0.5, (ea - we) * 0.5, my + MIN_DIM, f64::INFINITY);
-                            (ea, drift) = solve_east(we, mx, no, my, so);
+                            solve_l_compensator(4, Some(3), &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
                         }
                     }
                     HandleId::SW => {
@@ -1939,12 +1999,13 @@ impl ShapeGeometry {
                             let q = snap.snap_point(pointer);
                             we = dot(sub(q, world_tl), u).min(mx - MIN_DIM);
                             so = dot(sub(q, world_tl), v).max(my + MIN_DIM);
+                            Ok(None)
                         } else if dominant_x {
                             we = snap_x(snap, (no + so) * 0.5, (so - no) * 0.5, f64::NEG_INFINITY, mx - MIN_DIM);
-                            (so, drift) = solve_south(we, mx, ea, no, my);
+                            solve_l_compensator(5, Some(4), &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
                         } else {
                             so = snap_y(snap, (we + ea) * 0.5, (ea - we) * 0.5, my + MIN_DIM, f64::INFINITY);
-                            (we, drift) = solve_west(mx, ea, no, my, so);
+                            solve_l_compensator(4, Some(5), &mut we, &mut mx, &mut ea, &mut no, &mut my, &mut so, target_area, frozen_edges)
                         }
                     }
                     _ => {
@@ -1952,14 +2013,24 @@ impl ShapeGeometry {
                             geometry: g0.clone(),
                             drift: None,
                             rejected: false,
+                            reject_reason: None,
                         };
                     }
-                }
+                };
 
-                DragResult {
-                    geometry: build_l(we, mx, ea, no, my, so),
-                    drift,
-                    rejected: false,
+                match comp_res {
+                    Ok(drift) => DragResult {
+                        geometry: build_l(we, mx, ea, no, my, so),
+                        drift,
+                        rejected: false,
+                        reject_reason: None,
+                    },
+                    Err(reason) => DragResult {
+                        geometry: g0.clone(),
+                        drift: None,
+                        rejected: true,
+                        reject_reason: Some(reason),
+                    },
                 }
             }
             ShapeGeometry::Poly { pts } => {
@@ -1968,6 +2039,7 @@ impl ShapeGeometry {
                         geometry: g0.clone(),
                         drift: None,
                         rejected: false,
+                        reject_reason: None,
                     };
                 };
                 if i >= pts.len() {
@@ -1975,24 +2047,145 @@ impl ShapeGeometry {
                         geometry: g0.clone(),
                         drift: None,
                         rejected: false,
+                        reject_reason: None,
                     };
                 }
-                let q = snap.snap_point(pointer);
-                let mut next_pts = pts.clone();
-                next_pts[i] = q;
-                if !polygon_is_simple(&next_pts) || polygon_area(&next_pts) < MIN_POLY_AREA {
-                    return DragResult {
+                match drag_polygon_vertex_constrained(
+                    pts,
+                    i,
+                    pointer,
+                    locked,
+                    target_area,
+                    MIN_POLY_AREA,
+                    snap,
+                    vertex_locks,
+                    respect_vertex_lock,
+                    "Lines cannot overlap or cross",
+                ) {
+                    Ok(next_pts) => DragResult {
+                        geometry: ShapeGeometry::Poly { pts: next_pts },
+                        drift: None,
+                        rejected: false,
+                        reject_reason: None,
+                    },
+                    Err(reason) => DragResult {
                         geometry: g0.clone(),
                         drift: None,
                         rejected: true,
-                    };
-                }
-                DragResult {
-                    geometry: ShapeGeometry::Poly { pts: next_pts },
-                    drift: None,
-                    rejected: false,
+                        reject_reason: Some(reason),
+                    },
                 }
             }
+        }
+    }
+
+    /// Resize shape to match a new numeric `target_area` (m²), adjusting ONLY free (unglued) walls
+    /// on `L` and `Rect` when `frozen_edges != 0` so glued walls never move orthogonally.
+    /// Delegates to `scale_to_area_with_locks` when `frozen_edges == 0` or on `Tri`/`Poly`/`Circle`.
+    pub fn scale_to_area_respecting_glues(
+        &self,
+        target_area: f64,
+        vertex_locks: &[VertexLock],
+        frozen_edges: u8,
+    ) -> Result<(ShapeGeometry, bool), String> {
+        if !target_area.is_finite() || target_area <= 0.0 {
+            return Err("Area must be a positive number".into());
+        }
+        if frozen_edges == 0 {
+            return self.scale_to_area_with_locks(target_area, vertex_locks);
+        }
+        match self {
+            ShapeGeometry::L {
+                x,
+                y,
+                w,
+                h,
+                leg_w,
+                leg_h,
+                rotation,
+            } => Ok(scale_l_free_walls_to_area(
+                *x,
+                *y,
+                *w,
+                *h,
+                *leg_w,
+                *leg_h,
+                *rotation,
+                target_area,
+                frozen_edges,
+            )),
+            ShapeGeometry::Rect {
+                x,
+                y,
+                w,
+                h,
+                rotation,
+            } => Ok(scale_rect_free_walls_to_area(
+                *x,
+                *y,
+                *w,
+                *h,
+                *rotation,
+                target_area,
+                frozen_edges,
+            )),
+            _ => self.scale_to_area_with_locks(target_area, vertex_locks),
+        }
+    }
+
+    /// Resize shape to match a new numeric `target_area` (m²), honoring per-vertex locks on
+    /// `Tri` and `Poly` via the projected-gradient solver.
+    pub fn scale_to_area_with_locks(
+        &self,
+        target_area: f64,
+        vertex_locks: &[VertexLock],
+    ) -> Result<(ShapeGeometry, bool), String> {
+        if !target_area.is_finite() || target_area <= 0.0 {
+            return Err("Area must be a positive number".into());
+        }
+        match self {
+            ShapeGeometry::Tri { v } => {
+                let fixed_mask = [false; 3];
+                let sol = solve_polygon_area_lock(
+                    v,
+                    v,
+                    &fixed_mask,
+                    vertex_locks,
+                    target_area,
+                    0.05,
+                );
+                if sol.exact && sol.pts.len() == 3 {
+                    Ok((
+                        ShapeGeometry::Tri {
+                            v: [sol.pts[0], sol.pts[1], sol.pts[2]],
+                        },
+                        true,
+                    ))
+                } else {
+                    Err(sol
+                        .failure_reason
+                        .unwrap_or_else(|| "Cannot reach target area with current vertex locks".into()))
+                }
+            }
+            ShapeGeometry::Poly { pts } => {
+                let fixed_mask = vec![false; pts.len()];
+                let sol = solve_polygon_area_lock(
+                    pts,
+                    pts,
+                    &fixed_mask,
+                    vertex_locks,
+                    target_area,
+                    MIN_POLY_AREA,
+                );
+                if sol.exact && sol.pts.len() == pts.len() {
+                    Ok((ShapeGeometry::Poly { pts: sol.pts }, true))
+                } else {
+                    Err(sol
+                        .failure_reason
+                        .unwrap_or_else(|| "Cannot reach target area with current vertex locks".into()))
+                }
+            }
+            _ => Ok(self.scale_to_area(target_area)),
         }
     }
 
@@ -2677,6 +2870,7 @@ pub fn shared_collinear_overlap(
 /// - When `locked == true` and `frozen_ortho_walls == true` (this room also has a glued wall on
 ///   its compensating axis) OR compensating hits `MIN_DIM`/arm limits, returns an `Err(warning)`
 ///   so the coupled glued wall stops and surfaces a mouse-following warning!
+#[allow(clippy::too_many_arguments)]
 pub fn move_wall_to_plane(
     g0: &ShapeGeometry,
     edge_index: usize,
@@ -2684,6 +2878,8 @@ pub fn move_wall_to_plane(
     locked: bool,
     target_area: f64,
     frozen_ortho_walls: bool,
+    frozen_edges: u8,
+    vertex_locks: &[VertexLock],
     room_label: &str,
 ) -> Result<ShapeGeometry, String> {
     let lock_err = || format!("Locked area on '{room_label}' prevents moving glued wall");
@@ -2707,8 +2903,13 @@ pub fn move_wall_to_plane(
             let v = Vec2::new(-sin_r, cos_r);
             let to_world = |lx: f64, ly: f64| rotate_pt(Vec2::new(lx, ly), pivot0, rot);
 
+            let n_frozen = (frozen_edges & (1 << 0)) != 0;
+            let e_frozen = (frozen_edges & (1 << 1)) != 0;
+            let s_frozen = (frozen_edges & (1 << 2)) != 0;
+            let w_frozen = (frozen_edges & (1 << 3)) != 0;
+
             match edge_index {
-                // North (0): South fixed
+                // North (0): South fixed; if locked, let free East or West compensate if only one is glued!
                 0 => {
                     let anchor = to_world(x + w * 0.5, y + h);
                     let nh = dot(sub(anchor, target_plane_pt), v);
@@ -2716,19 +2917,29 @@ pub fn move_wall_to_plane(
                         return Err(if locked { lock_err() } else { min_err() });
                     }
                     let nh = nh.max(MIN_DIM);
-                    let nw = if locked {
-                        if frozen_ortho_walls && (nh - h).abs() > 1e-5 {
+                    let (nw, ortho_shift) = if locked {
+                        if e_frozen && w_frozen && (nh - h).abs() > 1e-5 {
                             return Err(lock_err());
                         }
                         let c = target_area / nh;
                         if c < MIN_DIM - 1e-6 {
                             return Err(lock_err());
                         }
-                        c
+                        let shift = if w_frozen && !e_frozen {
+                            (c - w) * 0.5
+                        } else if e_frozen && !w_frozen {
+                            -(c - w) * 0.5
+                        } else {
+                            0.0
+                        };
+                        (c, shift)
                     } else {
-                        w
+                        (w, 0.0)
                     };
-                    let pivot1 = Vec2::new(anchor.x - v.x * (nh * 0.5), anchor.y - v.y * (nh * 0.5));
+                    let pivot1 = Vec2::new(
+                        anchor.x - v.x * (nh * 0.5) + u.x * ortho_shift,
+                        anchor.y - v.y * (nh * 0.5) + u.y * ortho_shift,
+                    );
                     Ok(ShapeGeometry::Rect {
                         x: pivot1.x - nw * 0.5,
                         y: pivot1.y - nh * 0.5,
@@ -2737,7 +2948,7 @@ pub fn move_wall_to_plane(
                         rotation: rot,
                     })
                 }
-                // East (1): West fixed
+                // East (1): West fixed; if locked, let free South or North compensate if only one is glued!
                 1 => {
                     let anchor = to_world(x, y + h * 0.5);
                     let nw = dot(sub(target_plane_pt, anchor), u);
@@ -2745,19 +2956,29 @@ pub fn move_wall_to_plane(
                         return Err(if locked { lock_err() } else { min_err() });
                     }
                     let nw = nw.max(MIN_DIM);
-                    let nh = if locked {
-                        if frozen_ortho_walls && (nw - w).abs() > 1e-5 {
+                    let (nh, ortho_shift) = if locked {
+                        if n_frozen && s_frozen && (nw - w).abs() > 1e-5 {
                             return Err(lock_err());
                         }
                         let c = target_area / nw;
                         if c < MIN_DIM - 1e-6 {
                             return Err(lock_err());
                         }
-                        c
+                        let shift = if n_frozen && !s_frozen {
+                            (c - h) * 0.5
+                        } else if s_frozen && !n_frozen {
+                            -(c - h) * 0.5
+                        } else {
+                            0.0
+                        };
+                        (c, shift)
                     } else {
-                        h
+                        (h, 0.0)
                     };
-                    let pivot1 = Vec2::new(anchor.x + u.x * (nw * 0.5), anchor.y + u.y * (nw * 0.5));
+                    let pivot1 = Vec2::new(
+                        anchor.x + u.x * (nw * 0.5) + v.x * ortho_shift,
+                        anchor.y + u.y * (nw * 0.5) + v.y * ortho_shift,
+                    );
                     Ok(ShapeGeometry::Rect {
                         x: pivot1.x - nw * 0.5,
                         y: pivot1.y - nh * 0.5,
@@ -2766,7 +2987,7 @@ pub fn move_wall_to_plane(
                         rotation: rot,
                     })
                 }
-                // South (2): North fixed
+                // South (2): North fixed; if locked, let free East or West compensate if only one is glued!
                 2 => {
                     let anchor = to_world(x + w * 0.5, y);
                     let nh = dot(sub(target_plane_pt, anchor), v);
@@ -2774,19 +2995,29 @@ pub fn move_wall_to_plane(
                         return Err(if locked { lock_err() } else { min_err() });
                     }
                     let nh = nh.max(MIN_DIM);
-                    let nw = if locked {
-                        if frozen_ortho_walls && (nh - h).abs() > 1e-5 {
+                    let (nw, ortho_shift) = if locked {
+                        if e_frozen && w_frozen && (nh - h).abs() > 1e-5 {
                             return Err(lock_err());
                         }
                         let c = target_area / nh;
                         if c < MIN_DIM - 1e-6 {
                             return Err(lock_err());
                         }
-                        c
+                        let shift = if w_frozen && !e_frozen {
+                            (c - w) * 0.5
+                        } else if e_frozen && !w_frozen {
+                            -(c - w) * 0.5
+                        } else {
+                            0.0
+                        };
+                        (c, shift)
                     } else {
-                        w
+                        (w, 0.0)
                     };
-                    let pivot1 = Vec2::new(anchor.x + v.x * (nh * 0.5), anchor.y + v.y * (nh * 0.5));
+                    let pivot1 = Vec2::new(
+                        anchor.x + v.x * (nh * 0.5) + u.x * ortho_shift,
+                        anchor.y + v.y * (nh * 0.5) + u.y * ortho_shift,
+                    );
                     Ok(ShapeGeometry::Rect {
                         x: pivot1.x - nw * 0.5,
                         y: pivot1.y - nh * 0.5,
@@ -2795,7 +3026,7 @@ pub fn move_wall_to_plane(
                         rotation: rot,
                     })
                 }
-                // West (3): East fixed
+                // West (3): East fixed; if locked, let free South or North compensate if only one is glued!
                 3 => {
                     let anchor = to_world(x + w, y + h * 0.5);
                     let nw = dot(sub(anchor, target_plane_pt), u);
@@ -2803,19 +3034,29 @@ pub fn move_wall_to_plane(
                         return Err(if locked { lock_err() } else { min_err() });
                     }
                     let nw = nw.max(MIN_DIM);
-                    let nh = if locked {
-                        if frozen_ortho_walls && (nw - w).abs() > 1e-5 {
+                    let (nh, ortho_shift) = if locked {
+                        if n_frozen && s_frozen && (nw - w).abs() > 1e-5 {
                             return Err(lock_err());
                         }
                         let c = target_area / nw;
                         if c < MIN_DIM - 1e-6 {
                             return Err(lock_err());
                         }
-                        c
+                        let shift = if n_frozen && !s_frozen {
+                            (c - h) * 0.5
+                        } else if s_frozen && !n_frozen {
+                            -(c - h) * 0.5
+                        } else {
+                            0.0
+                        };
+                        (c, shift)
                     } else {
-                        h
+                        (h, 0.0)
                     };
-                    let pivot1 = Vec2::new(anchor.x - u.x * (nw * 0.5), anchor.y - u.y * (nw * 0.5));
+                    let pivot1 = Vec2::new(
+                        anchor.x - u.x * (nw * 0.5) + v.x * ortho_shift,
+                        anchor.y - u.y * (nw * 0.5) + v.y * ortho_shift,
+                    );
                     Ok(ShapeGeometry::Rect {
                         x: pivot1.x - nw * 0.5,
                         y: pivot1.y - nh * 0.5,
@@ -2873,134 +3114,68 @@ pub fn move_wall_to_plane(
             };
 
             match edge_index {
-                // North wall (0): moves `no`, keeps South & InnerH fixed!
                 0 => {
                     let target_no = dot(sub(target_plane_pt, world_tl), v);
                     if target_no > my - MIN_DIM + 1e-6 {
                         return Err(if locked { lock_err() } else { min_err() });
                     }
-                    let next_no = target_no.min(my - MIN_DIM);
-                    if locked {
-                        if frozen_ortho_walls && (next_no - no).abs() > 1e-5 {
-                            return Err(lock_err());
-                        }
-                        let next_ea =
-                            we + (target_area - (mx - we) * (my - next_no)) / (so - my);
-                        if next_ea < mx + MIN_DIM - 1e-6 {
-                            return Err(lock_err());
-                        }
-                        ea = next_ea.max(mx + MIN_DIM);
-                    }
-                    no = next_no;
-                    Ok(build_l(we, mx, ea, no, my, so))
+                    no = target_no.min(my - MIN_DIM);
                 }
-                // Inner vertical notch wall (1): moves `mx`, keeps all 5 other walls fixed!
                 1 => {
                     let target_mx = dot(sub(target_plane_pt, world_tl), u);
                     if target_mx < we + MIN_DIM - 1e-6 || target_mx > ea - MIN_DIM + 1e-6 {
                         return Err(if locked { lock_err() } else { min_err() });
                     }
-                    let next_mx = target_mx.clamp(we + MIN_DIM, ea - MIN_DIM);
-                    if locked {
-                        if frozen_ortho_walls && (next_mx - mx).abs() > 1e-5 {
-                            return Err(lock_err());
-                        }
-                        let next_my =
-                            no + ((ea - we) * (so - no) - target_area) / (ea - next_mx);
-                        if next_my < no + MIN_DIM - 1e-6 || next_my > so - MIN_DIM + 1e-6 {
-                            return Err(lock_err());
-                        }
-                        my = next_my.clamp(no + MIN_DIM, so - MIN_DIM);
-                    }
-                    mx = next_mx;
-                    Ok(build_l(we, mx, ea, no, my, so))
+                    mx = target_mx.clamp(we + MIN_DIM, ea - MIN_DIM);
                 }
-                // Inner horizontal notch wall (2): moves `my`, keeps all 5 other walls fixed!
                 2 => {
                     let target_my = dot(sub(target_plane_pt, world_tl), v);
                     if target_my < no + MIN_DIM - 1e-6 || target_my > so - MIN_DIM + 1e-6 {
                         return Err(if locked { lock_err() } else { min_err() });
                     }
-                    let next_my = target_my.clamp(no + MIN_DIM, so - MIN_DIM);
-                    if locked {
-                        if frozen_ortho_walls && (next_my - my).abs() > 1e-5 {
-                            return Err(lock_err());
-                        }
-                        let next_mx = (target_area - ea * (so - next_my) + we * (so - no))
-                            / (next_my - no);
-                        if next_mx < we + MIN_DIM - 1e-6 || next_mx > ea - MIN_DIM + 1e-6 {
-                            return Err(lock_err());
-                        }
-                        mx = next_mx.clamp(we + MIN_DIM, ea - MIN_DIM);
-                    }
-                    my = next_my;
-                    Ok(build_l(we, mx, ea, no, my, so))
+                    my = target_my.clamp(no + MIN_DIM, so - MIN_DIM);
                 }
-                // East wall (3): moves `ea`, keeps West, InnerV, North, InnerH, South fixed!
                 3 => {
                     let target_ea = dot(sub(target_plane_pt, world_tl), u);
                     if target_ea < mx + MIN_DIM - 1e-6 {
                         return Err(if locked { lock_err() } else { min_err() });
                     }
-                    let next_ea = target_ea.max(mx + MIN_DIM);
-                    if locked {
-                        if frozen_ortho_walls && (next_ea - ea).abs() > 1e-5 {
-                            return Err(lock_err());
-                        }
-                        let next_so =
-                            my + (target_area - (mx - we) * (my - no)) / (next_ea - we);
-                        if next_so < my + MIN_DIM - 1e-6 {
-                            return Err(lock_err());
-                        }
-                        so = next_so.max(my + MIN_DIM);
-                    }
-                    ea = next_ea;
-                    Ok(build_l(we, mx, ea, no, my, so))
+                    ea = target_ea.max(mx + MIN_DIM);
                 }
-                // South wall (4): moves `so`, keeps North & InnerH strictly fixed!
                 4 => {
                     let target_so = dot(sub(target_plane_pt, world_tl), v);
                     if target_so < my + MIN_DIM - 1e-6 {
                         return Err(if locked { lock_err() } else { min_err() });
                     }
-                    let next_so = target_so.max(my + MIN_DIM);
-                    if locked {
-                        if frozen_ortho_walls && (next_so - so).abs() > 1e-5 {
-                            return Err(lock_err());
-                        }
-                        let next_ea =
-                            we + (target_area - (mx - we) * (my - no)) / (next_so - my);
-                        if next_ea < mx + MIN_DIM - 1e-6 {
-                            return Err(lock_err());
-                        }
-                        ea = next_ea.max(mx + MIN_DIM);
-                    }
-                    so = next_so;
-                    Ok(build_l(we, mx, ea, no, my, so))
+                    so = target_so.max(my + MIN_DIM);
                 }
-                // West wall (5): moves `we`, keeps East & InnerV strictly fixed!
                 5 => {
                     let target_we = dot(sub(target_plane_pt, world_tl), u);
                     if target_we > mx - MIN_DIM + 1e-6 {
                         return Err(if locked { lock_err() } else { min_err() });
                     }
-                    let next_we = target_we.min(mx - MIN_DIM);
-                    if locked {
-                        if frozen_ortho_walls && (next_we - we).abs() > 1e-5 {
-                            return Err(lock_err());
-                        }
-                        let next_so =
-                            my + (target_area - (mx - next_we) * (my - no)) / (ea - next_we);
-                        if next_so < my + MIN_DIM - 1e-6 {
-                            return Err(lock_err());
-                        }
-                        so = next_so.max(my + MIN_DIM);
-                    }
-                    we = next_we;
-                    Ok(build_l(we, mx, ea, no, my, so))
+                    we = target_we.min(mx - MIN_DIM);
                 }
-                _ => Err("Invalid L-room wall index".into()),
+                _ => return Err("Invalid L-room wall index".into()),
             }
+            if locked {
+                match solve_l_compensator(
+                    edge_index,
+                    None,
+                    &mut we,
+                    &mut mx,
+                    &mut ea,
+                    &mut no,
+                    &mut my,
+                    &mut so,
+                    target_area,
+                    frozen_edges,
+                ) {
+                    Ok(None) => {}
+                    _ => return Err(lock_err()),
+                }
+            }
+            Ok(build_l(we, mx, ea, no, my, so))
         }
         ShapeGeometry::Tri { v } => {
             if edge_index >= 3 {
@@ -3027,23 +3202,76 @@ pub fn move_wall_to_plane(
                 return Err(if locked { lock_err() } else { min_err() });
             }
             let delta = h1 - h0;
-            let mut a1 = Vec2::new(a.x + n.x * delta, a.y + n.y * delta);
-            let mut b1 = Vec2::new(b.x + n.x * delta, b.y + n.y * delta);
-            if locked {
-                if frozen_ortho_walls && delta.abs() > 1e-5 {
-                    return Err(lock_err());
+            let line_p = Vec2::new(a.x + n.x * delta, a.y + n.y * delta);
+
+            // Slide endpoints along adjacent triangle legs when non-parallel so adjoining glued
+            // walls stay strictly collinear (matches `ShapeGeometry::Poly`).
+            let slide_endpoint = |other: Vec2, cur: Vec2| -> Vec2 {
+                let adj = sub(cur, other);
+                let alen = adj.x.hypot(adj.y);
+                if alen <= 1e-6 {
+                    return Vec2::new(cur.x + n.x * delta, cur.y + n.y * delta);
                 }
-                let len1 = 2.0 * target_area / h1;
-                if len1 < MIN_DIM - 1e-6 {
-                    return Err(lock_err());
+                let adir = Vec2::new(adj.x / alen, adj.y / alen);
+                let cross = adir.x * e_dir.y - adir.y * e_dir.x;
+                if cross.abs() > 0.15 {
+                    let dx = line_p.x - other.x;
+                    let dy = line_p.y - other.y;
+                    let t = (dx * e_dir.y - dy * e_dir.x) / cross;
+                    Vec2::new(other.x + adir.x * t, other.y + adir.y * t)
+                } else {
+                    Vec2::new(cur.x + n.x * delta, cur.y + n.y * delta)
                 }
-                let mid = Vec2::new((a1.x + b1.x) * 0.5, (a1.y + b1.y) * 0.5);
-                a1 = Vec2::new(mid.x - e_dir.x * (len1 * 0.5), mid.y - e_dir.y * (len1 * 0.5));
-                b1 = Vec2::new(mid.x + e_dir.x * (len1 * 0.5), mid.y + e_dir.y * (len1 * 0.5));
-            }
+            };
+
+            let a1 = slide_endpoint(c, a);
+            let b1 = slide_endpoint(c, b);
             let mut nv = *v;
             nv[i] = a1;
             nv[j] = b1;
+            if locked {
+                let mut fixed_mask = [false; 3];
+                fixed_mask[i] = true;
+                fixed_mask[j] = true;
+                let sol = solve_polygon_area_lock(
+                    v,
+                    &nv,
+                    &fixed_mask,
+                    vertex_locks,
+                    target_area,
+                    0.05,
+                );
+                if sol.exact && sol.pts.len() == 3 {
+                    nv = [sol.pts[0], sol.pts[1], sol.pts[2]];
+                } else {
+                    // Fallback when apex `k` cannot adjust (e.g. `k` is Fixed): if no other
+                    // non-parallel wall is glued and endpoints `i`/`j` are permitted to slide
+                    // along `e_dir`, adjust the pushed base length to preserve exact area!
+                    let can_slide_along_e = |idx: usize| -> bool {
+                        let lk = vertex_locks
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(VertexLock::Unlocked);
+                        match lk {
+                            VertexLock::Unlocked => true,
+                            VertexLock::Fixed => false,
+                            _ => lk
+                                .axis_unit()
+                                .is_some_and(|u| (u.x * e_dir.y - u.y * e_dir.x).abs() <= 1e-3),
+                        }
+                    };
+                    if frozen_ortho_walls || !can_slide_along_e(i) || !can_slide_along_e(j) {
+                        return Err(lock_err());
+                    }
+                    let len1 = 2.0 * target_area / h1;
+                    if len1 < MIN_DIM - 1e-6 {
+                        return Err(lock_err());
+                    }
+                    let mid = Vec2::new((a1.x + b1.x) * 0.5, (a1.y + b1.y) * 0.5);
+                    nv[i] = Vec2::new(mid.x - e_dir.x * (len1 * 0.5), mid.y - e_dir.y * (len1 * 0.5));
+                    nv[j] = Vec2::new(mid.x + e_dir.x * (len1 * 0.5), mid.y + e_dir.y * (len1 * 0.5));
+                }
+            }
             let cand = ShapeGeometry::Tri { v: nv };
             if !cand.is_valid() {
                 return Err(if locked { lock_err() } else { min_err() });
@@ -3092,6 +3320,24 @@ pub fn move_wall_to_plane(
             let mut next_pts = pts.clone();
             next_pts[i] = slide_endpoint(pts[prev], a);
             next_pts[j] = slide_endpoint(pts[next], b);
+            if locked {
+                let mut fixed_mask = vec![false; n];
+                fixed_mask[i] = true;
+                fixed_mask[j] = true;
+                let sol = solve_polygon_area_lock(
+                    pts,
+                    &next_pts,
+                    &fixed_mask,
+                    vertex_locks,
+                    target_area,
+                    MIN_POLY_AREA,
+                );
+                if sol.exact && sol.pts.len() == n {
+                    next_pts = sol.pts;
+                } else {
+                    return Err(lock_err());
+                }
+            }
             if !polygon_is_simple(&next_pts)
                 || polygon_area(&next_pts) < MIN_POLY_AREA
                 || next_pts[i].dist(next_pts[j]) < 0.05
@@ -3104,4 +3350,1160 @@ pub fn move_wall_to_plane(
         }
         ShapeGeometry::Circle { .. } => Err("Circles cannot be glued".into()),
     }
+}
+
+// =============================================================================
+// L-Room Multi-Glued Area-Lock Compensator
+// =============================================================================
+
+/// Pick an unfrozen compensating wall on a locked L-room (`0=N, 1=InnerV, 2=InnerH, 3=E, 4=S, 5=W`)
+/// after wall `driven_edge` moved. Respects `frozen_edges` bitmask so multi-glued L-rooms with any
+/// two unglued walls (e.g., East + West free while N, InnerV, InnerH, S are glued) resize smoothly!
+#[allow(clippy::too_many_arguments)]
+fn solve_l_compensator(
+    driven_edge: usize,
+    preferred_edge: Option<usize>,
+    we: &mut f64,
+    mx: &mut f64,
+    ea: &mut f64,
+    no: &mut f64,
+    my: &mut f64,
+    so: &mut f64,
+    target_area: f64,
+    frozen_edges: u8,
+) -> Result<Option<f64>, String> {
+    let area_of = |we: f64, mx: f64, ea: f64, no: f64, my: f64, so: f64| {
+        (ea - we) * (so - no) - (ea - mx) * (my - no)
+    };
+    let defaults: &[usize] = match driven_edge {
+        0 => &[3, 4, 5, 2, 1],    // N -> prefer E, S, W, InnerH, InnerV
+        1 => &[2, 3, 5, 0, 4],    // InnerV -> prefer InnerH, E, W, N, S
+        2 => &[1, 4, 0, 3, 5],    // InnerH -> prefer InnerV, S, N, E, W
+        3 => &[4, 5, 0, 2, 1],    // E -> prefer S, W, N, InnerH, InnerV
+        4 => &[3, 0, 5, 2, 1],    // S -> prefer E, N, W, InnerH, InnerV
+        5 => &[4, 3, 0, 2, 1],    // W -> prefer S, E, N, InnerH, InnerV
+        _ => &[3, 5, 4, 0, 2, 1], // None excluded -> try all 6 unfrozen walls
+    };
+    let mut order = Vec::with_capacity(6);
+    if let Some(p) = preferred_edge
+        && p != driven_edge
+    {
+        order.push(p);
+    }
+    for &c in defaults {
+        if c != driven_edge && !order.contains(&c) {
+            order.push(c);
+        }
+    }
+
+    let mut first_drifted: Option<(usize, f64, f64)> = None;
+    for cand in order {
+        if (frozen_edges & (1 << cand)) != 0 {
+            continue;
+        }
+        let (val, drift) = match cand {
+            0 => {
+                let raw = *my - (target_area - (*ea - *we) * (*so - *my)) / (*mx - *we);
+                let hi = *my - MIN_DIM;
+                if raw > hi {
+                    (hi, Some(area_of(*we, *mx, *ea, hi, *my, *so)))
+                } else {
+                    (raw, None)
+                }
+            }
+            1 => {
+                let raw = (target_area - *ea * (*so - *my) + *we * (*so - *no)) / (*my - *no);
+                let lo = *we + MIN_DIM;
+                let hi = *ea - MIN_DIM;
+                if raw < lo {
+                    (lo, Some(area_of(*we, lo, *ea, *no, *my, *so)))
+                } else if raw > hi {
+                    (hi, Some(area_of(*we, hi, *ea, *no, *my, *so)))
+                } else {
+                    (raw, None)
+                }
+            }
+            2 => {
+                let raw = *no + ((*ea - *we) * (*so - *no) - target_area) / (*ea - *mx);
+                let lo = *no + MIN_DIM;
+                let hi = *so - MIN_DIM;
+                if raw < lo {
+                    (lo, Some(area_of(*we, *mx, *ea, *no, lo, *so)))
+                } else if raw > hi {
+                    (hi, Some(area_of(*we, *mx, *ea, *no, hi, *so)))
+                } else {
+                    (raw, None)
+                }
+            }
+            3 => {
+                let raw = *we + (target_area - (*mx - *we) * (*my - *no)) / (*so - *my);
+                let lo = *mx + MIN_DIM;
+                if raw < lo {
+                    (lo, Some(area_of(*we, *mx, lo, *no, *my, *so)))
+                } else {
+                    (raw, None)
+                }
+            }
+            4 => {
+                let raw = *my + (target_area - (*mx - *we) * (*my - *no)) / (*ea - *we);
+                let lo = *my + MIN_DIM;
+                if raw < lo {
+                    (lo, Some(area_of(*we, *mx, *ea, *no, *my, lo)))
+                } else {
+                    (raw, None)
+                }
+            }
+            5 => {
+                let raw = *mx - (target_area - (*ea - *mx) * (*so - *my)) / (*so - *no);
+                let hi = *mx - MIN_DIM;
+                if raw > hi {
+                    (hi, Some(area_of(hi, *mx, *ea, *no, *my, *so)))
+                } else {
+                    (raw, None)
+                }
+            }
+            _ => continue,
+        };
+        if !val.is_finite() {
+            continue;
+        }
+        if drift.is_none() {
+            match cand {
+                0 => *no = val,
+                1 => *mx = val,
+                2 => *my = val,
+                3 => *ea = val,
+                4 => *so = val,
+                5 => *we = val,
+                _ => {}
+            }
+            return Ok(None);
+        }
+        if first_drifted.is_none()
+            && let Some(d) = drift
+        {
+            first_drifted = Some((cand, val, d));
+        }
+    }
+
+    if let Some((cand, val, d)) = first_drifted {
+        match cand {
+            0 => *no = val,
+            1 => *mx = val,
+            2 => *my = val,
+            3 => *ea = val,
+            4 => *so = val,
+            5 => *we = val,
+            _ => {}
+        }
+        Ok(Some(d))
+    } else {
+        Err("Locked area conflicts with glued walls".into())
+    }
+}
+
+// =============================================================================
+// Projected-Gradient Polygon Area-Lock Solver (`Polygon-Area-Lock-Derivation.md`)
+// =============================================================================
+
+/// Result of solving for exact polygon area preservation under per-vertex locks.
+#[derive(Debug, Clone)]
+pub struct PolygonAreaSolveResult {
+    pub pts: Vec<Vec2>,
+    pub exact: bool,
+    pub failure_reason: Option<String>,
+}
+
+/// Signed shoelace area `S(p) = 0.5 * sum(p_i × p_{i+1})`.
+pub fn signed_polygon_area(pts: &[Vec2]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        sum += a.x * b.y - a.y * b.x;
+    }
+    0.5 * sum
+}
+
+/// Exact projected-gradient polygon area-lock solver implementing Sections 1–7 of
+/// `Polygon-Area-Lock-Derivation.md` for both Free-Draw (`Poly`) and Triangle (`Tri`) rooms.
+///
+/// - `orig_pts`: pre-edit polygon vertices (determines preserved winding sign).
+/// - `proposed_pts`: polygon vertices after substituting any directly-dragged vertex `h`.
+/// - `fixed_mask`: indices that must receive zero solver displacement (`delta_k = 0`), e.g. dragged vertex.
+/// - `locks`: per-vertex `VertexLock` constraints (missing indices default to `Unlocked`).
+/// - `target_abs_area`: positive target footprint area in m².
+/// - `min_area`: minimum valid non-degenerate polygon area.
+pub fn solve_polygon_area_lock(
+    orig_pts: &[Vec2],
+    proposed_pts: &[Vec2],
+    fixed_mask: &[bool],
+    locks: &[VertexLock],
+    target_abs_area: f64,
+    min_area: f64,
+) -> PolygonAreaSolveResult {
+    let n = proposed_pts.len();
+    if n < 3 || orig_pts.len() != n || !target_abs_area.is_finite() || target_abs_area < min_area {
+        return PolygonAreaSolveResult {
+            pts: orig_pts.to_vec(),
+            exact: false,
+            failure_reason: Some("Invalid polygon or target area".into()),
+        };
+    }
+
+    let orig_signed = signed_polygon_area(orig_pts);
+    let winding_sign = if orig_signed >= 0.0 { 1.0 } else { -1.0 };
+    let s_star = winding_sign * target_abs_area;
+    let s_prop = signed_polygon_area(proposed_pts);
+    let e = s_star - s_prop;
+
+    let is_valid_solution = |cand: &[Vec2]| -> bool {
+        if cand.len() != n || !cand.iter().all(|p| p.is_finite()) {
+            return false;
+        }
+        // Verify dragged/fixed vertex positions and per-vertex lock compliance
+        for i in 0..n {
+            let dp = Vec2::new(cand[i].x - proposed_pts[i].x, cand[i].y - proposed_pts[i].y);
+            if fixed_mask.get(i).copied().unwrap_or(false) {
+                if dp.x.hypot(dp.y) > 1e-7 {
+                    return false;
+                }
+                continue;
+            }
+            let lock = locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
+            match lock {
+                VertexLock::Fixed => {
+                    if dp.x.hypot(dp.y) > 1e-7 {
+                        return false;
+                    }
+                }
+                VertexLock::Unlocked => {}
+                _ => {
+                    if let Some(u) = lock.axis_unit()
+                        && (dp.x * u.y - dp.y * u.x).abs() > 1e-5
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Recompute signed area from candidate coordinates, preserving original winding sign
+        let s_cand = signed_polygon_area(cand);
+        s_cand * winding_sign >= min_area
+            && (s_cand - s_star).abs() <= AREA_EPS * 5.0
+            && polygon_is_simple(cand)
+    };
+
+    // Section 7: Zero deficit — proposed polygon already achieves exact signed area!
+    if e.abs() <= AREA_EPS * 0.1 {
+        if is_valid_solution(proposed_pts) {
+            return PolygonAreaSolveResult {
+                pts: proposed_pts.to_vec(),
+                exact: true,
+                failure_reason: None,
+            };
+        }
+        return PolygonAreaSolveResult {
+            pts: orig_pts.to_vec(),
+            exact: false,
+            failure_reason: Some("Lines cannot overlap or cross".into()),
+        };
+    }
+
+    // Section 2 & 3: Area gradients at `proposed_pts` projected onto each vertex's lock subspace.
+    let mut d = vec![Vec2::ZERO; n];
+    let mut b = 0.0;
+    let mut any_movable = false;
+    for i in 0..n {
+        if fixed_mask.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let lock = locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
+        if lock != VertexLock::Fixed {
+            any_movable = true;
+        }
+        let prev = proposed_pts[(i + n - 1) % n];
+        let next = proposed_pts[(i + 1) % n];
+        let g = Vec2::new(0.5 * (next.y - prev.y), 0.5 * (prev.x - next.x));
+        let di = lock.project_gradient(g);
+        d[i] = di;
+        b += di.x * di.x + di.y * di.y;
+    }
+
+    if !any_movable {
+        return PolygonAreaSolveResult {
+            pts: orig_pts.to_vec(),
+            exact: false,
+            failure_reason: Some(
+                "All other vertices are fixed — unlock or axis-lock a vertex to preserve area"
+                    .into(),
+            ),
+        };
+    }
+
+    // Section 4 & 5: Simultaneous scalar quadratic `a * t^2 + b * t - e = 0` along minimum-norm `d`.
+    if b > 1e-12 {
+        let mut a = 0.0;
+        for i in 0..n {
+            let di = d[i];
+            let dj = d[(i + 1) % n];
+            a += di.x * dj.y - di.y * dj.x;
+        }
+        a *= 0.5;
+
+        let disc = b * b + 4.0 * a * e;
+        if disc >= 0.0 {
+            let denom = b + disc.sqrt();
+            if denom.abs() > 1e-14 {
+                let t = (2.0 * e) / denom;
+                let cand: Vec<Vec2> = (0..n)
+                    .map(|i| Vec2::new(proposed_pts[i].x + t * d[i].x, proposed_pts[i].y + t * d[i].y))
+                    .collect();
+                if is_valid_solution(&cand) {
+                    return PolygonAreaSolveResult {
+                        pts: cand,
+                        exact: true,
+                        failure_reason: None,
+                    };
+                }
+            }
+        }
+    }
+
+    // Section 7 Addendum (`Single-Vertex-Area-Fallback.md`):
+    // Try moving one eligible vertex at a time starting from the SAME proposed polygon `p`
+    // (discarding any rejected attempts). Sort candidates in stable descending order of
+    // `w = ||d_i||^2` (smallest displacement `|e| / ||d_i||` first; ties preserve vertex index)
+    // and return the first candidate that passes all geometry, area, winding, and lock checks!
+    let mut single_candidates: Vec<(usize, Vec2, f64)> = Vec::with_capacity(n);
+    for (i, &di) in d.iter().enumerate() {
+        if fixed_mask.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let lock = locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
+        if lock == VertexLock::Fixed {
+            continue;
+        }
+        let w = di.x * di.x + di.y * di.y;
+        if w.is_finite() && w > 1e-12 {
+            single_candidates.push((i, di, w));
+        }
+    }
+    single_candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+    for (i, di, w) in single_candidates {
+        let scale = e / w;
+        let mut q = proposed_pts.to_vec();
+        q[i] = Vec2::new(proposed_pts[i].x + scale * di.x, proposed_pts[i].y + scale * di.y);
+        if is_valid_solution(&q) {
+            return PolygonAreaSolveResult {
+                pts: q,
+                exact: true,
+                failure_reason: None,
+            };
+        }
+    }
+
+    // Section 7 fallback (Zero projected gradient `b == 0`):
+    // Try every adjacent pair `(i, j)` of movable vertices with non-parallel permitted directions
+    // `u, v` (`u × v != 0`), solving `alpha * beta = 2e / (u × v)` with equal-magnitude optimal
+    // displacements `|alpha| = |beta| = sqrt(|2e / (u × v)|)`.
+    let mut best_pair: Option<(f64, Vec<Vec2>)> = None;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        if fixed_mask.get(i).copied().unwrap_or(false)
+            || fixed_mask.get(j).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        let li = locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
+        let lj = locks.get(j).copied().unwrap_or(VertexLock::Unlocked);
+        if li == VertexLock::Fixed || lj == VertexLock::Fixed {
+            continue;
+        }
+        let (u, v) = match (li.axis_unit(), lj.axis_unit()) {
+            (Some(ui), Some(vj)) => (ui, vj),
+            (Some(ui), None) => (ui, Vec2::new(-ui.y, ui.x)),
+            (None, Some(vj)) => (Vec2::new(-vj.y, vj.x), vj),
+            (None, None) => (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)),
+        };
+        let cross = u.x * v.y - u.y * v.x;
+        if cross.abs() <= 1e-6 {
+            continue;
+        }
+        let prod = (2.0 * e) / cross;
+        let mag = prod.abs().sqrt();
+        let sign_b = if prod >= 0.0 { 1.0 } else { -1.0 };
+        for s in [1.0, -1.0] {
+            let alpha = s * mag;
+            let beta = s * sign_b * mag;
+            let mut cand = proposed_pts.to_vec();
+            cand[i] = Vec2::new(cand[i].x + alpha * u.x, cand[i].y + alpha * u.y);
+            cand[j] = Vec2::new(cand[j].x + beta * v.x, cand[j].y + beta * v.y);
+            let cost = alpha * alpha + beta * beta;
+            if is_valid_solution(&cand) && best_pair.as_ref().is_none_or(|(bc, _)| cost < *bc) {
+                best_pair = Some((cost, cand));
+            }
+        }
+    }
+    if let Some((_, cand)) = best_pair {
+        return PolygonAreaSolveResult {
+            pts: cand,
+            exact: true,
+            failure_reason: None,
+        };
+    }
+
+    let reason = if b <= 1e-12 {
+        "Current vertex locks cannot change polygon area — unlock or adjust a vertex lock"
+    } else {
+        "Cannot maintain locked area without overlapping edges"
+    };
+    PolygonAreaSolveResult {
+        pts: orig_pts.to_vec(),
+        exact: false,
+        failure_reason: Some(reason.into()),
+    }
+}
+
+/// Unified constrained vertex drag for `Tri` and `Poly`:
+/// - Supports `respect_vertex_lock` (`Shift` held mid-drag): snaps the dragged vertex onto its
+///   own `VertexLock` axis passing through its original pre-drag position (or pins `Fixed` to `orig_pt`).
+/// - When `locked == true` and vertex `i` is the ONLY movable vertex (all other vertices `Fixed`,
+///   or no other vertex has non-zero projected area gradient), glides smoothly along the exact
+///   iso-area line parallel to the chord connecting adjacent vertices `r_{i-1} -> r_{i+1}`,
+///   snapping cleanly along that rail!
+#[allow(clippy::too_many_arguments)]
+fn drag_polygon_vertex_constrained(
+    orig_pts: &[Vec2],
+    i: usize,
+    pointer: Vec2,
+    locked: bool,
+    target_area: f64,
+    min_area: f64,
+    snap: &mut dyn SnapProvider,
+    vertex_locks: &[VertexLock],
+    respect_vertex_lock: bool,
+    invalid_msg: &str,
+) -> Result<Vec<Vec2>, String> {
+    let n = orig_pts.len();
+    if n < 3 || i >= n {
+        return Err("Invalid vertex index".into());
+    }
+    let orig_pt = orig_pts[i];
+    let my_lock = vertex_locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
+
+    let project_on_axis = |origin: Vec2, u: Vec2, snap: &mut dyn SnapProvider| -> Vec2 {
+        let t = (pointer.x - origin.x) * u.x + (pointer.y - origin.y) * u.y;
+        let proj = Vec2::new(origin.x + t * u.x, origin.y + t * u.y);
+        snap.snap_on_line(proj, origin, u.x, u.y)
+    };
+
+    // 1. Unlocked area: freely drag vertex `i` (or respect `Shift` constraint through `orig_pt`).
+    if !locked {
+        let q = if respect_vertex_lock {
+            match my_lock {
+                VertexLock::Fixed => orig_pt,
+                VertexLock::Unlocked => snap.snap_point(pointer),
+                _ => {
+                    if let Some(u) = my_lock.axis_unit() {
+                        project_on_axis(orig_pt, u, snap)
+                    } else {
+                        snap.snap_point(pointer)
+                    }
+                }
+            }
+        } else {
+            snap.snap_point(pointer)
+        };
+        let mut proposed = orig_pts.to_vec();
+        proposed[i] = q;
+        if !polygon_is_simple(&proposed) || polygon_area(&proposed) < min_area {
+            return Err(invalid_msg.into());
+        }
+        return Ok(proposed);
+    }
+
+    // Helper: glide vertex `i` smoothly along its exact iso-area line parallel to chord `prev -> next`.
+    let try_iso_area_rail = |snap: &mut dyn SnapProvider| -> Result<Vec<Vec2>, String> {
+        let prev = orig_pts[(i + n - 1) % n];
+        let next = orig_pts[(i + 1) % n];
+        let e = Vec2::new(next.x - prev.x, next.y - prev.y);
+        let len2 = e.x * e.x + e.y * e.y;
+        if len2 <= 1e-12 {
+            return Err("Adjacent vertices coincide — cannot preserve locked area".into());
+        }
+        let e_len = len2.sqrt();
+        let e_unit = Vec2::new(e.x / e_len, e.y / e_len);
+        let g_i = Vec2::new(0.5 * e.y, -0.5 * e.x);
+        let g_norm2 = 0.25 * len2;
+        let s_orig = signed_polygon_area(orig_pts);
+        let winding_sign = if s_orig >= 0.0 { 1.0 } else { -1.0 };
+        let s_star = winding_sign * target_area;
+        let s_def = s_star - s_orig;
+        let rail_origin = Vec2::new(
+            orig_pt.x + (s_def / g_norm2) * g_i.x,
+            orig_pt.y + (s_def / g_norm2) * g_i.y,
+        );
+
+        let q = if respect_vertex_lock {
+            match my_lock {
+                VertexLock::Fixed => {
+                    if s_def.abs() <= AREA_EPS * 5.0 {
+                        return Ok(orig_pts.to_vec());
+                    }
+                    orig_pt
+                }
+                VertexLock::Unlocked => project_on_axis(rail_origin, e_unit, snap),
+                _ => {
+                    if let Some(u) = my_lock.axis_unit() {
+                        let cross_eu = (e_unit.x * u.y - e_unit.y * u.x).abs();
+                        if cross_eu <= 1e-3 {
+                            // Lock axis is parallel to the iso-area line!
+                            if s_def.abs() <= AREA_EPS * 5.0 {
+                                project_on_axis(orig_pt, u, snap)
+                            } else {
+                                orig_pt
+                            }
+                        } else {
+                            // Unique intersection of lock axis through `orig_pt` and iso-area line
+                            let g_dot_u = g_i.x * u.x + g_i.y * u.y;
+                            if g_dot_u.abs() > 1e-12 {
+                                let t_int = s_def / g_dot_u;
+                                Vec2::new(orig_pt.x + t_int * u.x, orig_pt.y + t_int * u.y)
+                            } else {
+                                orig_pt
+                            }
+                        }
+                    } else {
+                        project_on_axis(rail_origin, e_unit, snap)
+                    }
+                }
+            }
+        } else {
+            project_on_axis(rail_origin, e_unit, snap)
+        };
+
+        let mut cand = orig_pts.to_vec();
+        cand[i] = q;
+        if cand.iter().all(|p| p.is_finite())
+            && (signed_polygon_area(&cand) - s_star).abs() <= AREA_EPS * 5.0
+            && polygon_area(&cand) >= min_area
+            && polygon_is_simple(&cand)
+        {
+            Ok(cand)
+        } else {
+            Err(invalid_msg.into())
+        }
+    };
+
+    // 2. Area Lock ON and every OTHER vertex is `Fixed`:
+    //    Project directly onto the exact iso-area rail parallel to `prev -> next`!
+    let all_others_fixed = (0..n).filter(|&j| j != i).all(|j| {
+        vertex_locks.get(j).copied().unwrap_or(VertexLock::Unlocked) == VertexLock::Fixed
+    });
+    if all_others_fixed {
+        return try_iso_area_rail(snap);
+    }
+
+    // 3. Area Lock ON with at least one other non-fixed vertex:
+    let q = if respect_vertex_lock {
+        match my_lock {
+            VertexLock::Fixed => {
+                if (polygon_area(orig_pts) - target_area).abs() <= AREA_EPS * 5.0 {
+                    return Ok(orig_pts.to_vec());
+                }
+                orig_pt
+            }
+            VertexLock::Unlocked => snap.snap_point(pointer),
+            _ => {
+                if let Some(u) = my_lock.axis_unit() {
+                    project_on_axis(orig_pt, u, snap)
+                } else {
+                    snap.snap_point(pointer)
+                }
+            }
+        }
+    } else {
+        snap.snap_point(pointer)
+    };
+
+    let mut proposed = orig_pts.to_vec();
+    proposed[i] = q;
+    let mut fixed_mask = vec![false; n];
+    fixed_mask[i] = true;
+    let sol = solve_polygon_area_lock(
+        orig_pts,
+        &proposed,
+        &fixed_mask,
+        vertex_locks,
+        target_area,
+        min_area,
+    );
+    if sol.exact && sol.pts.len() == n {
+        return Ok(sol.pts);
+    }
+
+    // If no other vertex can contribute area change (e.g. only other non-fixed vertex is
+    // axis-locked parallel to its own chord), gracefully fall back to gliding vertex `i`
+    // along its exact iso-area rail instead of deadlocking!
+    if sol
+        .failure_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("cannot change polygon area"))
+        && let Ok(rail_pts) = try_iso_area_rail(snap)
+    {
+        return Ok(rail_pts);
+    }
+
+    Err(sol
+        .failure_reason
+        .unwrap_or_else(|| "Cannot maintain locked area".into()))
+}
+
+// =============================================================================
+// Glued L-Room & Rect Target-Area Solvers (Free-Wall First + Last-Resort Helper)
+// =============================================================================
+
+/// Adjust ONLY free (unglued) walls of an `L`-shaped room (`0=N, 1=InnerV, 2=InnerH, 3=E, 4=S, 5=W`)
+/// to reach `target_area` without moving any glued wall (`(frozen_edges & (1 << e)) != 0`) orthogonally.
+#[allow(clippy::too_many_arguments)]
+fn scale_l_free_walls_to_area(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    leg_w: f64,
+    leg_h: f64,
+    rot: f64,
+    target_area: f64,
+    frozen_edges: u8,
+) -> (ShapeGeometry, bool) {
+    let pivot0 = Vec2::new(x + w * 0.5, y + h * 0.5);
+    let (sin_r, cos_r) = rot.sin_cos();
+    let u = Vec2::new(cos_r, sin_r);
+    let v = Vec2::new(-sin_r, cos_r);
+    let world_tl = rotate_pt(Vec2::new(x, y), pivot0, rot);
+
+    let build_l = |walls: [f64; 6]| {
+        let [no, mx, my, ea, so, we] = walls;
+        let nw = ea - we;
+        let nh = so - no;
+        let n_leg_w = mx - we;
+        let n_leg_h = so - my;
+        let cx_l = (we + ea) * 0.5;
+        let cy_l = (no + so) * 0.5;
+        let pivot1 = Vec2::new(
+            world_tl.x + u.x * cx_l + v.x * cy_l,
+            world_tl.y + u.y * cx_l + v.y * cy_l,
+        );
+        ShapeGeometry::L {
+            x: pivot1.x - nw * 0.5,
+            y: pivot1.y - nh * 0.5,
+            w: nw,
+            h: nh,
+            leg_w: n_leg_w,
+            leg_h: n_leg_h,
+            rotation: rot,
+        }
+    };
+    let area_of = |walls: [f64; 6]| {
+        let [no, mx, my, ea, so, we] = walls;
+        (ea - we) * (so - no) - (ea - mx) * (my - no)
+    };
+
+    // walls = [0: no, 1: mx, 2: my, 3: ea, 4: so, 5: we]
+    let mut walls = [0.0, leg_w, h - leg_h, w, h, 0.0];
+    let mut clamped = [false; 6];
+    for (c, slot) in clamped.iter_mut().enumerate() {
+        if (frozen_edges & (1 << c)) != 0 {
+            *slot = true;
+        }
+    }
+
+    const PAIRS: [(usize, usize); 4] = [(5, 1), (1, 3), (0, 2), (2, 4)];
+
+    for _ in 0..10 {
+        let a0 = area_of(walls);
+        let deficit = target_area - a0;
+        if deficit.abs() <= AREA_EPS * 0.25 {
+            break;
+        }
+        let [no, mx, my, ea, so, we] = walls;
+        let raw_g = [
+            -(mx - we),  // 0: ∂A/∂no
+            my - no,     // 1: ∂A/∂mx
+            -(ea - mx),  // 2: ∂A/∂my
+            so - my,     // 3: ∂A/∂ea
+            ea - we,     // 4: ∂A/∂so
+            -(so - no),  // 5: ∂A/∂we
+        ];
+        let mut g = [0.0; 6];
+        let mut b_lin = 0.0;
+        for c in 0..6 {
+            if !clamped[c] {
+                g[c] = raw_g[c];
+                b_lin += g[c] * g[c];
+            }
+        }
+        if b_lin <= 1e-12 {
+            break;
+        }
+
+        // Exact quadratic coefficients of A(walls + t * g) = a*t^2 + b*t + a0
+        let mut wp = walls;
+        let mut wm = walls;
+        for c in 0..6 {
+            wp[c] += g[c];
+            wm[c] -= g[c];
+        }
+        let ap = area_of(wp);
+        let am = area_of(wm);
+        let b = 0.5 * (ap - am);
+        let a = 0.5 * (ap + am) - a0;
+
+        let sign_t = if deficit > 0.0 { 1.0 } else { -1.0 };
+        let disc = b * b + 4.0 * a * deficit;
+        let mut desired_abs_t = if disc >= 0.0 {
+            let denom = b + disc.sqrt();
+            if denom.abs() > 1e-14 {
+                ((2.0 * deficit) / denom).abs()
+            } else {
+                (deficit / b_lin).abs()
+            }
+        } else if a.abs() > 1e-12 {
+            // Move as far toward the parabola extremum as bounds allow
+            (-b / (2.0 * a)).abs()
+        } else {
+            (deficit / b_lin).abs()
+        };
+
+        // Check all 4 MIN_DIM separation bounds `(lo, hi)` -> `walls[hi] - walls[lo] >= MIN_DIM`
+        let mut hit_pair: Option<(usize, usize)> = None;
+        for &(lo, hi) in &PAIRS {
+            let rate = g[hi] - g[lo];
+            if sign_t * rate < -1e-12 {
+                let slack = (walls[hi] - walls[lo] - MIN_DIM).max(0.0);
+                let lim = slack / (sign_t * rate).abs();
+                if lim <= desired_abs_t + 1e-12 {
+                    desired_abs_t = lim;
+                    hit_pair = Some((lo, hi));
+                }
+            }
+        }
+
+        let t_step = sign_t * desired_abs_t;
+        for c in 0..6 {
+            walls[c] += t_step * g[c];
+        }
+
+        if let Some((lo, hi)) = hit_pair {
+            let hi_pushing = !clamped[hi] && sign_t * g[hi] < -1e-12;
+            let lo_pushing = !clamped[lo] && sign_t * g[lo] > 1e-12;
+            if hi_pushing {
+                clamped[hi] = true;
+            }
+            if lo_pushing {
+                clamped[lo] = true;
+            }
+            if !hi_pushing && !lo_pushing {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Safety exact pass: if quadratic stopped short (e.g. negative discriminant without hitting a bound),
+    // try exact single-wall compensation across any free wall!
+    if (area_of(walls) - target_area).abs() > AREA_EPS {
+        let [mut no, mut mx, mut my, mut ea, mut so, mut we] = walls;
+        if let Ok(None) = solve_l_compensator(
+            6, // no driven edge excluded; frozen_edges excludes all glued walls
+            None,
+            &mut we,
+            &mut mx,
+            &mut ea,
+            &mut no,
+            &mut my,
+            &mut so,
+            target_area,
+            frozen_edges,
+        ) {
+            walls = [no, mx, my, ea, so, we];
+        }
+    }
+
+    let ng = build_l(walls);
+    let exact = ng.is_valid() && (ng.area() - target_area).abs() <= AREA_EPS;
+    if ng.is_valid() {
+        (ng, exact)
+    } else {
+        (
+            ShapeGeometry::L {
+                x,
+                y,
+                w,
+                h,
+                leg_w,
+                leg_h,
+                rotation: rot,
+            },
+            false,
+        )
+    }
+}
+
+/// Adjust ONLY free (unglued) walls of a `Rect` (`0=N, 1=E, 2=S, 3=W`) to reach `target_area`
+/// without moving any glued wall orthogonally.
+fn scale_rect_free_walls_to_area(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    rot: f64,
+    target_area: f64,
+    frozen_edges: u8,
+) -> (ShapeGeometry, bool) {
+    let pivot0 = Vec2::new(x + w * 0.5, y + h * 0.5);
+    let (sin_r, cos_r) = rot.sin_cos();
+    let u = Vec2::new(cos_r, sin_r);
+    let v = Vec2::new(-sin_r, cos_r);
+    let world_tl = rotate_pt(Vec2::new(x, y), pivot0, rot);
+
+    let build_rect = |walls: [f64; 4]| {
+        let [no, ea, so, we] = walls;
+        let nw = ea - we;
+        let nh = so - no;
+        let cx_l = (we + ea) * 0.5;
+        let cy_l = (no + so) * 0.5;
+        let pivot1 = Vec2::new(
+            world_tl.x + u.x * cx_l + v.x * cy_l,
+            world_tl.y + u.y * cx_l + v.y * cy_l,
+        );
+        ShapeGeometry::Rect {
+            x: pivot1.x - nw * 0.5,
+            y: pivot1.y - nh * 0.5,
+            w: nw,
+            h: nh,
+            rotation: rot,
+        }
+    };
+    let area_of = |walls: [f64; 4]| (walls[1] - walls[3]) * (walls[2] - walls[0]);
+
+    // walls = [0: no, 1: ea, 2: so, 3: we]
+    let mut walls = [0.0, w, h, 0.0];
+    let mut clamped = [false; 4];
+    for (c, slot) in clamped.iter_mut().enumerate() {
+        if (frozen_edges & (1 << c)) != 0 {
+            *slot = true;
+        }
+    }
+    const PAIRS: [(usize, usize); 2] = [(3, 1), (0, 2)];
+
+    for _ in 0..6 {
+        let a0 = area_of(walls);
+        let deficit = target_area - a0;
+        if deficit.abs() <= AREA_EPS * 0.25 {
+            break;
+        }
+        let [no, ea, so, we] = walls;
+        let raw_g = [-(ea - we), so - no, ea - we, -(so - no)];
+        let mut g = [0.0; 4];
+        let mut b_lin = 0.0;
+        for c in 0..4 {
+            if !clamped[c] {
+                g[c] = raw_g[c];
+                b_lin += g[c] * g[c];
+            }
+        }
+        if b_lin <= 1e-12 {
+            break;
+        }
+
+        let mut wp = walls;
+        let mut wm = walls;
+        for c in 0..4 {
+            wp[c] += g[c];
+            wm[c] -= g[c];
+        }
+        let ap = area_of(wp);
+        let am = area_of(wm);
+        let b = 0.5 * (ap - am);
+        let a = 0.5 * (ap + am) - a0;
+        let sign_t = if deficit > 0.0 { 1.0 } else { -1.0 };
+        let disc = b * b + 4.0 * a * deficit;
+        let mut desired_abs_t = if disc >= 0.0 {
+            let denom = b + disc.sqrt();
+            if denom.abs() > 1e-14 {
+                ((2.0 * deficit) / denom).abs()
+            } else {
+                (deficit / b_lin).abs()
+            }
+        } else if a.abs() > 1e-12 {
+            (-b / (2.0 * a)).abs()
+        } else {
+            (deficit / b_lin).abs()
+        };
+
+        let mut hit_pair: Option<(usize, usize)> = None;
+        for &(lo, hi) in &PAIRS {
+            let rate = g[hi] - g[lo];
+            if sign_t * rate < -1e-12 {
+                let slack = (walls[hi] - walls[lo] - MIN_DIM).max(0.0);
+                let lim = slack / (sign_t * rate).abs();
+                if lim <= desired_abs_t + 1e-12 {
+                    desired_abs_t = lim;
+                    hit_pair = Some((lo, hi));
+                }
+            }
+        }
+
+        let t_step = sign_t * desired_abs_t;
+        for c in 0..4 {
+            walls[c] += t_step * g[c];
+        }
+
+        if let Some((lo, hi)) = hit_pair {
+            let hi_pushing = !clamped[hi] && sign_t * g[hi] < -1e-12;
+            let lo_pushing = !clamped[lo] && sign_t * g[lo] > 1e-12;
+            if hi_pushing {
+                clamped[hi] = true;
+            }
+            if lo_pushing {
+                clamped[lo] = true;
+            }
+            if !hi_pushing && !lo_pushing {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    let ng = build_rect(walls);
+    let exact = ng.is_valid() && (ng.area() - target_area).abs() <= AREA_EPS;
+    if ng.is_valid() {
+        (ng, exact)
+    } else {
+        (
+            ShapeGeometry::Rect {
+                x,
+                y,
+                w,
+                h,
+                rotation: rot,
+            },
+            false,
+        )
+    }
+}
+
+/// Last-resort helper for `set_area_target`: move ONLY wall `edge_index` orthogonally on a `Rect`
+/// or `L` to hit exact `target_area`. Returns `Some((new_geom, new_wall_midpoint, abs_ortho_shift))`.
+pub fn solve_single_wall_to_area(
+    geom: &ShapeGeometry,
+    edge_index: usize,
+    target_area: f64,
+) -> Option<(ShapeGeometry, Vec2, f64)> {
+    if !target_area.is_finite() || target_area <= 0.0 {
+        return None;
+    }
+    let old_edge = geom.wall_edge(edge_index)?;
+    let (new_geom, exact) = match geom {
+        ShapeGeometry::Rect {
+            x,
+            y,
+            w,
+            h,
+            rotation,
+        } if edge_index < 4 => {
+            let freeze_others = 0b1111u8 & !(1u8 << edge_index);
+            scale_rect_free_walls_to_area(*x, *y, *w, *h, *rotation, target_area, freeze_others)
+        }
+        ShapeGeometry::L {
+            x,
+            y,
+            w,
+            h,
+            leg_w,
+            leg_h,
+            rotation,
+        } if edge_index < 6 => {
+            let freeze_others = 0b11_1111u8 & !(1u8 << edge_index);
+            scale_l_free_walls_to_area(
+                *x,
+                *y,
+                *w,
+                *h,
+                *leg_w,
+                *leg_h,
+                *rotation,
+                target_area,
+                freeze_others,
+            )
+        }
+        _ => return None,
+    };
+    if !exact || !new_geom.is_valid() {
+        return None;
+    }
+    let new_edge = new_geom.wall_edge(edge_index)?;
+    let new_mid = Vec2::new(
+        (new_edge.0.x + new_edge.1.x) * 0.5,
+        (new_edge.0.y + new_edge.1.y) * 0.5,
+    );
+    let old_len = old_edge.0.dist(old_edge.1);
+    if old_len <= 1e-9 {
+        return None;
+    }
+    let nx = -(old_edge.1.y - old_edge.0.y) / old_len;
+    let ny = (old_edge.1.x - old_edge.0.x) / old_len;
+    let disp = ((new_mid.x - old_edge.0.x) * nx + (new_mid.y - old_edge.0.y) * ny).abs();
+    Some((new_geom, new_mid, disp))
+}
+
+/// Last-resort Pass 2 helper for glued `Poly` and `Tri` rooms during `set_area_target`:
+/// Moves ONLY wall `edge_index = (i -> j)` orthogonally to hit exact `target_area`.
+/// - **Hard invariant:** Any MANUALLY locked endpoint (`vertex_locks_manual[vi] == true`) whose
+///   lock forbids moving off the edge plane (`Fixed`, or an axis parallel to the edge) 100% stays
+///   locked (`return None`).
+/// - Automatically-set locks (`vertex_locks_manual[vi] == false`) may be overwritten to slide
+///   endpoints along their adjacent edges and push the wall cleanly!
+pub fn solve_poly_or_tri_single_wall_to_area(
+    geom: &ShapeGeometry,
+    edge_index: usize,
+    target_area: f64,
+    vertex_locks: &[VertexLock],
+    vertex_locks_manual: &[bool],
+) -> Option<(ShapeGeometry, Vec2, f64)> {
+    if !target_area.is_finite() || target_area <= 0.0 {
+        return None;
+    }
+    let (pts, min_area, is_tri) = match geom {
+        ShapeGeometry::Poly { pts } => (pts.clone(), MIN_POLY_AREA, false),
+        ShapeGeometry::Tri { v } => (v.to_vec(), 0.05, true),
+        _ => return None,
+    };
+    let n = pts.len();
+    if n < 3 || edge_index >= n || target_area < min_area {
+        return None;
+    }
+    let i = edge_index;
+    let j = (i + 1) % n;
+    let prev = (i + n - 1) % n;
+    let next = (j + 1) % n;
+    let a = pts[i];
+    let b = pts[j];
+    let elen = a.dist(b);
+    if elen <= 1e-6 {
+        return None;
+    }
+    let e_dir = Vec2::new((b.x - a.x) / elen, (b.y - a.y) / elen);
+    let n_vec = Vec2::new(-e_dir.y, e_dir.x);
+
+    // Compute per-unit-normal-shift motion vector for endpoint `vi` (neighbor `adj_other`).
+    let endpoint_rate = |vi: usize, adj_other: Vec2| -> Option<Vec2> {
+        let is_manual = vertex_locks_manual.get(vi).copied().unwrap_or(false);
+        if is_manual {
+            let lock = vertex_locks.get(vi).copied().unwrap_or(VertexLock::Unlocked);
+            match lock {
+                VertexLock::Fixed => return None,
+                VertexLock::Unlocked => {}
+                _ => {
+                    let u = lock.axis_unit()?;
+                    let denom = u.x * n_vec.x + u.y * n_vec.y;
+                    if denom.abs() <= 0.15 {
+                        // Manual axis lock is parallel to the glued wall -> cannot move off plane!
+                        return None;
+                    }
+                    return Some(Vec2::new(u.x / denom, u.y / denom));
+                }
+            }
+        }
+        // Auto lock or manual Unlocked: slide cleanly along adjacent edge when non-parallel!
+        let cur = pts[vi];
+        let adj = Vec2::new(cur.x - adj_other.x, cur.y - adj_other.y);
+        let alen = adj.x.hypot(adj.y);
+        if alen > 1e-6 {
+            let adir = Vec2::new(adj.x / alen, adj.y / alen);
+            let denom = adir.x * n_vec.x + adir.y * n_vec.y;
+            if denom.abs() > 0.15 {
+                return Some(Vec2::new(adir.x / denom, adir.y / denom));
+            }
+        }
+        Some(n_vec)
+    };
+
+    let rate_i = endpoint_rate(i, pts[prev])?;
+    let rate_j = endpoint_rate(j, pts[next])?;
+
+    let eval_pts = |delta: f64| -> Vec<Vec2> {
+        let mut p = pts.clone();
+        p[i] = Vec2::new(pts[i].x + rate_i.x * delta, pts[i].y + rate_i.y * delta);
+        p[j] = Vec2::new(pts[j].x + rate_j.x * delta, pts[j].y + rate_j.y * delta);
+        p
+    };
+
+    let s0 = signed_polygon_area(&pts);
+    let winding_sign = if s0 >= 0.0 { 1.0 } else { -1.0 };
+    let s_star = winding_sign * target_area;
+    let deficit = s_star - s0;
+
+    let sp = signed_polygon_area(&eval_pts(1.0));
+    let sm = signed_polygon_area(&eval_pts(-1.0));
+    let b_coef = 0.5 * (sp - sm);
+    let a_coef = 0.5 * (sp + sm) - s0;
+
+    let mut roots: Vec<f64> = Vec::with_capacity(2);
+    if a_coef.abs() <= 1e-12 {
+        if b_coef.abs() > 1e-12 {
+            roots.push(deficit / b_coef);
+        }
+    } else {
+        let disc = b_coef * b_coef + 4.0 * a_coef * deficit;
+        if disc >= 0.0 {
+            let sq = disc.sqrt();
+            roots.push((-b_coef + sq) / (2.0 * a_coef));
+            roots.push((-b_coef - sq) / (2.0 * a_coef));
+        }
+    }
+    roots.sort_by(|x, y| x.abs().total_cmp(&y.abs()));
+
+    for delta in roots {
+        if !delta.is_finite() {
+            continue;
+        }
+        let cand = eval_pts(delta);
+        if !cand.iter().all(|p| p.is_finite()) {
+            continue;
+        }
+        let sc = signed_polygon_area(&cand);
+        if sc * winding_sign < min_area || (sc - s_star).abs() > AREA_EPS * 5.0 {
+            continue;
+        }
+        if !polygon_is_simple(&cand)
+            || cand[i].dist(cand[j]) < 0.05
+            || cand[i].dist(cand[prev]) < 0.05
+            || cand[j].dist(cand[next]) < 0.05
+        {
+            continue;
+        }
+        let next_geom = if is_tri {
+            ShapeGeometry::Tri {
+                v: [cand[0], cand[1], cand[2]],
+            }
+        } else {
+            ShapeGeometry::Poly { pts: cand.clone() }
+        };
+        if !next_geom.is_valid() {
+            continue;
+        }
+        let mid = Vec2::new((cand[i].x + cand[j].x) * 0.5, (cand[i].y + cand[j].y) * 0.5);
+        return Some((next_geom, mid, delta.abs()));
+    }
+    None
 }

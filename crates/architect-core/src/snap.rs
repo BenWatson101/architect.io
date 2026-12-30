@@ -6,8 +6,10 @@
 //! rotates and following sloped edges on triangles and free-draw rooms.
 //! Tolerance is fixed in screen pixels (~8 px) converted to world meters by zoom.
 
-use crate::geometry::{point_in_rect, segment_intersects_rect, Axis, SnapProvider};
-use crate::model::{BBox, Project, ShapeGeometry, Vec2};
+use crate::geometry::{
+    point_in_rect, rotate_pt, segment_intersects_rect, snap_angle_45, Axis, SnapProvider,
+};
+use crate::model::{BBox, Project, ShapeGeometry, SnapOptions, Vec2};
 
 pub const SNAP_TOLERANCE_PX: f64 = 8.0;
 pub const MIN_GRID_CELL_PX: f64 = 14.0;
@@ -23,12 +25,18 @@ pub enum SnapKind {
     Vertex,
     Midpoint,
     Center,
+    /// Crossing or T-junction intersection of two non-parallel edges or extension lines (`×`).
+    Intersection,
     /// Direct snap onto a finite straight geometry edge segment.
     Edge,
     AlignX,
     AlignY,
     /// Extension snapping line shot out from a sloped or rotated straight edge.
     AlignLine,
+    /// Perpendicular (`⊥`) snap onto or orthogonal to a visible reference edge.
+    Perpendicular,
+    /// Parallel (`//`) snap tracking parallel to a visible reference edge.
+    Parallel,
     Grid,
 }
 
@@ -38,8 +46,11 @@ impl SnapKind {
             SnapKind::Vertex => "Vertex",
             SnapKind::Midpoint => "Midpoint",
             SnapKind::Center => "Center",
+            SnapKind::Intersection => "Intersect",
             SnapKind::Edge => "Edge",
             SnapKind::AlignX | SnapKind::AlignY | SnapKind::AlignLine => "Align",
+            SnapKind::Perpendicular => "Perp",
+            SnapKind::Parallel => "Parallel",
             SnapKind::Grid => "Grid",
         }
     }
@@ -57,6 +68,8 @@ pub struct SnapHit {
     pub point: Vec2,
     pub kind: SnapKind,
     pub guides: Vec<SnapGuide>,
+    /// Reference edge `(a, b)` highlighted on the canvas when snapping `Perpendicular` or `Parallel`.
+    pub highlight_edge: Option<(Vec2, Vec2)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -175,12 +188,18 @@ pub fn effective_grid_step(base_step_m: f64, zoom_px_per_m: f64) -> Option<f64> 
 
 pub struct SnapContext {
     enabled: bool,
+    options: SnapOptions,
     tol_world: f64,
     grid_step: Option<f64>,
     free_draw_shoot_lines: bool,
     visible_bounds: Option<BBox>,
     candidates: Vec<CandidatePoint>,
     edges: Vec<SnapEdge>,
+    /// Adjacent walls connected to `ref_anchors` (used strictly for 90° Perpendicular corner snaps).
+    adj_edges: Vec<SnapEdge>,
+    /// Origin/anchor point(s) for directional Perpendicular & Parallel snaps (last placed Free-Draw
+    /// vertex, or adjacent vertices `[prev, next]` during vertex dragging).
+    ref_anchors: Vec<Vec2>,
     hits: Vec<SnapHit>,
 }
 
@@ -194,7 +213,7 @@ impl SnapContext {
         base_grid_step_m: f64,
         zoom_px_per_m: f64,
     ) -> Self {
-        Self::build_with_viewport(
+        Self::build_full(
             project,
             floor_id,
             exclude_fp_ids,
@@ -204,6 +223,7 @@ impl SnapContext {
             zoom_px_per_m,
             FREE_DRAW_SHOOT_SNAP_LINES,
             None,
+            SnapOptions::all(),
         )
     }
 
@@ -218,7 +238,7 @@ impl SnapContext {
         zoom_px_per_m: f64,
         free_draw_shoot_lines: bool,
     ) -> Self {
-        Self::build_with_viewport(
+        Self::build_full(
             project,
             floor_id,
             exclude_fp_ids,
@@ -228,6 +248,7 @@ impl SnapContext {
             zoom_px_per_m,
             free_draw_shoot_lines,
             None,
+            SnapOptions::all(),
         )
     }
 
@@ -246,18 +267,51 @@ impl SnapContext {
         free_draw_shoot_lines: bool,
         visible_bounds: Option<BBox>,
     ) -> Self {
+        Self::build_full(
+            project,
+            floor_id,
+            exclude_fp_ids,
+            enabled,
+            grid_enabled,
+            base_grid_step_m,
+            zoom_px_per_m,
+            free_draw_shoot_lines,
+            visible_bounds,
+            SnapOptions::all(),
+        )
+    }
+
+    /// Full builder honoring individual AutoCAD-style `SnapOptions` toggles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_full(
+        project: &Project,
+        floor_id: &str,
+        exclude_fp_ids: &[String],
+        enabled: bool,
+        grid_enabled: bool,
+        base_grid_step_m: f64,
+        zoom_px_per_m: f64,
+        free_draw_shoot_lines: bool,
+        visible_bounds: Option<BBox>,
+        options: SnapOptions,
+    ) -> Self {
         let tol_world = if zoom_px_per_m > 1e-6 {
             SNAP_TOLERANCE_PX / zoom_px_per_m
         } else {
             0.25
         };
 
-        let grid_step = if enabled && grid_enabled {
+        let grid_step = if enabled && grid_enabled && options.grid {
             effective_grid_step(base_grid_step_m, zoom_px_per_m)
         } else {
             None
         };
 
+        let need_edges = options.edge
+            || options.extension
+            || options.perpendicular
+            || options.parallel
+            || options.intersection;
         let mut candidates = Vec::new();
         let mut edges = Vec::new();
         if enabled
@@ -276,15 +330,15 @@ impl SnapContext {
                 {
                     continue;
                 }
-                // Straight edges: Rect, Tri, L always shoot out infinite snapping lines;
-                // Free-Draw (`Poly`) respects `free_draw_shoot_lines` while always keeping
-                // finite edges snappable; Circle has no straight edges (out of scope).
-                if let Some(poly) = fp.geometry.outline_polygon() {
-                    let shoots_line = match fp.geometry {
-                        ShapeGeometry::Poly { .. } => free_draw_shoot_lines,
-                        ShapeGeometry::Circle { .. } => false,
-                        _ => true,
-                    };
+                if need_edges
+                    && let Some(poly) = fp.geometry.outline_polygon()
+                {
+                    let shoots_line = options.extension
+                        && match fp.geometry {
+                            ShapeGeometry::Poly { .. } => free_draw_shoot_lines,
+                            ShapeGeometry::Circle { .. } => false,
+                            _ => true,
+                        };
                     for i in 0..poly.len() {
                         let a = poly[i];
                         let b = poly[(i + 1) % poly.len()];
@@ -295,30 +349,66 @@ impl SnapContext {
                         }
                     }
                 }
-                for pt in fp.geometry.points() {
-                    if visible_bounds.is_none_or(|vis| point_in_rect(pt, vis)) {
+                if options.vertex {
+                    for pt in fp.geometry.points() {
+                        if visible_bounds.is_none_or(|vis| point_in_rect(pt, vis)) {
+                            candidates.push(CandidatePoint {
+                                pos: pt,
+                                kind: SnapKind::Vertex,
+                                priority: 0,
+                            });
+                        }
+                    }
+                }
+                if options.midpoint {
+                    for pt in fp.geometry.midpoints() {
+                        if visible_bounds.is_none_or(|vis| point_in_rect(pt, vis)) {
+                            candidates.push(CandidatePoint {
+                                pos: pt,
+                                kind: SnapKind::Midpoint,
+                                priority: 1,
+                            });
+                        }
+                    }
+                }
+                if options.center {
+                    let center = fp.geometry.center();
+                    if visible_bounds.is_none_or(|vis| point_in_rect(center, vis)) {
                         candidates.push(CandidatePoint {
-                            pos: pt,
-                            kind: SnapKind::Vertex,
-                            priority: 0,
+                            pos: center,
+                            kind: SnapKind::Center,
+                            priority: 2,
                         });
                     }
                 }
-                for pt in fp.geometry.midpoints() {
-                    if visible_bounds.is_none_or(|vis| point_in_rect(pt, vis)) {
-                        candidates.push(CandidatePoint {
-                            pos: pt,
-                            kind: SnapKind::Midpoint,
-                            priority: 1,
-                        });
+            }
+        }
+
+        // Precompute visible physical edge-edge intersections (crossings & T-junctions)
+        // when `options.intersection` is enabled!
+        if enabled && options.intersection && edges.len() >= 2 {
+            for i in 0..edges.len() {
+                let e1 = edges[i];
+                for &e2 in &edges[(i + 1)..] {
+                    let Some((pt, s1, s2)) = e1.intersect_line(e2) else {
+                        continue;
+                    };
+                    if s1 < -1e-4 || s1 > e1.len + 1e-4 || s2 < -1e-4 || s2 > e2.len + 1e-4 {
+                        continue;
                     }
-                }
-                let center = fp.geometry.center();
-                if visible_bounds.is_none_or(|vis| point_in_rect(center, vis)) {
+                    if visible_bounds.is_some_and(|vis| !point_in_rect(pt, vis)) {
+                        continue;
+                    }
+                    let on_e1_end = s1 <= 1e-3 || (e1.len - s1).abs() <= 1e-3;
+                    let on_e2_end = s2 <= 1e-3 || (e2.len - s2).abs() <= 1e-3;
+                    // True crossings & T-junctions get highest priority (0); shared corners get
+                    // priority 1 so Vertex wins at corners when both are enabled, yet Intersection
+                    // still catches corners when Vertex is toggled off!
+                    let prio = if on_e1_end && on_e2_end { 1 } else { 0 };
                     candidates.push(CandidatePoint {
-                        pos: center,
-                        kind: SnapKind::Center,
-                        priority: 2,
+                        pos: pt,
+                        kind: SnapKind::Intersection,
+                        priority: prio,
                     });
                 }
             }
@@ -326,12 +416,15 @@ impl SnapContext {
 
         Self {
             enabled,
+            options,
             tol_world,
             grid_step,
             free_draw_shoot_lines,
             visible_bounds,
             candidates,
             edges,
+            adj_edges: Vec::new(),
+            ref_anchors: Vec::new(),
             hits: Vec::new(),
         }
     }
@@ -340,10 +433,35 @@ impl SnapContext {
         std::mem::take(&mut self.hits)
     }
 
+    /// Set reference anchor point(s) used for Perpendicular (`⊥`) and Parallel (`//`) snapping
+    /// (e.g. last clicked vertex during Free-Draw, or `[prev, next]` during vertex dragging).
+    pub fn set_ref_anchors(&mut self, anchors: &[Vec2]) {
+        self.ref_anchors.clear();
+        self.ref_anchors.extend_from_slice(anchors);
+    }
+
+    /// Register edges adjacent to `ref_anchors` (e.g. the previous segment of a Free-Draw sketch
+    /// or adjacent edges of a polygon being edited) so Perpendicular (`⊥`) snaps cleanly form 90°
+    /// corners against them without snapping the cursor back onto the adjacent edge itself.
+    pub fn add_adjacent_ref_edges(&mut self, segs: &[(Vec2, Vec2)]) {
+        if !self.enabled || !self.options.perpendicular {
+            return;
+        }
+        for &(a, b) in segs {
+            if self
+                .visible_bounds
+                .is_none_or(|vis| segment_intersects_rect(a, b, vis))
+                && let Some(edge) = SnapEdge::new(a, b, false)
+            {
+                self.adj_edges.push(edge);
+            }
+        }
+    }
+
     /// Add extra vertex candidates (e.g. already-placed vertices of an in-progress Free-Draw
     /// sketch or non-dragged vertices of a polygon being edited) so users can snap to them too.
     pub fn add_extra_points(&mut self, pts: &[Vec2]) {
-        if !self.enabled {
+        if !self.enabled || !self.options.vertex {
             return;
         }
         for &pt in pts {
@@ -359,26 +477,61 @@ impl SnapContext {
 
     /// Add extra straight edges (e.g. already-placed segments of an in-progress Free-Draw sketch
     /// or non-adjacent edges of a Free-Draw room being edited), registering both their midpoints
-    /// and edge snap lines (respecting `free_draw_shoot_lines`).
+    /// and edge snap lines (respecting `free_draw_shoot_lines` and `options`).
     pub fn add_extra_edges(&mut self, segs: &[(Vec2, Vec2)]) {
         if !self.enabled {
             return;
         }
+        let need_edges = self.options.edge
+            || self.options.extension
+            || self.options.perpendicular
+            || self.options.parallel
+            || self.options.intersection;
+        let shoots = self.options.extension && self.free_draw_shoot_lines;
         for &(a, b) in segs {
             if self
                 .visible_bounds
                 .is_none_or(|vis| segment_intersects_rect(a, b, vis))
-                && let Some(edge) = SnapEdge::new(a, b, self.free_draw_shoot_lines)
+                && let Some(edge) = SnapEdge::new(a, b, shoots)
             {
-                let mid = Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
-                if self.visible_bounds.is_none_or(|vis| point_in_rect(mid, vis)) {
-                    self.candidates.push(CandidatePoint {
-                        pos: mid,
-                        kind: SnapKind::Midpoint,
-                        priority: 1,
-                    });
+                if self.options.midpoint {
+                    let mid = Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                    if self.visible_bounds.is_none_or(|vis| point_in_rect(mid, vis)) {
+                        self.candidates.push(CandidatePoint {
+                            pos: mid,
+                            kind: SnapKind::Midpoint,
+                            priority: 1,
+                        });
+                    }
                 }
-                self.edges.push(edge);
+                if self.options.intersection {
+                    for &other in &self.edges {
+                        let Some((pt, s1, s2)) = edge.intersect_line(other) else {
+                            continue;
+                        };
+                        if s1 < -1e-4
+                            || s1 > edge.len + 1e-4
+                            || s2 < -1e-4
+                            || s2 > other.len + 1e-4
+                        {
+                            continue;
+                        }
+                        if self.visible_bounds.is_some_and(|vis| !point_in_rect(pt, vis)) {
+                            continue;
+                        }
+                        let on_e1_end = s1 <= 1e-3 || (edge.len - s1).abs() <= 1e-3;
+                        let on_e2_end = s2 <= 1e-3 || (other.len - s2).abs() <= 1e-3;
+                        let prio = if on_e1_end && on_e2_end { 1 } else { 0 };
+                        self.candidates.push(CandidatePoint {
+                            pos: pt,
+                            kind: SnapKind::Intersection,
+                            priority: prio,
+                        });
+                    }
+                }
+                if need_edges {
+                    self.edges.push(edge);
+                }
             }
         }
     }
@@ -529,30 +682,41 @@ impl SnapContext {
                 point: cand.pos,
                 kind: cand.kind,
                 guides: Vec::new(),
+                highlight_edge: None,
             });
             return (sdx, sdy);
         }
 
         // 2. Edge-extension lines & finite geometry edge snapping (up to 2 non-parallel edges!).
         let mut best_e1: Option<(bool, f64, Vec2, SnapEdge, Vec2, f64)> = None; // (is_finite_edge, dist, kp, edge, proj, s)
-        for &kp in key_points {
-            for &edge in &self.edges {
-                let (proj, s, d) = if edge.shoots_line {
-                    edge.project_line(kp)
-                } else {
-                    edge.project_segment(kp)
-                };
-                if d <= self.tol_world {
-                    let on_seg = s >= -1e-4 && s <= edge.len + 1e-4;
-                    let is_finite_only = !edge.shoots_line;
-                    let better = match best_e1 {
-                        None => true,
-                        Some((b_fin, bd, _, _, _, _)) => {
-                            (on_seg && !b_fin && d + 1e-4 < bd) || d < bd
-                        }
+        if self.options.edge || self.options.extension {
+            for &kp in key_points {
+                for &edge in &self.edges {
+                    let (proj, s, d) = if edge.shoots_line {
+                        edge.project_line(kp)
+                    } else if self.options.edge {
+                        edge.project_segment(kp)
+                    } else {
+                        continue;
                     };
-                    if better {
-                        best_e1 = Some((is_finite_only, d, kp, edge, proj, s));
+                    if d <= self.tol_world {
+                        let on_seg = s >= -1e-4 && s <= edge.len + 1e-4;
+                        if !edge.shoots_line && !on_seg {
+                            continue;
+                        }
+                        if !self.options.edge && on_seg && !edge.shoots_line {
+                            continue;
+                        }
+                        let is_finite_only = !edge.shoots_line;
+                        let better = match best_e1 {
+                            None => true,
+                            Some((b_fin, bd, _, _, _, _)) => {
+                                (on_seg && !b_fin && d + 1e-4 < bd) || d < bd
+                            }
+                        };
+                        if better {
+                            best_e1 = Some((is_finite_only, d, kp, edge, proj, s));
+                        }
                     }
                 }
             }
@@ -575,8 +739,10 @@ impl SnapContext {
                     }
                     let (_, s2_test, d2) = if e2.shoots_line {
                         e2.project_line(kp2_shifted)
-                    } else {
+                    } else if self.options.edge {
                         e2.project_segment(kp2_shifted)
+                    } else {
+                        continue;
                     };
                     if d2 > self.tol_world {
                         continue;
@@ -635,6 +801,7 @@ impl SnapContext {
                     point: p1_fin,
                     kind: hit_kind,
                     guides,
+                    highlight_edge: None,
                 });
                 return (dx + ddx, dy + ddy);
             }
@@ -661,6 +828,7 @@ impl SnapContext {
                         point: p1_fin,
                         kind: SnapKind::Edge,
                         guides: Vec::new(),
+                        highlight_edge: None,
                     });
                 } else {
                     let kind = e1.align_kind();
@@ -672,6 +840,7 @@ impl SnapContext {
                             to: p1_fin,
                             kind,
                         }],
+                        highlight_edge: None,
                     });
                 }
             } else {
@@ -684,9 +853,138 @@ impl SnapContext {
                         to: p1_fin,
                         kind,
                     }],
+                    highlight_edge: None,
                 });
             }
             return (out_dx, out_dy);
+        }
+
+        // 2b. Perpendicular (`⊥`) & Parallel (`//`) snapping while dragging a room!
+        //     Highlights the exact reference edge `(edge.a, edge.b)` on the canvas.
+        if self.options.perpendicular && dx.hypot(dy) > 0.08 {
+            // Exact perpendicular foot-on-edge from any starting key point onto a visible wall
+            let mut best_foot: Option<(f64, Vec2, Vec2, SnapEdge)> = None;
+            for &kp in key_points {
+                let kp0 = Vec2::new(kp.x - dx, kp.y - dy);
+                for &edge in &self.edges {
+                    let (foot, s_foot, dist_from_start) = edge.project_line(kp0);
+                    if dist_from_start <= 0.10
+                        || s_foot < -self.tol_world
+                        || s_foot > edge.len + self.tol_world
+                    {
+                        continue;
+                    }
+                    let d = kp.dist(foot);
+                    if d <= self.tol_world && best_foot.is_none_or(|(bd, _, _, _)| d < bd) {
+                        best_foot = Some((d, kp0, foot, edge));
+                    }
+                }
+            }
+            if let Some((_, kp0, foot, edge)) = best_foot {
+                let out_dx = foot.x - kp0.x;
+                let out_dy = foot.y - kp0.y;
+                self.hits.push(SnapHit {
+                    point: foot,
+                    kind: SnapKind::Perpendicular,
+                    guides: vec![SnapGuide {
+                        from: kp0,
+                        to: foot,
+                        kind: SnapKind::Perpendicular,
+                    }],
+                    highlight_edge: Some((edge.a, edge.b)),
+                });
+                return (out_dx, out_dy);
+            }
+        }
+
+        if (self.options.parallel || self.options.perpendicular) && dx.hypot(dy) > 0.15 {
+            let c0 = bbox0.center();
+            let c_raw = Vec2::new(c0.x + dx, c0.y + dy);
+            // (perp_dist, edge_proximity, kind, edge, ray_dir, snapped_center)
+            let mut best_track: Option<(f64, f64, SnapKind, SnapEdge, Vec2, Vec2)> = None;
+            for &edge in &self.edges {
+                let (_, _, prox) = edge.project_segment(c_raw);
+                if self.options.parallel {
+                    let t = (c_raw.x - c0.x) * edge.dir.x + (c_raw.y - c0.y) * edge.dir.y;
+                    if t.abs() > 0.15 {
+                        let proj = Vec2::new(c0.x + edge.dir.x * t, c0.y + edge.dir.y * t);
+                        let d = c_raw.dist(proj);
+                        if d <= self.tol_world {
+                            let better = match best_track {
+                                None => true,
+                                Some((bd, bprox, _, _, _, _)) => {
+                                    d + 1e-3 < bd || ((d - bd).abs() <= 1e-3 && prox < bprox)
+                                }
+                            };
+                            if better {
+                                best_track = Some((d, prox, SnapKind::Parallel, edge, edge.dir, proj));
+                            }
+                        }
+                    }
+                }
+                if self.options.perpendicular {
+                    let n = Vec2::new(-edge.dir.y, edge.dir.x);
+                    let t = (c_raw.x - c0.x) * n.x + (c_raw.y - c0.y) * n.y;
+                    if t.abs() > 0.15 {
+                        let proj = Vec2::new(c0.x + n.x * t, c0.y + n.y * t);
+                        let d = c_raw.dist(proj);
+                        if d <= self.tol_world {
+                            let better = match best_track {
+                                None => true,
+                                Some((bd, bprox, _, _, _, _)) => {
+                                    d + 1e-3 < bd || ((d - bd).abs() <= 1e-3 && prox < bprox)
+                                }
+                            };
+                            if better {
+                                best_track = Some((d, prox, SnapKind::Perpendicular, edge, n, proj));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, _, kind, edge, ray_dir, proj_c)) = best_track {
+                let mut final_c = proj_c;
+                // Optionally align travel along the tracking ray to a crossing grid line!
+                if let Some(step) = self.grid_step {
+                    let mut best_g: Option<(f64, Vec2)> = None;
+                    if ray_dir.x.abs() > 1e-6 {
+                        let raw_bx = bbox0.x + (proj_c.x - c0.x);
+                        let gx = (raw_bx / step).round() * step;
+                        let dt = (gx - raw_bx) / ray_dir.x;
+                        let q = Vec2::new(proj_c.x + ray_dir.x * dt, proj_c.y + ray_dir.y * dt);
+                        let gd = q.dist(proj_c);
+                        if gd <= self.tol_world {
+                            best_g = Some((gd, q));
+                        }
+                    }
+                    if ray_dir.y.abs() > 1e-6 {
+                        let raw_by = bbox0.y + (proj_c.y - c0.y);
+                        let gy = (raw_by / step).round() * step;
+                        let dt = (gy - raw_by) / ray_dir.y;
+                        let q = Vec2::new(proj_c.x + ray_dir.x * dt, proj_c.y + ray_dir.y * dt);
+                        let gd = q.dist(proj_c);
+                        if gd <= self.tol_world && best_g.is_none_or(|(bd, _)| gd < bd) {
+                            best_g = Some((gd, q));
+                        }
+                    }
+                    if let Some((_, q)) = best_g {
+                        final_c = q;
+                    }
+                }
+                let out_dx = final_c.x - c0.x;
+                let out_dy = final_c.y - c0.y;
+                self.hits.push(SnapHit {
+                    point: final_c,
+                    kind,
+                    guides: vec![SnapGuide {
+                        from: c0,
+                        to: final_c,
+                        kind,
+                    }],
+                    highlight_edge: Some((edge.a, edge.b)),
+                });
+                return (out_dx, out_dy);
+            }
         }
 
         // 3. Grid fallback (preserves exact current grid snapping behavior!)
@@ -707,6 +1005,7 @@ impl SnapContext {
                 point: Vec2::new(bbox0.x + out_dx, bbox0.y + out_dy),
                 kind: SnapKind::Grid,
                 guides: Vec::new(),
+                highlight_edge: None,
             });
         }
 
@@ -743,44 +1042,86 @@ impl SnapProvider for SnapContext {
                 point: cand.pos,
                 kind: cand.kind,
                 guides: Vec::new(),
+                highlight_edge: None,
             });
             return cand.pos;
         }
 
-        // Collect all edges within tolerance of `p`:
-        // - Infinite extension line when `edge.shoots_line == true`
-        // - Finite edge segment `[a, b]` ALWAYS (so Free-Draw vertices still snap to another
-        //   Free-Draw room's edges even when `FREE_DRAW_SHOOT_SNAP_LINES == false`!).
+        // 1b. Exact Perpendicular foot-on-edge (`anchor -> foot ⊥ edge`) during Free-Draw / vertex drag!
+        if self.options.perpendicular && !self.ref_anchors.is_empty() {
+            let mut best_foot: Option<(f64, Vec2, Vec2, SnapEdge)> = None;
+            for &anchor in &self.ref_anchors {
+                for &edge in &self.edges {
+                    let (foot, s_foot, dist_a) = edge.project_line(anchor);
+                    if dist_a <= 0.05
+                        || s_foot < -self.tol_world
+                        || s_foot > edge.len + self.tol_world
+                    {
+                        continue;
+                    }
+                    let d = p.dist(foot);
+                    if d <= self.tol_world && best_foot.is_none_or(|(bd, _, _, _)| d < bd) {
+                        best_foot = Some((d, anchor, foot, edge));
+                    }
+                }
+            }
+            if let Some((_, anchor, foot, edge)) = best_foot {
+                self.hits.push(SnapHit {
+                    point: foot,
+                    kind: SnapKind::Perpendicular,
+                    guides: vec![SnapGuide {
+                        from: anchor,
+                        to: foot,
+                        kind: SnapKind::Perpendicular,
+                    }],
+                    highlight_edge: Some((edge.a, edge.b)),
+                });
+                return foot;
+            }
+        }
+
+        // Collect all edges within tolerance of `p` for finite `Edge` and infinite `Extension`.
         let mut active: Vec<(SnapEdge, Vec2, f64, f64, bool)> = Vec::new(); // (edge, proj, s, dist, on_segment)
-        for &edge in &self.edges {
-            let (seg_proj, seg_s, seg_d) = edge.project_segment(p);
-            if seg_d <= self.tol_world {
-                active.push((edge, seg_proj, seg_s, seg_d, true));
-            } else if edge.shoots_line {
-                let (line_proj, line_s, line_d) = edge.project_line(p);
-                if line_d <= self.tol_world {
-                    active.push((edge, line_proj, line_s, line_d, false));
+        if self.options.edge || self.options.extension {
+            for &edge in &self.edges {
+                if self.options.edge {
+                    let (seg_proj, seg_s, seg_d) = edge.project_segment(p);
+                    if seg_d <= self.tol_world {
+                        active.push((edge, seg_proj, seg_s, seg_d, true));
+                        continue;
+                    }
+                }
+                if edge.shoots_line {
+                    let (line_proj, line_s, line_d) = edge.project_line(p);
+                    if line_d <= self.tol_world {
+                        active.push((edge, line_proj, line_s, line_d, false));
+                    }
                 }
             }
         }
 
         // 2. Intersection of TWO non-parallel edge-extension lines / edge segments!
         let mut best_ix: Option<(f64, Vec2, SnapEdge, f64, SnapEdge, f64)> = None;
-        for i in 0..active.len() {
-            for j in (i + 1)..active.len() {
-                let e1 = active[i].0;
-                let e2 = active[j].0;
-                if let Some((ix, s1, s2)) = e1.intersect_line(e2) {
-                    if !e1.shoots_line && (s1 < -self.tol_world || s1 > e1.len + self.tol_world) {
-                        continue;
-                    }
-                    if !e2.shoots_line && (s2 < -self.tol_world || s2 > e2.len + self.tol_world) {
-                        continue;
-                    }
-                    let d = p.dist(ix);
-                    if d <= self.tol_world * 1.45 && best_ix.is_none_or(|(bd, _, _, _, _, _)| d < bd)
-                    {
-                        best_ix = Some((d, ix, e1, s1, e2, s2));
+        if self.options.intersection {
+            for i in 0..active.len() {
+                for j in (i + 1)..active.len() {
+                    let e1 = active[i].0;
+                    let e2 = active[j].0;
+                    if let Some((ix, s1, s2)) = e1.intersect_line(e2) {
+                        if !e1.shoots_line && (s1 < -self.tol_world || s1 > e1.len + self.tol_world)
+                        {
+                            continue;
+                        }
+                        if !e2.shoots_line && (s2 < -self.tol_world || s2 > e2.len + self.tol_world)
+                        {
+                            continue;
+                        }
+                        let d = p.dist(ix);
+                        if d <= self.tol_world * 1.45
+                            && best_ix.is_none_or(|(bd, _, _, _, _, _)| d < bd)
+                        {
+                            best_ix = Some((d, ix, e1, s1, e2, s2));
+                        }
                     }
                 }
             }
@@ -801,27 +1142,22 @@ impl SnapProvider for SnapContext {
                     kind: e2.align_kind(),
                 });
             }
-            let kind = if e1.shoots_line {
-                e1.align_kind()
-            } else if e2.shoots_line {
-                e2.align_kind()
-            } else {
-                SnapKind::Edge
-            };
             self.hits.push(SnapHit {
                 point: ix,
-                kind,
+                kind: SnapKind::Intersection,
                 guides,
+                highlight_edge: None,
             });
             return ix;
         }
 
         // 3. Direct finite edge-segment snap (closest point on any geometry wall segment)
-        if let Some((edge, proj, s, _, _)) = active
-            .iter()
-            .filter(|a| a.4)
-            .min_by(|a, b| a.3.total_cmp(&b.3))
-            .copied()
+        if self.options.edge
+            && let Some((edge, proj, s, _, _)) = active
+                .iter()
+                .filter(|a| a.4)
+                .min_by(|a, b| a.3.total_cmp(&b.3))
+                .copied()
         {
             let (final_pt, _) = self.snap_point_on_edge_to_grid(edge, proj, s);
             // Keep finite edge snap strictly within the segment bounds!
@@ -830,16 +1166,18 @@ impl SnapProvider for SnapContext {
                 point: clamped_pt,
                 kind: SnapKind::Edge,
                 guides: Vec::new(),
+                highlight_edge: None,
             });
             return clamped_pt;
         }
 
         // 4. Single edge-extension snapping line (vertical, horizontal, rotated, or sloped!)
-        if let Some((edge, proj, s, _, _)) = active
-            .iter()
-            .filter(|a| a.0.shoots_line)
-            .min_by(|a, b| a.3.total_cmp(&b.3))
-            .copied()
+        if self.options.extension
+            && let Some((edge, proj, s, _, _)) = active
+                .iter()
+                .filter(|a| a.0.shoots_line)
+                .min_by(|a, b| a.3.total_cmp(&b.3))
+                .copied()
         {
             let (final_pt, final_s) = self.snap_point_on_edge_to_grid(edge, proj, s);
             let kind = edge.align_kind();
@@ -851,8 +1189,129 @@ impl SnapProvider for SnapContext {
                     to: final_pt,
                     kind,
                 }],
+                highlight_edge: None,
             });
             return final_pt;
+        }
+
+        // 4b. Directional Perpendicular (`⊥`) & Parallel (`//`) snapping from `ref_anchors`
+        //     (Free-Draw sketching & Poly/Tri vertex dragging) highlighting the reference edge!
+        if (self.options.perpendicular || self.options.parallel) && !self.ref_anchors.is_empty() {
+            // (perp_dist, tie_score, kind, anchor, ref_edge, ray_dir, proj_pt)
+            let mut best_rel: Option<(f64, f64, SnapKind, Vec2, SnapEdge, Vec2, Vec2)> = None;
+            for &anchor in &self.ref_anchors {
+                for (is_adj, &edge) in self
+                    .adj_edges
+                    .iter()
+                    .map(|e| (true, e))
+                    .chain(self.edges.iter().map(|e| (false, e)))
+                {
+                    let (_, _, seg_prox) = edge.project_segment(p);
+                    let tie = if is_adj { 0.0 } else { seg_prox + 0.05 };
+
+                    if self.options.perpendicular {
+                        let n = Vec2::new(-edge.dir.y, edge.dir.x);
+                        let t = (p.x - anchor.x) * n.x + (p.y - anchor.y) * n.y;
+                        if t.abs() > 0.12 {
+                            let proj = Vec2::new(anchor.x + n.x * t, anchor.y + n.y * t);
+                            let d = p.dist(proj);
+                            if d <= self.tol_world {
+                                let better = match best_rel {
+                                    None => true,
+                                    Some((bd, btie, _, _, _, _, _)) => {
+                                        d + 1e-3 < bd || ((d - bd).abs() <= 1e-3 && tie < btie)
+                                    }
+                                };
+                                if better {
+                                    best_rel = Some((
+                                        d,
+                                        tie,
+                                        SnapKind::Perpendicular,
+                                        anchor,
+                                        edge,
+                                        n,
+                                        proj,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    if self.options.parallel && !is_adj {
+                        // Skip edges collinear with `anchor` (those are extensions, not parallel offsets)
+                        let (_, _, a_line_d) = edge.project_line(anchor);
+                        if a_line_d > 1e-3 {
+                            let t = (p.x - anchor.x) * edge.dir.x + (p.y - anchor.y) * edge.dir.y;
+                            if t.abs() > 0.12 {
+                                let proj = Vec2::new(
+                                    anchor.x + edge.dir.x * t,
+                                    anchor.y + edge.dir.y * t,
+                                );
+                                let d = p.dist(proj);
+                                if d <= self.tol_world {
+                                    let better = match best_rel {
+                                        None => true,
+                                        Some((bd, btie, _, _, _, _, _)) => {
+                                            d + 1e-3 < bd
+                                                || ((d - bd).abs() <= 1e-3 && tie < btie)
+                                        }
+                                    };
+                                    if better {
+                                        best_rel = Some((
+                                            d,
+                                            tie,
+                                            SnapKind::Parallel,
+                                            anchor,
+                                            edge,
+                                            edge.dir,
+                                            proj,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, _, kind, anchor, edge, ray_dir, proj_pt)) = best_rel {
+                let mut final_pt = proj_pt;
+                // Snap distance along the Perpendicular/Parallel ray to a crossing grid line if close
+                if let Some(step) = self.grid_step {
+                    let mut best_g: Option<(f64, Vec2)> = None;
+                    if ray_dir.x.abs() > 1e-6 {
+                        let gx = (proj_pt.x / step).round() * step;
+                        let dt = (gx - proj_pt.x) / ray_dir.x;
+                        let q = Vec2::new(proj_pt.x + ray_dir.x * dt, proj_pt.y + ray_dir.y * dt);
+                        let gd = q.dist(proj_pt);
+                        if gd <= self.tol_world {
+                            best_g = Some((gd, q));
+                        }
+                    }
+                    if ray_dir.y.abs() > 1e-6 {
+                        let gy = (proj_pt.y / step).round() * step;
+                        let dt = (gy - proj_pt.y) / ray_dir.y;
+                        let q = Vec2::new(proj_pt.x + ray_dir.x * dt, proj_pt.y + ray_dir.y * dt);
+                        let gd = q.dist(proj_pt);
+                        if gd <= self.tol_world && best_g.is_none_or(|(bd, _)| gd < bd) {
+                            best_g = Some((gd, q));
+                        }
+                    }
+                    if let Some((_, q)) = best_g {
+                        final_pt = q;
+                    }
+                }
+                self.hits.push(SnapHit {
+                    point: final_pt,
+                    kind,
+                    guides: vec![SnapGuide {
+                        from: anchor,
+                        to: final_pt,
+                        kind,
+                    }],
+                    highlight_edge: Some((edge.a, edge.b)),
+                });
+                return final_pt;
+            }
         }
 
         // 5. World Grid fallback (preserves exact current grid snapping behavior!)
@@ -873,6 +1332,7 @@ impl SnapProvider for SnapContext {
                 point: out,
                 kind: SnapKind::Grid,
                 guides: Vec::new(),
+                highlight_edge: None,
             });
         }
         out
@@ -939,154 +1399,153 @@ impl SnapProvider for SnapContext {
                 point: cand.pos,
                 kind: cand.kind,
                 guides: Vec::new(),
+                highlight_edge: None,
             });
             return cand_dist;
         }
 
         // 2. Edge-extension lines & finite geometry edges!
-        //    Every straight edge of Rect, Tri, L (and Poly when FREE_DRAW_SHOOT_SNAP_LINES)
-        //    shoots out an infinite snapping line in its own orientation (orthogonal, rotated,
-        //    or sloped!). Moving handle AND both moving corners snap to all of them.
-        let anchors = if half_span > 1e-6 {
-            vec![
-                origin,
-                Vec2::new(origin.x + perp.x * half_span, origin.y + perp.y * half_span),
-                Vec2::new(origin.x - perp.x * half_span, origin.y - perp.y * half_span),
-            ]
-        } else {
-            vec![origin]
-        };
+        if self.options.edge || self.options.extension {
+            let anchors = if half_span > 1e-6 {
+                vec![
+                    origin,
+                    Vec2::new(origin.x + perp.x * half_span, origin.y + perp.y * half_span),
+                    Vec2::new(origin.x - perp.x * half_span, origin.y - perp.y * half_span),
+                ]
+            } else {
+                vec![origin]
+            };
 
-        struct AxisEdgeSnap {
-            tier: u8,
-            dist: f64,
-            anchor_idx: usize,
-            snapped_dist: f64,
-            hit_pt: Vec2,
-            guide: Option<SnapGuide>,
-            kind: SnapKind,
-        }
-        // tier 0 = parallel wall alignment, tier 1 = finite edge hit / extension line intersection
-        let mut best_edge_hit: Option<AxisEdgeSnap> = None;
-        let consider = |best: &mut Option<AxisEdgeSnap>, cand: AxisEdgeSnap| {
-            let better = match best {
-                None => true,
-                Some(b) => {
-                    cand.tier < b.tier
-                        || (cand.tier == b.tier
-                            && (cand.dist + 1e-4 < b.dist
-                                || ((cand.dist - b.dist).abs() <= 1e-4
-                                    && cand.anchor_idx < b.anchor_idx)))
+            struct AxisEdgeSnap {
+                tier: u8,
+                dist: f64,
+                anchor_idx: usize,
+                snapped_dist: f64,
+                hit_pt: Vec2,
+                guide: Option<SnapGuide>,
+                kind: SnapKind,
+            }
+            let mut best_edge_hit: Option<AxisEdgeSnap> = None;
+            let consider = |best: &mut Option<AxisEdgeSnap>, cand: AxisEdgeSnap| {
+                let better = match best {
+                    None => true,
+                    Some(b) => {
+                        cand.tier < b.tier
+                            || (cand.tier == b.tier
+                                && (cand.dist + 1e-4 < b.dist
+                                    || ((cand.dist - b.dist).abs() <= 1e-4
+                                        && cand.anchor_idx < b.anchor_idx)))
+                    }
+                };
+                if better {
+                    *best = Some(cand);
                 }
             };
-            if better {
-                *best = Some(cand);
-            }
-        };
 
-        for &edge in &self.edges {
-            // (a) Wall parallel to our moving wall (perpendicular to `dir`, ~0.5° tol) -> exact collinear snap!
-            if (edge.dir.x * dir.x + edge.dir.y * dir.y).abs() <= 0.009 {
-                let wall_dist =
-                    (edge.a.x - origin.x) * dir.x + (edge.a.y - origin.y) * dir.y;
-                if wall_dist >= min_dist - 1e-6 && wall_dist <= max_dist + 1e-6 {
-                    let d = (wall_dist - raw_dist).abs();
-                    if d <= self.tol_world {
-                        let edge_mid = Vec2::new(
-                            origin.x + dir.x * wall_dist,
-                            origin.y + dir.y * wall_dist,
-                        );
-                        let (_, s_mid, _) = edge.project_line(edge_mid);
-                        let on_seg = s_mid >= -half_span - self.tol_world
-                            && s_mid <= edge.len + half_span + self.tol_world;
-                        if edge.shoots_line || on_seg {
-                            let src_pt = edge.guide_anchor_for(s_mid);
-                            let kind = if edge.shoots_line {
-                                edge.align_kind()
-                            } else {
-                                SnapKind::Edge
-                            };
-                            let guide = edge.shoots_line.then_some(SnapGuide {
-                                from: src_pt,
-                                to: edge_mid,
-                                kind,
-                            });
-                            consider(
-                                &mut best_edge_hit,
-                                AxisEdgeSnap {
-                                    tier: 0,
-                                    dist: d,
-                                    anchor_idx: 0,
-                                    snapped_dist: wall_dist,
-                                    hit_pt: edge_mid,
-                                    guide,
-                                    kind,
-                                },
+            for &edge in &self.edges {
+                // (a) Wall parallel to our moving wall (perpendicular to `dir`, ~0.5° tol) -> exact collinear snap!
+                if (edge.dir.x * dir.x + edge.dir.y * dir.y).abs() <= 0.009 {
+                    let wall_dist =
+                        (edge.a.x - origin.x) * dir.x + (edge.a.y - origin.y) * dir.y;
+                    if wall_dist >= min_dist - 1e-6 && wall_dist <= max_dist + 1e-6 {
+                        let d = (wall_dist - raw_dist).abs();
+                        if d <= self.tol_world {
+                            let edge_mid = Vec2::new(
+                                origin.x + dir.x * wall_dist,
+                                origin.y + dir.y * wall_dist,
                             );
+                            let (_, s_mid, _) = edge.project_line(edge_mid);
+                            let on_seg = s_mid >= -half_span - self.tol_world
+                                && s_mid <= edge.len + half_span + self.tol_world;
+                            if edge.shoots_line || (self.options.edge && on_seg) {
+                                let src_pt = edge.guide_anchor_for(s_mid);
+                                let kind = if edge.shoots_line {
+                                    edge.align_kind()
+                                } else {
+                                    SnapKind::Edge
+                                };
+                                let guide = edge.shoots_line.then_some(SnapGuide {
+                                    from: src_pt,
+                                    to: edge_mid,
+                                    kind,
+                                });
+                                consider(
+                                    &mut best_edge_hit,
+                                    AxisEdgeSnap {
+                                        tier: 0,
+                                        dist: d,
+                                        anchor_idx: 0,
+                                        snapped_dist: wall_dist,
+                                        hit_pt: edge_mid,
+                                        guide,
+                                        kind,
+                                    },
+                                );
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
+
+                // (b) Oblique / perpendicular edge shooting out a snapping line
+                let cross = dir.x * edge.dir.y - dir.y * edge.dir.x;
+                if cross.abs() <= 0.08 {
+                    continue;
+                }
+                for (a_idx, &anchor) in anchors.iter().enumerate() {
+                    let dx = edge.a.x - anchor.x;
+                    let dy = edge.a.y - anchor.y;
+                    let t = (dx * edge.dir.y - dy * edge.dir.x) / cross;
+                    if t < min_dist - 1e-6 || t > max_dist + 1e-6 {
+                        continue;
+                    }
+                    let d = (t - raw_dist).abs();
+                    if d > self.tol_world {
+                        continue;
+                    }
+                    let u = (dx * dir.y - dy * dir.x) / cross;
+                    let on_seg = u >= -self.tol_world && u <= edge.len + self.tol_world;
+                    if !edge.shoots_line && !(self.options.edge && on_seg) {
+                        continue;
+                    }
+                    let q = Vec2::new(anchor.x + dir.x * t, anchor.y + dir.y * t);
+                    let (kind, guide) = if !edge.shoots_line {
+                        (SnapKind::Edge, None)
+                    } else {
+                        let k = edge.align_kind();
+                        (
+                            k,
+                            Some(SnapGuide {
+                                from: edge.guide_anchor_for(u),
+                                to: q,
+                                kind: k,
+                            }),
+                        )
+                    };
+                    consider(
+                        &mut best_edge_hit,
+                        AxisEdgeSnap {
+                            tier: 1,
+                            dist: d,
+                            anchor_idx: a_idx,
+                            snapped_dist: t,
+                            hit_pt: q,
+                            guide,
+                            kind,
+                        },
+                    );
+                }
             }
 
-            // (b) Oblique / perpendicular edge shooting out a snapping line (e.g. rotated rect edge,
-            //     triangle hypotenuse, diagonal free-draw edge, or vertical/horizontal wall).
-            let cross = dir.x * edge.dir.y - dir.y * edge.dir.x;
-            if cross.abs() <= 0.08 {
-                continue;
+            if let Some(hit) = best_edge_hit {
+                self.hits.push(SnapHit {
+                    point: hit.hit_pt,
+                    kind: hit.kind,
+                    guides: hit.guide.into_iter().collect(),
+                    highlight_edge: None,
+                });
+                return hit.snapped_dist;
             }
-            for (a_idx, &anchor) in anchors.iter().enumerate() {
-                let dx = edge.a.x - anchor.x;
-                let dy = edge.a.y - anchor.y;
-                let t = (dx * edge.dir.y - dy * edge.dir.x) / cross;
-                if t < min_dist - 1e-6 || t > max_dist + 1e-6 {
-                    continue;
-                }
-                let d = (t - raw_dist).abs();
-                if d > self.tol_world {
-                    continue;
-                }
-                let u = (dx * dir.y - dy * dir.x) / cross;
-                let on_seg = u >= -self.tol_world && u <= edge.len + self.tol_world;
-                if !edge.shoots_line && !on_seg {
-                    continue;
-                }
-                let q = Vec2::new(anchor.x + dir.x * t, anchor.y + dir.y * t);
-                let (kind, guide) = if !edge.shoots_line {
-                    (SnapKind::Edge, None)
-                } else {
-                    let k = edge.align_kind();
-                    (
-                        k,
-                        Some(SnapGuide {
-                            from: edge.guide_anchor_for(u),
-                            to: q,
-                            kind: k,
-                        }),
-                    )
-                };
-                consider(
-                    &mut best_edge_hit,
-                    AxisEdgeSnap {
-                        tier: 1,
-                        dist: d,
-                        anchor_idx: a_idx,
-                        snapped_dist: t,
-                        hit_pt: q,
-                        guide,
-                        kind,
-                    },
-                );
-            }
-        }
-
-        if let Some(hit) = best_edge_hit {
-            self.hits.push(SnapHit {
-                point: hit.hit_pt,
-                kind: hit.kind,
-                guides: hit.guide.into_iter().collect(),
-            });
-            return hit.snapped_dist;
         }
 
         // 3. World grid line fallback (consistent across 0° and any rotation, no extra bracket!).
@@ -1124,6 +1583,7 @@ impl SnapProvider for SnapContext {
                     point: hit_pt,
                     kind: SnapKind::Grid,
                     guides: Vec::new(),
+                    highlight_edge: None,
                 });
                 return snapped_dist;
             }
@@ -1149,6 +1609,7 @@ impl SnapProvider for SnapContext {
                     point: Vec2::new(center.x + sr, center.y),
                     kind: SnapKind::Grid,
                     guides: Vec::new(),
+                    highlight_edge: None,
                 });
                 return sr;
             }
@@ -1175,5 +1636,207 @@ impl SnapProvider for SnapContext {
             f64::INFINITY,
         );
         Vec2::new(origin.x + dir.x * snapped_t, origin.y + dir.y * snapped_t)
+    }
+}
+
+impl SnapContext {
+    /// Unified CAD snapping for room rotation (shared by BOTH the Rotate Handle and Revit 3-click
+    /// Rotate Tool!):
+    /// 1. `Shift` held -> hard 45° increments.
+    /// 2. Pointer OSNAP (`Vertex`, `Midpoint`, `Center`, `Intersection`, `Edge`, `Extension`,
+    ///    `Perpendicular`, `Parallel` from `pivot`) steers the rotation ray directly onto snapped geometry.
+    /// 3. Rotating-room wall alignment (`Parallel` / `Perpendicular`) aligns any straight wall of
+    ///    `orig_geom` within 3° to a visible reference wall `E`, highlighting `E`.
+    /// 4. Rotating-room vertex-to-candidate snap locks a swept corner directly onto a visible vertex/midpoint/intersection.
+    /// 5. 45° magnetic angle snap (`snap_angle_45`) fallback.
+    ///
+    /// Returns `(applied_delta_rad, snapped_45)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snap_rotation_angle(
+        &mut self,
+        orig_geom: &ShapeGeometry,
+        pivot: Vec2,
+        ref_angle: f64,
+        raw_delta: f64,
+        pointer_world: Vec2,
+        snap_45_base_offset: f64,
+        shift_held: bool,
+    ) -> (f64, bool) {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+
+        let wrap_signed_pi = |a: f64| -> f64 {
+            let mut r = a.rem_euclid(TAU);
+            if r > PI {
+                r -= TAU;
+            }
+            r
+        };
+        let is_multiple_45 = |a: f64| -> bool {
+            let step = FRAC_PI_4;
+            let nearest = (a / step).round() * step;
+            (a - nearest).abs() < 1e-4
+        };
+
+        if shift_held {
+            let (target, did_snap) =
+                snap_angle_45(snap_45_base_offset + raw_delta, true, true);
+            return (wrap_signed_pi(target - snap_45_base_offset), did_snap);
+        }
+
+        if !self.enabled {
+            return (wrap_signed_pi(raw_delta), false);
+        }
+
+        // 1. Direct pointer OSNAP (Vertex / Midpoint / Center / Intersection / Edge / Extension / Perp / Parallel)
+        let saved_anchors = std::mem::take(&mut self.ref_anchors);
+        self.ref_anchors = vec![pivot];
+        let prev_hits_len = self.hits.len();
+        let snapped_ptr = self.snap_point(pointer_world);
+        self.ref_anchors = saved_anchors;
+
+        if self.hits.len() > prev_hits_len {
+            let is_grid_only = self.hits[prev_hits_len..]
+                .iter()
+                .all(|h| h.kind == SnapKind::Grid);
+            if is_grid_only {
+                // Discard standalone background Grid snaps during rotation so 45° / wall alignment stay crisp
+                self.hits.truncate(prev_hits_len);
+            } else if snapped_ptr.dist(pivot) > 1e-4 {
+                let snapped_ang =
+                    (snapped_ptr.y - pivot.y).atan2(snapped_ptr.x - pivot.x);
+                let delta = wrap_signed_pi(snapped_ang - ref_angle);
+                let is_45 = is_multiple_45(snap_45_base_offset + delta);
+                return (delta, is_45);
+            }
+        }
+
+        // 2. Rotating-room wall-to-wall Parallel (`//`) or Perpendicular (`⊥`) alignment snap (~3.0° window)
+        const WALL_ALIGN_TOL_RAD: f64 = 0.052; // ~3.0 degrees
+        if (self.options.parallel || self.options.perpendicular)
+            && !self.edges.is_empty()
+            && let Some(rot_poly) = orig_geom.rotate_around(pivot, raw_delta).outline_polygon()
+        {
+            let wrap_half_pi = |a: f64| -> f64 {
+                let mut r = a.rem_euclid(PI);
+                if r > FRAC_PI_2 {
+                    r -= PI;
+                }
+                r
+            };
+            // (abs_ang_err, edge_prox, kind, ref_edge, moving_mid, snapped_delta)
+            let mut best_wall: Option<(f64, f64, SnapKind, SnapEdge, Vec2, f64)> = None;
+            let n = rot_poly.len();
+            for i in 0..n {
+                let ma = rot_poly[i];
+                let mb = rot_poly[(i + 1) % n];
+                if ma.dist(mb) <= 1e-6 {
+                    continue;
+                }
+                let m_ang = (mb.y - ma.y).atan2(mb.x - ma.x);
+                let m_mid = Vec2::new((ma.x + mb.x) * 0.5, (ma.y + mb.y) * 0.5);
+                for &edge in &self.edges {
+                    let e_ang = edge.dir.y.atan2(edge.dir.x);
+                    let (_, _, prox) = edge.project_segment(m_mid);
+                    if self.options.parallel {
+                        let d_ang = wrap_half_pi(e_ang - m_ang);
+                        if d_ang.abs() <= WALL_ALIGN_TOL_RAD {
+                            let better = match best_wall {
+                                None => true,
+                                Some((ba, bp, _, _, _, _)) => {
+                                    d_ang.abs() + 1e-3 < ba
+                                        || ((d_ang.abs() - ba).abs() <= 1e-3 && prox < bp)
+                                }
+                            };
+                            if better {
+                                best_wall = Some((
+                                    d_ang.abs(),
+                                    prox,
+                                    SnapKind::Parallel,
+                                    edge,
+                                    m_mid,
+                                    wrap_signed_pi(raw_delta + d_ang),
+                                ));
+                            }
+                        }
+                    }
+                    if self.options.perpendicular {
+                        let d_ang = wrap_half_pi((e_ang + FRAC_PI_2) - m_ang);
+                        if d_ang.abs() <= WALL_ALIGN_TOL_RAD {
+                            let better = match best_wall {
+                                None => true,
+                                Some((ba, bp, _, _, _, _)) => {
+                                    d_ang.abs() + 1e-3 < ba
+                                        || ((d_ang.abs() - ba).abs() <= 1e-3 && prox < bp)
+                                }
+                            };
+                            if better {
+                                best_wall = Some((
+                                    d_ang.abs(),
+                                    prox,
+                                    SnapKind::Perpendicular,
+                                    edge,
+                                    m_mid,
+                                    wrap_signed_pi(raw_delta + d_ang),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, _, kind, edge, m_mid, delta)) = best_wall {
+                let adj_mid = rotate_pt(m_mid, pivot, delta - raw_delta);
+                self.hits.push(SnapHit {
+                    point: adj_mid,
+                    kind,
+                    guides: Vec::new(),
+                    highlight_edge: Some((edge.a, edge.b)),
+                });
+                let is_45 = is_multiple_45(snap_45_base_offset + delta);
+                return (delta, is_45);
+            }
+        }
+
+        // 3. Rotating-room swept corner snap onto any visible candidate (Vertex / Midpoint / Center / Intersection)
+        if !self.candidates.is_empty() {
+            let mut best_corner: Option<(u8, f64, CandidatePoint, f64)> = None;
+            for v0 in orig_geom.points() {
+                let r = v0.dist(pivot);
+                if r < 0.05 {
+                    continue;
+                }
+                let v0_ang = (v0.y - pivot.y).atan2(v0.x - pivot.x);
+                let v_cur = rotate_pt(v0, pivot, raw_delta);
+                for &cand in &self.candidates {
+                    let d = v_cur.dist(cand.pos);
+                    if d <= self.tol_world && (cand.pos.dist(pivot) - r).abs() <= self.tol_world {
+                        let cand_ang = (cand.pos.y - pivot.y).atan2(cand.pos.x - pivot.x);
+                        let delta = wrap_signed_pi(cand_ang - v0_ang);
+                        let better = match best_corner {
+                            None => true,
+                            Some((bp, bd, _, _)) => {
+                                cand.priority < bp || (cand.priority == bp && d < bd)
+                            }
+                        };
+                        if better {
+                            best_corner = Some((cand.priority, d, cand, delta));
+                        }
+                    }
+                }
+            }
+            if let Some((_, _, cand, delta)) = best_corner {
+                self.hits.push(SnapHit {
+                    point: cand.pos,
+                    kind: cand.kind,
+                    guides: Vec::new(),
+                    highlight_edge: None,
+                });
+                let is_45 = is_multiple_45(snap_45_base_offset + delta);
+                return (delta, is_45);
+            }
+        }
+
+        // 4. 45° magnetic angle snap fallback (consistent with rotation handle)
+        let (target, did_snap) = snap_angle_45(snap_45_base_offset + raw_delta, true, false);
+        (wrap_signed_pi(target - snap_45_base_offset), did_snap)
     }
 }

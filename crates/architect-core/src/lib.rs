@@ -95,7 +95,9 @@ mod tests {
     }
 
     #[test]
-    fn inv1_triangle_vertex_slides_parallel_to_opposite_edge_under_lock() {
+    fn inv1_triangle_vertex_uses_projected_gradient_solver_under_lock() {
+        use crate::model::VertexLock;
+
         let g0 = ShapeGeometry::Tri {
             v: [
                 Vec2::new(0.0, 0.0),
@@ -105,21 +107,46 @@ mod tests {
         };
         let target = g0.area(); // 12.0
         let mut no_snap = NoSnap;
-        let res = ShapeGeometry::drag_handle(
+
+        // 1. Unlocked v0, v1: dragged vertex v2 lands at requested point (5, 6) and solver adjusts v0, v1
+        let res = ShapeGeometry::drag_handle_with_constraints(
             &g0,
             HandleId::Vertex(2),
-            Vec2::new(9.0, 10.0),
+            Vec2::new(5.0, 6.0),
             Vec2::new(2.0, 4.0),
             true,
             target,
             &mut no_snap,
+            &[VertexLock::Unlocked, VertexLock::Unlocked, VertexLock::Unlocked],
+            0,
+            false,
         );
         assert!(!res.rejected);
         assert!(res.drift.is_none());
         assert!((res.geometry.area() - target).abs() < AREA_EPS);
         if let ShapeGeometry::Tri { v } = res.geometry {
-            assert!((v[2].x - 9.0).abs() < 1e-9);
-            assert!((v[2].y - 4.0).abs() < 1e-9);
+            assert!(v[2].dist(Vec2::new(5.0, 6.0)) < 1e-9);
+        }
+
+        // 2. v0 Fixed, v1 X-axis lock: moving v2 to (2, 6) keeps v0 at (0,0) and shrinks v1 to (4, 0)!
+        let res2 = ShapeGeometry::drag_handle_with_constraints(
+            &g0,
+            HandleId::Vertex(2),
+            Vec2::new(2.0, 6.0),
+            Vec2::new(2.0, 4.0),
+            true,
+            target,
+            &mut no_snap,
+            &[VertexLock::Fixed, VertexLock::AxisX, VertexLock::Unlocked],
+            0,
+            false,
+        );
+        assert!(!res2.rejected);
+        assert!((res2.geometry.area() - target).abs() < AREA_EPS);
+        if let ShapeGeometry::Tri { v } = res2.geometry {
+            assert!(v[0].dist(Vec2::new(0.0, 0.0)) < 1e-9);
+            assert!((v[1].x - 4.0).abs() < 1e-6 && v[1].y.abs() < 1e-9);
+            assert!(v[2].dist(Vec2::new(2.0, 6.0)) < 1e-9);
         }
     }
 
@@ -866,15 +893,16 @@ mod tests {
         assert!(matches!(poly_fp.geometry, ShapeGeometry::Poly { .. }));
         assert!((poly_fp.geometry.area() - 12.0).abs() < 1e-6);
 
-        // 5. Area lock is out of scope on free-draw rooms, and dims readout omits point count & perimeter!
-        assert!(!poly_fp.geometry.supports_area_lock());
+        // 5. Area lock IS supported on free-draw rooms, while dims readout omits point count & perimeter!
+        assert!(poly_fp.geometry.supports_area_lock());
         let poly_dims = poly_fp.geometry.dims_readout(UnitSystem::Meters);
         assert!(
             poly_dims.is_empty(),
             "Free-draw room label should omit point count and perimeter, got: {poly_dims}"
         );
-        let lock_warn = ed.toggle_area_lock(&poly_fp.id, true);
-        assert!(lock_warn.is_some());
+        ed.toggle_area_lock(&poly_fp.id, true);
+        assert!(ed.project.footprint(&poly_fp.id).unwrap().area_lock);
+        ed.toggle_area_lock(&poly_fp.id, false);
         assert!(!ed.project.footprint(&poly_fp.id).unwrap().area_lock);
 
         // 6. Starting another unclosed sketch and cancelling (Esc) deletes it cleanly with zero room added!
@@ -1003,7 +1031,7 @@ mod tests {
         ed.viewport_mut().pan_y = 0.0;
         ed.viewport_mut().zoom = 40.0;
 
-        // 1. Line with Google-Slides-style Start=Dot and End=FilledArrow, NO snapping!
+        // 1. N-click detail line with Google-Slides-style Start=Dot and End=FilledArrow, NO snapping!
         ed.set_tool(Tool::AnnotLine);
         ed.annot_config.color = "#2563EB".into();
         ed.annot_config.start_arrow = ArrowEnd::Dot;
@@ -1011,22 +1039,25 @@ mod tests {
         let (sx0, sy0) = ed.viewport().w2s(Vec2::new(2.13, 2.27));
         let (sx1, sy1) = ed.viewport().w2s(Vec2::new(4.87, 3.63));
         ed.pointer_down(f64::from(sx0), f64::from(sy0), false, false, &settings);
-        ed.pointer_move(f64::from(sx1), f64::from(sy1), &settings);
         ed.pointer_up();
+        ed.pointer_move(f64::from(sx1), f64::from(sy1), &settings);
+        ed.pointer_down(f64::from(sx1), f64::from(sy1), false, false, &settings);
+        ed.pointer_up();
+        ed.finish_annot_line();
 
         let line = &ed.project.floor(&f0_id).unwrap().annotations[0];
         if let AnnotationKind::Line {
-            start,
-            end,
+            pts,
             start_arrow,
             end_arrow,
             ..
-        } = line.kind
+        } = &line.kind
         {
-            assert!((start.x - 2.13).abs() < 1e-4, "Annotations must not snap!");
-            assert!((end.y - 3.63).abs() < 1e-4, "Annotations must not snap!");
-            assert_eq!(start_arrow, ArrowEnd::Dot);
-            assert_eq!(end_arrow, ArrowEnd::FilledArrow);
+            assert_eq!(pts.len(), 2);
+            assert!((pts[0].x - 2.13).abs() < 1e-4, "Annotations must not snap!");
+            assert!((pts[1].y - 3.63).abs() < 1e-4, "Annotations must not snap!");
+            assert_eq!(*start_arrow, ArrowEnd::Dot);
+            assert_eq!(*end_arrow, ArrowEnd::FilledArrow);
         } else {
             panic!("Expected Line annotation");
         }
@@ -2936,8 +2967,9 @@ mod tests {
         let b_after = ed.project.footprint(&b_id).unwrap().geometry.clone();
         assert!((b_after.area() - 7.5).abs() < AREA_EPS);
 
-        // 4. Glue Room B's North wall to Room C's South wall -> now Room B is area-locked WITH an orthogonal
-        //    glued wall, so dragging Room A <-> Room B wall MUST block immediately with locked-area warning!
+        // 4. Glue Room B's North wall to Room C's South wall (Edge Case 2):
+        //    Room B still has a FREE South wall, so dragging Room A <-> Room B wall succeeds cleanly
+        //    by keeping North glued while South compensates to preserve exact 7.5 m²!
         ed.glue_walls(
             WallRef {
                 fp_id: b_id.clone(),
@@ -2949,6 +2981,7 @@ mod tests {
             },
         )
         .unwrap();
+        let b_north_before = ed.project.footprint(&b_id).unwrap().geometry.wall_edge(0).unwrap();
         let e_h3 = ed
             .active_handles()
             .into_iter()
@@ -2959,10 +2992,65 @@ mod tests {
         ed.pointer_down(f64::from(h3x), f64::from(h3y), false, false, &settings);
         ed.pointer_move(f64::from(t3x), f64::from(t3y), &settings);
         assert!(
+            ed.glue_drag_warning.is_none(),
+            "Free South wall on Room B must compensate cleanly when only North is glued, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+        let b_after_ec2 = ed.project.footprint(&b_id).unwrap().geometry.clone();
+        assert!((b_after_ec2.area() - 7.5).abs() < AREA_EPS);
+        let b_north_after = b_after_ec2.wall_edge(0).unwrap();
+        assert!(
+            (b_north_after.0.y - b_north_before.0.y).abs() < 1e-6,
+            "North wall must remain strictly glued at y={}",
+            b_north_before.0.y
+        );
+        // Undo step 4 back to x = 5.0 so step 4b & step 5 test cleanly!
+        ed.undo();
+
+        // 4b. Glue a 4th room (Room D) to Room B's South wall as well -> now BOTH North and South
+        //     orthogonal walls are glued, so dragging Room A <-> Room B MUST block with warning!
+        let b_bb = ed.project.footprint(&b_id).unwrap().geometry.bbox();
+        let room_d = Footprint::new(
+            "Room D",
+            ShapeGeometry::Rect {
+                x: b_bb.x,
+                y: b_bb.max_y(),
+                w: b_bb.w,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        let d_id = room_d.id.clone();
+        ed.project.floors[0]
+            .rooms
+            .push(Presence::new(&d_id, PresenceRole::Occupied));
+        ed.project.footprints.push(room_d);
+        ed.glue_walls(
+            WallRef {
+                fp_id: b_id.clone(),
+                edge_index: 2,
+            },
+            WallRef {
+                fp_id: d_id.clone(),
+                edge_index: 0,
+            },
+        )
+        .unwrap();
+        let e_h3b = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (h3bx, h3by) = ed.viewport().w2s(e_h3b.pos);
+        let (t3bx, t3by) = ed.viewport().w2s(Vec2::new(4.0, 1.5));
+        ed.pointer_down(f64::from(h3bx), f64::from(h3by), false, false, &settings);
+        ed.pointer_move(f64::from(t3bx), f64::from(t3by), &settings);
+        assert!(
             ed.glue_drag_warning
                 .as_deref()
                 .is_some_and(|m| m.contains("Locked area") && m.contains("Room B")),
-            "Expected locked-area warning when orthogonal wall is glued, got {:?}",
+            "Expected locked-area warning when BOTH North & South orthogonal walls are glued, got {:?}",
             ed.glue_drag_warning
         );
         ed.pointer_up();
@@ -2998,7 +3086,7 @@ mod tests {
         store.save_project(&ed.project).unwrap();
         let (loaded, _, warnings) = store.load_or_seed();
         assert!(warnings.is_empty());
-        assert_eq!(loaded[0].glues.len(), 2);
+        assert_eq!(loaded[0].glues.len(), 3);
         assert!(loaded[0].validate().is_ok());
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -3137,7 +3225,9 @@ mod tests {
         let orig23 = ed.project.footprint(&id23).unwrap().geometry.clone();
         let orig18 = ed.project.footprint(&id18).unwrap().geometry.clone();
 
-        // 1. Select Room 22 and drag its UNGLUED East handle outward by +2.0 m!
+        // 1. Select Room 22 (West + North glued, East + South FREE) and drag its UNGLUED East
+        //    handle outward by +2.0 m -> MUST compensate smoothly via the free South wall while
+        //    keeping BOTH West and North 100% glued and exact 15.0 m² area!
         ed.select_presence(&pr22_id, false);
         let h_e = ed
             .active_handles()
@@ -3149,10 +3239,67 @@ mod tests {
         ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
         ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
         assert!(
+            ed.glue_drag_warning.is_none(),
+            "With East + South free, dragging East should compensate via South cleanly, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+        assert!((ed.project.footprint(&id22).unwrap().geometry.area() - 15.0).abs() < AREA_EPS);
+        // Verify BOTH glues (North on Room 23, West on Room 18) stayed 100% collinear!
+        for g in &ed.project.glues {
+            let ea = ed.project.footprint(&g.a.fp_id).unwrap().geometry.wall_edge(g.a.edge_index).unwrap();
+            let eb = ed.project.footprint(&g.b.fp_id).unwrap().geometry.wall_edge(g.b.edge_index).unwrap();
+            let (cross, dist) = crate::geometry::walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+            assert!(cross < 1e-6 && dist < 1e-6);
+        }
+        // Undo back to original 5x3 geometry so we can test 3-wall over-constrained blocking next!
+        ed.undo();
+        assert_eq!(ed.project.footprint(&id22).unwrap().geometry, orig22);
+
+        // 2. Now glue Room 22's South wall too (3 walls glued: West, North, South -> only East free!).
+        //    Dragging East now has NO free orthogonal compensator -> MUST block with warning!
+        let r_south = Footprint::new(
+            "Room South",
+            ShapeGeometry::Rect {
+                x: 6.0,
+                y: 8.0,
+                w: 5.0,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        let id_south = r_south.id.clone();
+        ed.project.floors[0]
+            .rooms
+            .push(Presence::new(&id_south, PresenceRole::Occupied));
+        ed.project.footprints.push(r_south);
+        ed.glue_walls(
+            WallRef {
+                fp_id: id22.clone(),
+                edge_index: 2,
+            },
+            WallRef {
+                fp_id: id_south.clone(),
+                edge_index: 0,
+            },
+        )
+        .unwrap();
+
+        ed.select_presence(&pr22_id, false);
+        let h_e2 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_e2.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(h_e2.pos.x + 2.0, h_e2.pos.y));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
             ed.glue_drag_warning
                 .as_deref()
                 .is_some_and(|w| w.contains("Locked area") && w.contains("Room 22")),
-            "Expected locked-area glue conflict warning when dragging East handle, got {:?}",
+            "Expected locked-area glue conflict warning when 3 walls glued and dragging East, got {:?}",
             ed.glue_drag_warning
         );
         // Geometry MUST NOT have detached from Room 23 or Room 18!
@@ -3161,53 +3308,63 @@ mod tests {
         assert_eq!(ed.project.footprint(&id18).unwrap().geometry, orig18);
         ed.pointer_up();
 
-        // 2. Drag Room 22's UNGLUED South handle downward -> MUST also block with warning!
-        let h_s = ed
+        // 3. Drag Room 22's glued West handle -> BOTH North & South are glued, so MUST block!
+        let h_w = ed
             .active_handles()
             .into_iter()
-            .find(|h| h.id == HandleId::S)
+            .find(|h| h.id == HandleId::W)
             .unwrap();
-        let (sx, sy) = ed.viewport().w2s(h_s.pos);
-        let (tx, ty) = ed.viewport().w2s(Vec2::new(h_s.pos.x, h_s.pos.y + 1.5));
+        let (sx, sy) = ed.viewport().w2s(h_w.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(h_w.pos.x - 1.0, h_w.pos.y - 1.0));
         ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
         ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
         assert!(
             ed.glue_drag_warning
                 .as_deref()
                 .is_some_and(|w| w.contains("Locked area") && w.contains("Room 22")),
-            "Expected locked-area glue conflict warning when dragging South handle, got {:?}",
+            "Expected warning dragging W when both N & S are glued, got {:?}",
             ed.glue_drag_warning
         );
         assert_eq!(ed.project.footprint(&id22).unwrap().geometry, orig22);
         ed.pointer_up();
 
-        // 3. Drag Room 22's glued North and West handles -> MUST also block with warning!
-        for hid in [HandleId::N, HandleId::W] {
-            let h = ed
-                .active_handles()
-                .into_iter()
-                .find(|h| h.id == hid)
-                .unwrap();
-            let (sx, sy) = ed.viewport().w2s(h.pos);
-            let (tx, ty) = ed.viewport().w2s(Vec2::new(h.pos.x - 1.0, h.pos.y - 1.0));
-            ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
-            ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
-            assert!(
-                ed.glue_drag_warning
-                    .as_deref()
-                    .is_some_and(|w| w.contains("Locked area") && w.contains("Room 22")),
-                "Expected warning dragging {hid:?}, got {:?}",
-                ed.glue_drag_warning
-            );
-            assert_eq!(ed.project.footprint(&id22).unwrap().geometry, orig22);
-            ed.pointer_up();
+        // Meanwhile dragging glued North pushes Room 23 and compensates via free East cleanly!
+        let h_n = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::N)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_n.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(h_n.pos.x, h_n.pos.y - 0.5));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        ed.pointer_up();
+        assert!((ed.project.footprint(&id22).unwrap().geometry.area() - 15.0).abs() < AREA_EPS);
+        for g in &ed.project.glues {
+            let ea = ed.project.footprint(&g.a.fp_id).unwrap().geometry.wall_edge(g.a.edge_index).unwrap();
+            let eb = ed.project.footprint(&g.b.fp_id).unwrap().geometry.wall_edge(g.b.edge_index).unwrap();
+            let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+            assert!(cross < 1e-6 && dist < 1e-6);
         }
+        ed.undo();
+        assert_eq!(ed.project.footprint(&id22).unwrap().geometry, orig22);
 
-        // 4. Inspector numeric edits cannot break glued walls!
-        //    - Room 23 is glued on South (which `scale_to_area` moves) -> MUST reject!
-        //    - Room 22 is glued on West (which `RectX` moves) -> MUST reject!
-        //    - Room 18 is glued on East (which `RectW` moves) -> MUST reject!
-        assert!(ed.set_area_target(&id23, 24.0).is_err());
+        // 4. Inspector numeric edits:
+        //    - Room 23 is glued ONLY on South (N, E, W are free!) -> `set_area_target` now grows
+        //      ONLY its free walls to reach exact 24.0 m² without moving its glued South wall!
+        //    - Room 22 is glued on West (which `RectX` directly shifts) -> MUST reject!
+        //    - Room 18 is glued on East (which `RectW` directly shifts) -> MUST reject!
+        assert!(ed.set_area_target(&id23, 24.0).is_ok());
+        assert!((ed.project.footprint(&id23).unwrap().geometry.area() - 24.0).abs() < AREA_EPS);
+        {
+            let e23 = ed.project.footprint(&id23).unwrap().geometry.wall_edge(2).unwrap();
+            let e22 = ed.project.footprint(&id22).unwrap().geometry.wall_edge(0).unwrap();
+            let (cross, dist) = walls_collinearity_error(e23.0, e23.1, e22.0, e22.1).unwrap();
+            assert!(cross < 1e-6 && dist < 1e-6, "Room 23 South wall must stay glued to Room 22 North");
+        }
+        ed.undo();
+        assert_eq!(ed.project.footprint(&id23).unwrap().geometry, orig23);
         assert!(ed
             .apply_geometry_numeric(&id22, GeometryNumericEdit::RectX(9.0))
             .is_err());
@@ -3441,8 +3598,8 @@ mod tests {
             .any(|h| h.kind == SnapKind::AlignLine));
 
         // F. End-to-end EditorState drag test: pan back to [0..20, 0..15] and drag Mover near y = 2.54
-        //    (off-screen room's y=2.5 line, bottom at 4.54 clear of on-screen y=4.0!) -> does NOT snap;
-        //    drag near y = 1.04 (on-screen room's y=1.0 line) -> DOES snap!
+        //    (off-screen room's y=2.5 line, bottom at 4.54 clear of on-screen y=4.0!) -> does NOT snap y;
+        //    drag near y = 1.04 (on-screen room's y=1.0 line) -> DOES snap y to 1.0!
         ed.viewport_mut().pan_x = 0.0;
         ed.viewport_mut().pan_y = 0.0;
         let settings = AppSettings {
@@ -3452,8 +3609,8 @@ mod tests {
         };
         ed.select_presence(&pr_mover_id, false);
         let (mx0, my0) = ed.viewport().w2s(Vec2::new(9.0, 9.0));
-        // Move Mover top edge (orig y=8) to y = 2.54 -> delta_y = -5.46 (pointer at y = 3.54)
-        let (mx1, my1) = ed.viewport().w2s(Vec2::new(9.0, 3.54));
+        // Move Mover top edge (orig y=8) to y = 2.54 -> delta_y = -5.46, with slight dx = 0.35 off-axis
+        let (mx1, my1) = ed.viewport().w2s(Vec2::new(9.35, 3.54));
         ed.pointer_down(f64::from(mx0), f64::from(my0), false, false, &settings);
         ed.pointer_move(f64::from(mx1), f64::from(my1), &settings);
         assert!(
@@ -3461,8 +3618,11 @@ mod tests {
             "Mover should NOT snap to off-screen room's y=2.5 line, got {:?}",
             ed.active_snaps
         );
+        if let ShapeGeometry::Rect { y, .. } = ed.project.footprint(&mover_id).unwrap().geometry {
+            assert!((y - 2.54).abs() < 1e-4, "Mover y must not pull to off-screen 2.5, got {y}");
+        }
         // Now move Mover top edge to y = 1.04 (on-screen room's y=1 line!) -> delta_y = -6.96
-        let (mx2, my2) = ed.viewport().w2s(Vec2::new(9.0, 2.04));
+        let (mx2, my2) = ed.viewport().w2s(Vec2::new(9.35, 2.04));
         ed.pointer_move(f64::from(mx2), f64::from(my2), &settings);
         assert!(
             !ed.active_snaps.is_empty(),
@@ -4044,6 +4204,69 @@ mod tests {
         )
         .unwrap();
         ed.toggle_area_lock(&id29, true);
+        let orig29_area = ed.project.footprint(&id29).unwrap().geometry.area();
+
+        // 0. With ONLY West & South glued on Room 29 (North & East free, Edge Case 2):
+        //    dragging Room 28's `LTopRight` right to x = 2.0 smoothly pushes Room 29's West wall
+        //    while Room 29's FREE North wall rises to preserve exact locked area AND keeps BOTH glues intact!
+        ed.select_presence(&pr28_id, false);
+        let h_tr0 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::LTopRight)
+            .unwrap();
+        let (s0x, s0y) = ed.viewport().w2s(h_tr0.pos);
+        let (t0x, t0y) = ed.viewport().w2s(Vec2::new(2.0, 0.0));
+        ed.pointer_down(f64::from(s0x), f64::from(s0y), false, false, &settings);
+        ed.pointer_move(f64::from(t0x), f64::from(t0y), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        ed.pointer_up();
+        if let ShapeGeometry::Rect { x, y, h, .. } = ed.project.footprint(&id29).unwrap().geometry {
+            assert!((x - 2.0).abs() < 1e-6);
+            assert!((y + h - 5.0).abs() < 1e-6, "Room 29 South must stay glued at y=5.0");
+            assert!(y < 2.8, "Room 29 free North wall must rise to compensate area");
+        }
+        assert!((ed.project.footprint(&id29).unwrap().geometry.area() - orig29_area).abs() < AREA_EPS);
+        // Undo step 0 and add North & East cap glues on Room 29 so BOTH axes are completely boxed in,
+        // exercising the corner handle's smooth parallel-sliding fallback!
+        ed.undo();
+        let cap_n = Footprint::new(
+            "North Cap",
+            ShapeGeometry::Rect {
+                x: 1.5,
+                y: 0.8,
+                w: 3.75,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        let cap_e = Footprint::new(
+            "East Cap",
+            ShapeGeometry::Rect {
+                x: 5.25,
+                y: 2.8,
+                w: 2.0,
+                h: 2.2,
+                rotation: 0.0,
+            },
+        );
+        let id_cn = cap_n.id.clone();
+        let id_ce = cap_e.id.clone();
+        ed.project.floors[0].rooms.extend([
+            Presence::new(&id_cn, PresenceRole::Occupied),
+            Presence::new(&id_ce, PresenceRole::Occupied),
+        ]);
+        ed.project.footprints.extend([cap_n, cap_e]);
+        ed.glue_walls(
+            WallRef { fp_id: id29.clone(), edge_index: 0 },
+            WallRef { fp_id: id_cn, edge_index: 2 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: id29.clone(), edge_index: 1 },
+            WallRef { fp_id: id_ce, edge_index: 3 },
+        )
+        .unwrap();
         let orig29 = ed.project.footprint(&id29).unwrap().geometry.clone();
 
         ed.select_presence(&pr28_id, false);
@@ -4302,8 +4525,7 @@ mod tests {
             "#DC2626",
             2.0,
             AnnotationKind::Line {
-                start: Vec2::new(1.0, 10.0),
-                end: Vec2::new(3.0, 12.0),
+                pts: vec![Vec2::new(1.0, 10.0), Vec2::new(3.0, 12.0)],
                 start_arrow: ArrowEnd::None,
                 end_arrow: ArrowEnd::FilledArrow,
                 dashed: false,
@@ -4566,32 +4788,75 @@ mod tests {
         // Verify compute_leader_elbow_box spacing & Top < Middle < Bottom attachment Y
         let tip = (20.0, 160.0);
         let text_center = (240.0, 160.0);
-        let (hw, hh, _, dy_top) = multiline_text_metrics(
+        let m_top = multiline_text_metrics(
             "Line 1\nSecond wider line\nLine 3",
             14.0,
-            0.62,
+            false,
             LeaderTextAttachment::Top,
         );
-        let (_, _, _, dy_mid) = multiline_text_metrics(
+        let m_mid = multiline_text_metrics(
             "Line 1\nSecond wider line\nLine 3",
             14.0,
-            0.62,
+            false,
             LeaderTextAttachment::Middle,
         );
-        let (_, _, _, dy_bot) = multiline_text_metrics(
+        let m_bot = multiline_text_metrics(
             "Line 1\nSecond wider line\nLine 3",
             14.0,
-            0.62,
+            false,
             LeaderTextAttachment::Bottom,
         );
-        let (start_top_6, el_top_6, _) =
-            compute_leader_elbow_box(text_center, hw, hh, dy_top, tip, 16.0, 6.0);
-        let (start_top_24, el_top_24, _) =
-            compute_leader_elbow_box(text_center, hw, hh, dy_top, tip, 16.0, 24.0);
-        let (start_mid, _, _) =
-            compute_leader_elbow_box(text_center, hw, hh, dy_mid, tip, 16.0, 6.0);
-        let (start_bot, _, _) =
-            compute_leader_elbow_box(text_center, hw, hh, dy_bot, tip, 16.0, 6.0);
+        let (start_top_0, _, _) = compute_leader_elbow_box(
+            text_center,
+            m_top.attach_half_w,
+            m_top.half_h,
+            m_top.attach_dy,
+            tip,
+            16.0,
+            0.0,
+        );
+        let (start_top_6, el_top_6, _) = compute_leader_elbow_box(
+            text_center,
+            m_top.attach_half_w,
+            m_top.half_h,
+            m_top.attach_dy,
+            tip,
+            16.0,
+            6.0,
+        );
+        let (start_top_24, el_top_24, _) = compute_leader_elbow_box(
+            text_center,
+            m_top.attach_half_w,
+            m_top.half_h,
+            m_top.attach_dy,
+            tip,
+            16.0,
+            24.0,
+        );
+        let (start_mid, _, _) = compute_leader_elbow_box(
+            text_center,
+            m_mid.attach_half_w,
+            m_mid.half_h,
+            m_mid.attach_dy,
+            tip,
+            16.0,
+            6.0,
+        );
+        let (start_bot, _, _) = compute_leader_elbow_box(
+            text_center,
+            m_bot.attach_half_w,
+            m_bot.half_h,
+            m_bot.attach_dy,
+            tip,
+            16.0,
+            6.0,
+        );
+        // Spacing = 0 touches the Top line directly (closer than wider Middle line!)
+        assert!((start_top_0.0 - (text_center.0 - m_top.attach_half_w)).abs() < 1e-9);
+        assert!(
+            m_top.attach_half_w < m_mid.attach_half_w,
+            "Short top line attachment should touch line 1 directly rather than widest block edge"
+        );
         assert!(
             start_top_24.0 < start_top_6.0 - 15.0 && el_top_24.unwrap().0 < el_top_6.unwrap().0 - 15.0,
             "Larger leader spacing (24px vs 6px) must pull start & elbow further away from text box"
@@ -4711,6 +4976,3319 @@ mod tests {
         assert!(restored.show_dims);
         if let ShapeGeometry::Rect { w, h, .. } = restored.geometry {
             assert!((w - 4.0).abs() < 1e-6 && (h - 3.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn detail_line_n_click_esc_finish_vertex_drag_insert_remove_and_legacy_json() {
+        use crate::editor::AnnotHandle;
+        use crate::export::{render_pdf, render_svg, ExportOptions};
+        use crate::model::{Annotation, AnnotationKind, ArrowEnd};
+
+        let proj = Project::new_empty("DetailLineTest");
+        let fl_id = proj.floors[0].id.clone();
+        let settings = AppSettings {
+            snap: true,
+            grid: true,
+            grid_step_m: 0.5,
+            show_annotations: true,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 100.0;
+        ed.viewport_mut().pan_y = 100.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // 1. Place 4 clicks with Tool::AnnotLine (no snapping!), undo 1 click with Ctrl+Z,
+        //    add a 4th click elsewhere, move cursor further, then press Esc -> finishes at last click!
+        ed.set_tool(Tool::AnnotLine);
+        ed.annot_config.start_arrow = ArrowEnd::Dot;
+        ed.annot_config.end_arrow = ArrowEnd::FilledArrow;
+        let clicks = [
+            Vec2::new(1.13, 1.27),
+            Vec2::new(4.19, 1.31),
+            Vec2::new(4.23, 3.77),
+            Vec2::new(8.0, 8.0), // will be popped via Ctrl+Z
+        ];
+        for pt in clicks {
+            let (sx, sy) = ed.viewport().w2s(pt);
+            ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+            ed.pointer_up();
+        }
+        assert_eq!(ed.annot_line_draft.as_ref().unwrap().pts.len(), 4);
+
+        // Ctrl+Z pops the 4th vertex while sketching
+        assert!(ed.undo().is_some());
+        assert_eq!(ed.annot_line_draft.as_ref().unwrap().pts.len(), 3);
+
+        // Place new 4th click at (6.61, 3.83), then move cursor to (9.0, 5.0) WITHOUT clicking
+        let p3 = Vec2::new(6.61, 3.83);
+        let (sx3, sy3) = ed.viewport().w2s(p3);
+        ed.pointer_down(f64::from(sx3), f64::from(sy3), false, false, &settings);
+        ed.pointer_up();
+        let (mx, my) = ed.viewport().w2s(Vec2::new(9.0, 5.0));
+        ed.pointer_move(f64::from(mx), f64::from(my), &settings);
+
+        // Esc finishes right at p3 (6.61, 3.83), NOT at hovered (9.0, 5.0)!
+        assert!(ed.finish_annot_line().is_some());
+        assert!(ed.annot_line_draft.is_none());
+        assert_eq!(ed.project.floor(&fl_id).unwrap().annotations.len(), 1);
+        let line_id = ed.project.floor(&fl_id).unwrap().annotations[0].id.clone();
+        if let AnnotationKind::Line { pts, .. } = &ed.project.floor(&fl_id).unwrap().annotations[0].kind {
+            assert_eq!(pts.len(), 4);
+            assert!(pts[0].dist(Vec2::new(1.13, 1.27)) < 1e-4);
+            assert!(pts[3].dist(p3) < 1e-4);
+        } else {
+            panic!("Expected Line annotation");
+        }
+
+        // Single-click + Esc cancels cleanly without creating a degenerate annotation
+        let (sx_s, sy_s) = ed.viewport().w2s(Vec2::new(2.0, 6.0));
+        ed.pointer_down(f64::from(sx_s), f64::from(sy_s), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.finish_annot_line().is_some());
+        assert_eq!(ed.project.floor(&fl_id).unwrap().annotations.len(), 1);
+
+        // 2. Switch to Select, click on the line -> all 4 vertex handles appear and can be dragged!
+        ed.set_tool(Tool::Select);
+        let (hit_x, hit_y) = ed.viewport().w2s(Vec2::new(2.6, 1.29));
+        ed.pointer_down(f64::from(hit_x), f64::from(hit_y), false, false, &settings);
+        ed.pointer_up();
+        assert_eq!(ed.selected_annotations, vec![line_id.clone()]);
+        let handles = ed.active_annot_handles();
+        assert_eq!(handles.len(), 4);
+        assert_eq!(handles[1].0, AnnotHandle::LineVertex(1));
+
+        // Drag interior vertex #1 from (4.19, 1.31) -> (3.5, 0.4)
+        let (v1x, v1y) = ed.viewport().w2s(handles[1].1);
+        let (t1x, t1y) = ed.viewport().w2s(Vec2::new(3.5, 0.4));
+        ed.pointer_down(f64::from(v1x), f64::from(v1y), false, false, &settings);
+        ed.pointer_move(f64::from(t1x), f64::from(t1y), &settings);
+        ed.pointer_up();
+        if let AnnotationKind::Line { pts, .. } = &ed.project.floor(&fl_id).unwrap().annotations[0].kind {
+            assert!(pts[1].dist(Vec2::new(3.5, 0.4)) < 1e-4);
+        }
+
+        // 3. Insert vertex on segment 0 and remove vertex 2 (both undoable)
+        ed.insert_annot_line_vertex(&line_id, 0, Vec2::new(2.3, 0.85))
+            .unwrap();
+        if let AnnotationKind::Line { pts, .. } = &ed.project.floor(&fl_id).unwrap().annotations[0].kind {
+            assert_eq!(pts.len(), 5);
+        }
+        ed.remove_annot_line_vertex(&line_id, 2).unwrap();
+        if let AnnotationKind::Line { pts, .. } = &ed.project.floor(&fl_id).unwrap().annotations[0].kind {
+            assert_eq!(pts.len(), 4);
+        }
+
+        // 4. SVG and PDF exports succeed for multi-vertex detail lines
+        let opts = ExportOptions::default();
+        let svg = render_svg(&ed.project, &fl_id, &settings, &opts).unwrap();
+        assert!(svg.contains("<polyline"));
+        let pdf = render_pdf(&ed.project, &fl_id, &settings, &opts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+
+        // 5. Legacy two-point `{ start, end }` JSON deserializes seamlessly into `pts: [start, end]`!
+        let legacy_line_json = r##"{
+            "id": "an_legacy_line",
+            "color": "#DC2626",
+            "stroke_width": 2.2,
+            "kind": {
+                "type": "line",
+                "start": { "x": 1.0, "y": 2.0 },
+                "end": { "x": 5.0, "y": 6.0 },
+                "start_arrow": "none",
+                "end_arrow": "filled_arrow",
+                "dashed": true
+            }
+        }"##;
+        let parsed: Annotation = serde_json::from_str(legacy_line_json).unwrap();
+        if let AnnotationKind::Line { pts, dashed, end_arrow, .. } = parsed.kind {
+            assert_eq!(pts, vec![Vec2::new(1.0, 2.0), Vec2::new(5.0, 6.0)]);
+            assert!(dashed);
+            assert_eq!(end_arrow, ArrowEnd::FilledArrow);
+        } else {
+            panic!("Expected legacy Line to deserialize into AnnotationKind::Line");
+        }
+    }
+
+    #[test]
+    fn polygon_area_lock_projected_gradient_matches_derivation_worked_example() {
+        use crate::geometry::{polygon_area, solve_polygon_area_lock, MIN_POLY_AREA};
+        use crate::model::VertexLock;
+
+        // Exact Section 6 worked example from `Polygon-Area-Lock-Derivation.md`:
+        // A=(0,0), B=(8,0), C=(8,3), D=(5,3), E=(5,5), F=(0,5) -> area = 34 m².
+        let orig = vec![
+            Vec2::new(0.0, 0.0), // A: Free lock (Fixed)
+            Vec2::new(8.0, 0.0), // B: X-axis lock
+            Vec2::new(8.0, 3.0), // C: Dragged -> (9, 3)
+            Vec2::new(5.0, 3.0), // D: Unlocked
+            Vec2::new(5.0, 5.0), // E: Unlocked
+            Vec2::new(0.0, 5.0), // F: Y-axis lock
+        ];
+        assert!((polygon_area(&orig) - 34.0).abs() < 1e-9);
+
+        let mut proposed = orig.clone();
+        proposed[2] = Vec2::new(9.0, 3.0);
+        let fixed_mask = [false, false, true, false, false, false];
+        let locks = [
+            VertexLock::Fixed,
+            VertexLock::AxisX,
+            VertexLock::Unlocked,
+            VertexLock::Unlocked,
+            VertexLock::Unlocked,
+            VertexLock::AxisY,
+        ];
+
+        let sol = solve_polygon_area_lock(&orig, &proposed, &fixed_mask, &locks, 34.0, MIN_POLY_AREA);
+        assert!(sol.exact, "Solver should find exact solution: {:?}", sol.failure_reason);
+        assert!((polygon_area(&sol.pts) - 34.0).abs() < 1e-9);
+
+        // Verify EVERY vertex matches the worked table in Section 6 to 6 decimal places!
+        assert!(sol.pts[0].dist(Vec2::new(0.0, 0.0)) < 1e-9); // A fixed
+        assert!((sol.pts[1].x - 7.890994).abs() < 1e-5 && sol.pts[1].y.abs() < 1e-9); // B X-axis
+        assert!(sol.pts[2].dist(Vec2::new(9.0, 3.0)) < 1e-9); // C dragged
+        assert!(sol.pts[3].dist(Vec2::new(4.927329, 2.854658)) < 1e-5); // D unlocked
+        assert!(sol.pts[4].dist(Vec2::new(4.927329, 4.818323)) < 1e-5); // E unlocked
+        assert!(sol.pts[5].x.abs() < 1e-9 && (sol.pts[5].y - 4.818323).abs() < 1e-5); // F Y-axis
+
+        // Custom axis lock along a 37° diagonal: vertex displacement must stay strictly parallel to 37°!
+        let ang = 37.0_f64.to_radians();
+        let u = Vec2::new(ang.cos(), ang.sin());
+        let locks_custom = [
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+            VertexLock::Unlocked,
+            VertexLock::AxisCustom { angle_rad: ang },
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+        ];
+        let sol_c = solve_polygon_area_lock(&orig, &proposed, &fixed_mask, &locks_custom, 34.0, MIN_POLY_AREA);
+        assert!(sol_c.exact);
+        assert!((polygon_area(&sol_c.pts) - 34.0).abs() < 1e-9);
+        let disp_d = Vec2::new(sol_c.pts[3].x - orig[3].x, sol_c.pts[3].y - orig[3].y);
+        let perp_err = (disp_d.x * u.y - disp_d.y * u.x).abs();
+        assert!(perp_err < 1e-9, "Custom axis vertex must slide strictly along angle, err={perp_err}");
+
+        // All non-dragged vertices Fixed -> fails cleanly with informative message!
+        let all_fixed = [VertexLock::Fixed; 6];
+        let sol_fail = solve_polygon_area_lock(&orig, &proposed, &fixed_mask, &all_fixed, 34.0, MIN_POLY_AREA);
+        assert!(!sol_fail.exact);
+        assert!(sol_fail.failure_reason.as_deref().is_some_and(|m| m.contains("fixed")));
+    }
+
+    #[test]
+    fn free_draw_and_triangle_smart_auto_locks_custom_axis_picker_and_area_lock() {
+        use crate::model::VertexLock;
+
+        let mut proj = Project::new_empty("SmartVertexLocksTest");
+        // Room A: axis-aligned rect (0,0)-(4,4)
+        let r_a = Footprint::new(
+            "RefRect",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        // Room B: rotated 35° rect so we have a sloped wall to snap/pick against
+        let r_b = Footprint::new(
+            "SlopedRef",
+            ShapeGeometry::Rect {
+                x: 8.0,
+                y: 0.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 35.0_f64.to_radians(),
+            },
+        );
+        let sloped_edge = r_b.geometry.wall_edge(0).unwrap();
+        let sloped_mid = Vec2::new(
+            (sloped_edge.0.x + sloped_edge.1.x) * 0.5,
+            (sloped_edge.0.y + sloped_edge.1.y) * 0.5,
+        );
+
+        let id_a = r_a.id.clone();
+        let id_b = r_b.id.clone();
+        proj.floors[0].rooms.extend([
+            Presence::new(&id_a, PresenceRole::Occupied),
+            Presence::new(&id_b, PresenceRole::Occupied),
+        ]);
+        proj.footprints.extend([r_a, r_b]);
+
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 120.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // 1. Free-Draw a 4-vertex room touching:
+        //    v0 = (4, 0) -> RefRect's corner (auto Fixed!)
+        //    v1 = (4, 2.5) -> RefRect's East vertical wall (auto AxisY!)
+        //    v2 = (6, 4) -> open space (auto Unlocked!)
+        //    v3 = sloped_mid -> SlopedRef's 35° North wall (auto AxisCustom!)
+        ed.set_tool(Tool::FreeDraw);
+        for pt in [
+            Vec2::new(4.0, 0.0),
+            Vec2::new(4.0, 2.5),
+            Vec2::new(6.0, 4.0),
+            sloped_mid,
+            Vec2::new(4.0, 0.0), // close!
+        ] {
+            let (sx, sy) = ed.viewport().w2s(pt);
+            ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+            ed.pointer_up();
+        }
+        let poly_fp = ed.anchor_footprint().unwrap().clone();
+        let poly_id = poly_fp.id.clone();
+        assert_eq!(poly_fp.vertex_lock(0), VertexLock::Fixed);
+        assert_eq!(poly_fp.vertex_lock(1), VertexLock::AxisY);
+        assert_eq!(poly_fp.vertex_lock(2), VertexLock::Unlocked);
+        assert!(matches!(poly_fp.vertex_lock(3), VertexLock::AxisCustom { .. }));
+
+        // 2. Lock area on the Free-Draw room, enter vertex-edit mode, drag v2 -> exact area preserved,
+        //    v0 stays FIXED at (4,0), v1 slides ONLY along x=4 (AxisY), v3 slides ONLY along sloped edge!
+        ed.toggle_area_lock(&poly_id, true);
+        let orig_area = ed.project.footprint(&poly_id).unwrap().geometry.area();
+        let orig_v3 = if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&poly_id).unwrap().geometry {
+            pts[3]
+        } else {
+            panic!()
+        };
+        assert!(ed.enter_poly_vertex_edit(&poly_id));
+        assert_eq!(ed.active_vertex_lock_badges().len(), 4);
+
+        let h_v2 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(2))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_v2.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(6.8, 5.2));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        ed.pointer_up();
+
+        let after_poly = ed.project.footprint(&poly_id).unwrap();
+        assert!((after_poly.geometry.area() - orig_area).abs() < AREA_EPS);
+        if let ShapeGeometry::Poly { pts } = &after_poly.geometry {
+            assert!(pts[0].dist(Vec2::new(4.0, 0.0)) < 1e-6, "Fixed v0 must not move");
+            assert!((pts[1].x - 4.0).abs() < 1e-6, "AxisY v1 must keep x=4");
+            let e_dir = Vec2::new(
+                sloped_edge.1.x - sloped_edge.0.x,
+                sloped_edge.1.y - sloped_edge.0.y,
+            );
+            let elen = e_dir.x.hypot(e_dir.y);
+            let dv3 = Vec2::new(pts[3].x - orig_v3.x, pts[3].y - orig_v3.y);
+            let cross = ((dv3.x * e_dir.y - dv3.y * e_dir.x) / elen).abs();
+            assert!(cross < 1e-6, "AxisCustom v3 must slide strictly along 35° wall, err={cross}");
+        }
+
+        // 3. Test interactive Custom Axis wall picker on v2 clicking SlopedRef's wall!
+        ed.start_custom_axis_pick(&poly_id, 2);
+        let (cx, cy) = ed.viewport().w2s(sloped_mid);
+        let pick_toast = ed.handle_custom_axis_pick_click(f64::from(cx), f64::from(cy));
+        assert!(pick_toast.is_some());
+        assert!(ed.pending_custom_axis_lock.is_none());
+        assert!(matches!(
+            ed.project.footprint(&poly_id).unwrap().vertex_lock(2),
+            VertexLock::AxisCustom { .. }
+        ));
+
+        // 4. Test Triangle auto-locks + set_area_target honoring vertex locks!
+        let tri = Footprint::new(
+            "SmartTri",
+            ShapeGeometry::Tri {
+                v: [
+                    Vec2::new(0.0, 4.0), // RefRect bottom-left corner -> auto Fixed
+                    Vec2::new(2.0, 4.0), // RefRect South horizontal wall -> auto AxisX
+                    Vec2::new(1.0, 7.0), // open space -> auto Unlocked
+                ],
+            },
+        );
+        let tri_id = tri.id.clone();
+        let pr_tri = Presence::new(&tri_id, PresenceRole::Occupied);
+        let pr_tri_id = pr_tri.id.clone();
+        ed.project.floors[0].rooms.push(pr_tri);
+        ed.project.footprints.push(tri);
+        ed.auto_infer_vertex_locks(&tri_id);
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(0), VertexLock::Fixed);
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(1), VertexLock::AxisX);
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(2), VertexLock::Unlocked);
+
+        ed.select_presence(&pr_tri_id, false);
+        assert_eq!(ed.active_vertex_lock_badges().len(), 3);
+        ed.set_area_target(&tri_id, 6.0).unwrap();
+        let tri_after = ed.project.footprint(&tri_id).unwrap();
+        assert!((tri_after.geometry.area() - 6.0).abs() < AREA_EPS);
+        if let ShapeGeometry::Tri { v } = tri_after.geometry {
+            assert!(v[0].dist(Vec2::new(0.0, 4.0)) < 1e-6, "Fixed Tri v0 must stay put");
+            assert!((v[1].y - 4.0).abs() < 1e-6, "AxisX Tri v1 must stay on y=4");
+        }
+    }
+
+    #[test]
+    fn locked_l_room_with_four_glued_walls_resizes_via_remaining_two_free_walls() {
+        use crate::geometry::walls_collinearity_error;
+        use crate::model::WallRef;
+
+        // Reproduce the exact screenshot:
+        // Room 20 (area-locked L-room) glued on 4 walls:
+        //   North (0) <-> Room 23 South (2)
+        //   InnerV (1) <-> Room 12 West (edge 2)
+        //   InnerH (2) <-> Room 12 South (edge 0)
+        //   South (4) <-> Room 24 North (0)
+        // Leaving ONLY East (3) and West (5) unglued!
+        let mut proj = Project::new_empty("MultiGluedLockedLRoom");
+        let r20 = Footprint::new(
+            "Room 20",
+            ShapeGeometry::L {
+                x: 0.0,
+                y: 2.0,
+                w: 9.0,
+                h: 3.5,
+                leg_w: 4.0,
+                leg_h: 1.5,
+                rotation: 0.0,
+            },
+        );
+        // North: y=2.0 (x=0..4), InnerV: x=4.0 (y=2..4), InnerH: y=4.0 (x=4..9),
+        // East: x=9.0 (y=4..5.5), South: y=5.5 (x=0..9), West: x=0.0 (y=2..5.5).
+        let r23 = Footprint::new(
+            "Room 23",
+            ShapeGeometry::Rect {
+                x: 0.5,
+                y: 0.0,
+                w: 3.5,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        let r12 = Footprint::new(
+            "Room 12",
+            ShapeGeometry::Tri {
+                v: [
+                    Vec2::new(4.0, 4.0),
+                    Vec2::new(7.5, 4.0),
+                    Vec2::new(4.0, -3.0),
+                ],
+            },
+        );
+        let r24 = Footprint::new(
+            "Room 24",
+            ShapeGeometry::Rect {
+                x: 2.0,
+                y: 5.5,
+                w: 4.0,
+                h: 2.2,
+                rotation: 0.0,
+            },
+        );
+
+        let id20 = r20.id.clone();
+        let id23 = r23.id.clone();
+        let id12 = r12.id.clone();
+        let id24 = r24.id.clone();
+        let pr20 = Presence::new(&id20, PresenceRole::Occupied);
+        let pr20_id = pr20.id.clone();
+        proj.floors[0].rooms.extend([
+            pr20,
+            Presence::new(&id23, PresenceRole::Occupied),
+            Presence::new(&id12, PresenceRole::Occupied),
+            Presence::new(&id24, PresenceRole::Occupied),
+        ]);
+        proj.footprints.extend([r20, r23, r12, r24]);
+
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 220.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // Glue all 4 walls!
+        ed.glue_walls(
+            WallRef { fp_id: id20.clone(), edge_index: 0 },
+            WallRef { fp_id: id23.clone(), edge_index: 2 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: id20.clone(), edge_index: 1 },
+            WallRef { fp_id: id12.clone(), edge_index: 2 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: id20.clone(), edge_index: 2 },
+            WallRef { fp_id: id12.clone(), edge_index: 0 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: id20.clone(), edge_index: 4 },
+            WallRef { fp_id: id24.clone(), edge_index: 0 },
+        )
+        .unwrap();
+
+        // Area-lock Room 20!
+        ed.toggle_area_lock(&id20, true);
+        let target_area = ed.project.footprint(&id20).unwrap().geometry.area();
+        ed.select_presence(&pr20_id, false);
+
+        // 1. Drag East wall (HandleId::E) right from x=9.0 -> x=11.0!
+        //    MUST succeed with ZERO warning, keeping N/InnerV/InnerH/S glued & compensating via West!
+        let h_e = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_e.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(11.0, h_e.pos.y));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "Dragging free East wall on 4-glued locked L-room must compensate via free West wall, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+
+        let fp20 = ed.project.footprint(&id20).unwrap();
+        assert!((fp20.geometry.area() - target_area).abs() < AREA_EPS);
+        if let ShapeGeometry::L { x, w, y, h, leg_w, leg_h, .. } = fp20.geometry {
+            assert!((x + w - 11.0).abs() < 1e-6, "East wall must move to 11.0");
+            assert!(x > 0.5, "West wall must shift right to compensate locked area, got x={x}");
+            assert!((x + leg_w - 4.0).abs() < 1e-6, "InnerV must stay glued at x=4.0");
+            assert!((y - 2.0).abs() < 1e-6, "North must stay glued at y=2.0");
+            assert!((y + h - leg_h - 4.0).abs() < 1e-6, "InnerH must stay glued at y=4.0");
+            assert!((y + h - 5.5).abs() < 1e-6, "South must stay glued at y=5.5");
+        }
+
+        // 2. Drag West wall (HandleId::W) left to x=-1.0 -> East wall compensates smoothly!
+        let h_w = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::W)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_w.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(-1.0, h_w.pos.y));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        ed.pointer_up();
+        assert!((ed.project.footprint(&id20).unwrap().geometry.area() - target_area).abs() < AREA_EPS);
+
+        // Verify ALL 4 glues remained 100% collinear!
+        for g in &ed.project.glues {
+            let ea = ed.project.footprint(&g.a.fp_id).unwrap().geometry.wall_edge(g.a.edge_index).unwrap();
+            let eb = ed.project.footprint(&g.b.fp_id).unwrap().geometry.wall_edge(g.b.edge_index).unwrap();
+            let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+            assert!(cross < 1e-6 && dist < 1e-6);
+        }
+    }
+
+    #[test]
+    fn only_unlocked_vertex_glides_smoothly_along_iso_area_rail_on_freedraw_and_triangle() {
+        use crate::model::VertexLock;
+
+        let mut proj = Project::new_empty("IsoAreaGlideTest");
+
+        // 1. Reproduce Room 39 screenshot: 5-vertex house-shaped Free-Draw room with 4 Fixed
+        //    lower/side vertices and ONLY the top apex Unlocked!
+        let mut house = Footprint::new(
+            "Room 39",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(0.0, 4.0),   // v0: bottom-left (Fixed)
+                    Vec2::new(3.0, 4.0),   // v1: bottom-right (Fixed)
+                    Vec2::new(3.0, 1.5),   // v2: right eave (Fixed)
+                    Vec2::new(1.5, -1.5),  // v3: top peak (Unlocked!)
+                    Vec2::new(0.0, 1.5),   // v4: left eave (Fixed)
+                ],
+            },
+        );
+        house.vertex_locks = vec![
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+            VertexLock::Unlocked,
+            VertexLock::Fixed,
+        ];
+        // Nearby reference Rect with vertical West wall at x = 6.0 to test snapping along the iso-area rail!
+        let snap_ref = Footprint::new(
+            "Ref Wall",
+            ShapeGeometry::Rect {
+                x: 6.0,
+                y: -3.0,
+                w: 2.0,
+                h: 6.0,
+                rotation: 0.0,
+            },
+        );
+        // 2. Sloped-chord 5-vertex pentagon where chord v2(5,2)->v4(1,4) is tilted!
+        let mut sloped_poly = Footprint::new(
+            "Sloped Pent",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(10.0, 0.0),
+                    Vec2::new(14.0, 0.0),
+                    Vec2::new(15.0, 2.0), // v2 (Fixed)
+                    Vec2::new(13.0, 5.0), // v3 (Unlocked!)
+                    Vec2::new(11.0, 4.0), // v4 (Fixed)
+                ],
+            },
+        );
+        sloped_poly.vertex_locks = vec![
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+            VertexLock::Unlocked,
+            VertexLock::Fixed,
+        ];
+        // 3. Triangle with 37°-sloped base (v0, v1 Fixed; v2 Unlocked!)
+        let base_ang = 37.0_f64.to_radians();
+        let mut tri = Footprint::new(
+            "Sloped Tri",
+            ShapeGeometry::Tri {
+                v: [
+                    Vec2::new(20.0, 0.0),
+                    Vec2::new(20.0 + 4.0 * base_ang.cos(), 4.0 * base_ang.sin()),
+                    Vec2::new(21.0, 4.0),
+                ],
+            },
+        );
+        tri.vertex_locks = vec![VertexLock::Fixed, VertexLock::Fixed, VertexLock::Unlocked];
+        // 4. Concave U-room (5 vertices Fixed, inner vertex v3 Unlocked) to verify self-intersection guard!
+        let mut concave = Footprint::new(
+            "Concave Guard",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(30.0, 0.0), // v0 Fixed
+                    Vec2::new(36.0, 0.0), // v1 Fixed
+                    Vec2::new(36.0, 5.0), // v2 Fixed
+                    Vec2::new(34.0, 2.0), // v3 Unlocked (moving far left crosses v4->v5!)
+                    Vec2::new(32.0, 5.0), // v4 Fixed
+                    Vec2::new(30.0, 5.0), // v5 Fixed
+                ],
+            },
+        );
+        concave.vertex_locks = vec![
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+            VertexLock::Unlocked,
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+        ];
+        // 5. Zero-gradient other-vertex fallback: Quad where v0, v1 Fixed, v2 has AxisY while chord
+        //    v1(44,0)->v3(44,4) is vertical so g_2 is horizontal (P_2 g_2 = 0); dragging v3 glides!
+        let mut zero_grad = Footprint::new(
+            "Zero Grad Fallback",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(40.0, 0.0), // v0 Fixed
+                    Vec2::new(44.0, 0.0), // v1 Fixed
+                    Vec2::new(46.0, 2.0), // v2 AxisY (zero projected gradient on vertical v1->v3!)
+                    Vec2::new(44.0, 4.0), // v3 Unlocked
+                ],
+            },
+        );
+        zero_grad.vertex_locks = vec![
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+            VertexLock::AxisY,
+            VertexLock::Unlocked,
+        ];
+
+        let house_id = house.id.clone();
+        let sloped_id = sloped_poly.id.clone();
+        let tri_id = tri.id.clone();
+        let concave_id = concave.id.clone();
+        let zg_id = zero_grad.id.clone();
+
+        let pr_house = Presence::new(&house_id, PresenceRole::Occupied);
+        let pr_sloped = Presence::new(&sloped_id, PresenceRole::Occupied);
+        let pr_tri = Presence::new(&tri_id, PresenceRole::Occupied);
+        let pr_concave = Presence::new(&concave_id, PresenceRole::Occupied);
+        let pr_zg = Presence::new(&zg_id, PresenceRole::Occupied);
+        let pr_house_id = pr_house.id.clone();
+        let pr_sloped_id = pr_sloped.id.clone();
+        let pr_tri_id = pr_tri.id.clone();
+        let pr_concave_id = pr_concave.id.clone();
+        let pr_zg_id = pr_zg.id.clone();
+
+        proj.floors[0].rooms.extend([
+            pr_house,
+            Presence::new(&snap_ref.id, PresenceRole::Occupied),
+            pr_sloped,
+            pr_tri,
+            pr_concave,
+            pr_zg,
+        ]);
+        proj.footprints
+            .extend([house, snap_ref, sloped_poly, tri, concave, zero_grad]);
+
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 220.0;
+        ed.viewport_mut().zoom = 40.0;
+        let no_snap_settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let snap_settings = AppSettings {
+            snap: true,
+            grid: false,
+            ..AppSettings::default()
+        };
+
+        // --- Case 1: Room 39 peak glides smoothly along horizontal iso-area rail y = -1.5 ---
+        ed.toggle_area_lock(&house_id, true);
+        let house_area = ed.project.footprint(&house_id).unwrap().geometry.area();
+        ed.select_presence(&pr_house_id, false);
+        assert!(ed.enter_poly_vertex_edit(&house_id));
+        let h_peak = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(3))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_peak.pos);
+        // Drag mouse far right AND downward (8.0, 2.5) — way off the rail!
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(8.0, 2.5));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &no_snap_settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &no_snap_settings);
+        assert!(
+            !ed.poly_drag_rejected && ed.glue_drag_warning.is_none(),
+            "Only-unlocked vertex must glide smoothly with ZERO rejection/warning, got rej={} warn={:?}",
+            ed.poly_drag_rejected,
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+        let house_after = ed.project.footprint(&house_id).unwrap();
+        assert!((house_after.geometry.area() - house_area).abs() < AREA_EPS);
+        if let ShapeGeometry::Poly { pts } = &house_after.geometry {
+            assert!(
+                pts[3].dist(Vec2::new(8.0, -1.5)) < 1e-6,
+                "Peak must glide to (8.0, -1.5) parallel to eave chord, got {:?}",
+                pts[3]
+            );
+            // All 4 Fixed vertices untouched
+            assert!(pts[0].dist(Vec2::new(0.0, 4.0)) < 1e-9);
+            assert!(pts[2].dist(Vec2::new(3.0, 1.5)) < 1e-9);
+        }
+
+        // Now drag peak back near Ref Wall's x = 6.0 with snapping ON (mouse offset vertically at y = 2.0)!
+        let h_peak2 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(3))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_peak2.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(6.05, 2.0));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &snap_settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &snap_settings);
+        assert!(ed.glue_drag_warning.is_none() && !ed.poly_drag_rejected);
+        ed.pointer_up();
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&house_id).unwrap().geometry {
+            assert!(
+                pts[3].dist(Vec2::new(6.0, -1.5)) < 1e-6,
+                "Peak should snap cleanly to x=6.0 along iso-area rail, got {:?}",
+                pts[3]
+            );
+        }
+
+        // --- Case 2: Sloped-chord 5-vertex pentagon glides along tilted chord v2(15,2)->v4(11,4) ---
+        ed.toggle_area_lock(&sloped_id, true);
+        let sloped_area = ed.project.footprint(&sloped_id).unwrap().geometry.area();
+        ed.select_presence(&pr_sloped_id, false);
+        assert!(ed.enter_poly_vertex_edit(&sloped_id));
+        let h_sv3 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(3))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_sv3.pos);
+        // Chord dir e = (-4, 2) -> unit (-2/√5, 1/√5). Move along chord by -2*e_unit AND +3m perp!
+        let e = Vec2::new(-4.0, 2.0);
+        let elen = e.x.hypot(e.y);
+        let eu = Vec2::new(e.x / elen, e.y / elen);
+        let ep = Vec2::new(-eu.y, eu.x);
+        let expected_v3 = Vec2::new(13.0 - 2.0 * eu.x, 5.0 - 2.0 * eu.y);
+        let mouse_pt = Vec2::new(expected_v3.x + 3.0 * ep.x, expected_v3.y + 3.0 * ep.y);
+        let (tx, ty) = ed.viewport().w2s(mouse_pt);
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &no_snap_settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &no_snap_settings);
+        assert!(ed.glue_drag_warning.is_none() && !ed.poly_drag_rejected);
+        ed.pointer_up();
+        let sloped_after = ed.project.footprint(&sloped_id).unwrap();
+        assert!((sloped_after.geometry.area() - sloped_area).abs() < AREA_EPS);
+        if let ShapeGeometry::Poly { pts } = &sloped_after.geometry {
+            assert!(
+                pts[3].dist(expected_v3) < 1e-6,
+                "Expected sloped iso-area glide to {expected_v3:?}, got {:?}",
+                pts[3]
+            );
+        }
+
+        // --- Case 3: Triangle with 2 Fixed vertices on 37°-sloped base glides smoothly ---
+        ed.toggle_area_lock(&tri_id, true);
+        let tri_area = ed.project.footprint(&tri_id).unwrap().geometry.area();
+        ed.select_presence(&pr_tri_id, false);
+        let h_tv2 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(2))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_tv2.pos);
+        let bu = Vec2::new(base_ang.cos(), base_ang.sin());
+        let bp = Vec2::new(-bu.y, bu.x);
+        let expected_tri_v2 = Vec2::new(21.0 + 3.5 * bu.x, 4.0 + 3.5 * bu.y);
+        let tri_mouse = Vec2::new(
+            expected_tri_v2.x + 2.5 * bp.x,
+            expected_tri_v2.y + 2.5 * bp.y,
+        );
+        let (tx, ty) = ed.viewport().w2s(tri_mouse);
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &no_snap_settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &no_snap_settings);
+        assert!(ed.glue_drag_warning.is_none());
+        ed.pointer_up();
+        let tri_after = ed.project.footprint(&tri_id).unwrap();
+        assert!((tri_after.geometry.area() - tri_area).abs() < AREA_EPS);
+        if let ShapeGeometry::Tri { v } = tri_after.geometry {
+            assert!(
+                v[2].dist(expected_tri_v2) < 1e-6,
+                "Triangle apex must glide along 37° parallel rail to {expected_tri_v2:?}, got {:?}",
+                v[2]
+            );
+        }
+
+        // --- Case 4: Concave polygon rail drag crossing another wall rejects cleanly ---
+        ed.toggle_area_lock(&concave_id, true);
+        let concave_area = ed.project.footprint(&concave_id).unwrap().geometry.area();
+        ed.select_presence(&pr_concave_id, false);
+        assert!(ed.enter_poly_vertex_edit(&concave_id));
+        let h_cv3 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(3))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_cv3.pos);
+        // Drag slightly right (34.5, 2.0) -> valid glide along y = 2.0!
+        let (ok_x, ok_y) = ed.viewport().w2s(Vec2::new(34.5, 2.0));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &no_snap_settings);
+        ed.pointer_move(f64::from(ok_x), f64::from(ok_y), &no_snap_settings);
+        assert!(ed.glue_drag_warning.is_none() && !ed.poly_drag_rejected);
+        // Drag far left (25.0, 2.0) across the left vertical wall -> MUST reject self-intersection!
+        let (bad_x, bad_y) = ed.viewport().w2s(Vec2::new(25.0, 2.0));
+        ed.pointer_move(f64::from(bad_x), f64::from(bad_y), &no_snap_settings);
+        assert!(ed.poly_drag_rejected);
+        assert!(ed
+            .glue_drag_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("overlap")));
+        ed.pointer_up();
+        // Last valid position (34.5, 2.0) preserved with exact area!
+        let c_after = ed.project.footprint(&concave_id).unwrap();
+        assert!((c_after.geometry.area() - concave_area).abs() < AREA_EPS);
+        if let ShapeGeometry::Poly { pts } = &c_after.geometry {
+            assert!(pts[3].dist(Vec2::new(34.5, 2.0)) < 1e-6);
+        }
+
+        // --- Case 5: Zero-gradient other-vertex fallback still glides smoothly ---
+        ed.toggle_area_lock(&zg_id, true);
+        let zg_area = ed.project.footprint(&zg_id).unwrap().geometry.area();
+        ed.select_presence(&pr_zg_id, false);
+        assert!(ed.enter_poly_vertex_edit(&zg_id));
+        let h_zv3 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(3))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_zv3.pos);
+        // Chord v2(46,2)->v0(40,0) has direction (-6, -2). Drag v3 off-rail -> glides along chord!
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(41.0, 5.0));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &no_snap_settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &no_snap_settings);
+        assert!(
+            ed.glue_drag_warning.is_none() && !ed.poly_drag_rejected,
+            "Zero-gradient other vertex should glide smoothly instead of deadlocking, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+        let zg_after = ed.project.footprint(&zg_id).unwrap();
+        assert!((zg_after.geometry.area() - zg_area).abs() < AREA_EPS);
+        if let ShapeGeometry::Poly { pts } = &zg_after.geometry {
+            assert!(pts[3].dist(Vec2::new(44.0, 4.0)) > 0.5, "v3 must have actually moved along rail");
+        }
+    }
+
+    #[test]
+    fn shift_respect_constraint_bind_live_mid_drag_snap_and_release() {
+        use crate::model::{VertexLock, WallRef};
+
+        let mut proj = Project::new_empty("ShiftConstraintBindTest");
+
+        // 5-vertex Free-Draw room with every lock type represented:
+        // v0: Fixed, v1: AxisX, v2: AxisY, v3: AxisCustom(35°), v4: Unlocked
+        let ang35 = 35.0_f64.to_radians();
+        let mut poly = Footprint::new(
+            "Locked Poly",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(0.0, 0.0),  // v0 Fixed
+                    Vec2::new(4.0, 0.0),  // v1 AxisX
+                    Vec2::new(6.0, 3.0),  // v2 AxisY
+                    Vec2::new(4.0, 6.0),  // v3 AxisCustom(35°)
+                    Vec2::new(0.0, 5.0),  // v4 Unlocked
+                ],
+            },
+        );
+        poly.vertex_locks = vec![
+            VertexLock::Fixed,
+            VertexLock::AxisX,
+            VertexLock::AxisY,
+            VertexLock::AxisCustom { angle_rad: ang35 },
+            VertexLock::Unlocked,
+        ];
+
+        // Triangle with AxisCustom(45°) apex and glued horizontal base
+        let mut tri = Footprint::new(
+            "Shift Tri",
+            ShapeGeometry::Tri {
+                v: [
+                    Vec2::new(12.0, 4.0), // v0 Fixed (on glued base)
+                    Vec2::new(16.0, 4.0), // v1 AxisX (on glued base)
+                    Vec2::new(14.0, 0.0), // v2 AxisCustom(45°)
+                ],
+            },
+        );
+        tri.vertex_locks = vec![
+            VertexLock::Fixed,
+            VertexLock::AxisX,
+            VertexLock::AxisCustom {
+                angle_rad: std::f64::consts::FRAC_PI_4,
+            },
+        ];
+        let base_rect = Footprint::new(
+            "Tri Base",
+            ShapeGeometry::Rect {
+                x: 12.0,
+                y: 4.0,
+                w: 4.0,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+
+        let poly_id = poly.id.clone();
+        let tri_id = tri.id.clone();
+        let base_id = base_rect.id.clone();
+        let pr_poly = Presence::new(&poly_id, PresenceRole::Occupied);
+        let pr_tri = Presence::new(&tri_id, PresenceRole::Occupied);
+        let pr_poly_id = pr_poly.id.clone();
+        let pr_tri_id = pr_tri.id.clone();
+        proj.floors[0].rooms.extend([
+            pr_poly,
+            pr_tri,
+            Presence::new(&base_id, PresenceRole::Occupied),
+        ]);
+        proj.footprints.extend([poly, tri, base_rect]);
+
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 100.0;
+        ed.viewport_mut().pan_y = 100.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // 1. Area Lock OFF — Drag AxisX vertex v1 freely from (4,0) to (7.5, -2.5),
+        //    then press Shift mid-drag WITHOUT moving mouse -> snaps instantly to (7.5, 0.0)!
+        //    Release Shift mid-drag WITHOUT moving mouse -> returns instantly to (7.5, -2.5)!
+        ed.select_presence(&pr_poly_id, false);
+        assert!(ed.enter_poly_vertex_edit(&poly_id));
+        let h_v1 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(1))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_v1.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(7.5, -2.5));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&poly_id).unwrap().geometry {
+            assert!(pts[1].dist(Vec2::new(7.5, -2.5)) < 1e-6);
+        }
+        // Press Shift mid-drag!
+        ed.shift_held = true;
+        ed.refresh_active_gesture(&settings);
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&poly_id).unwrap().geometry {
+            assert!(
+                pts[1].dist(Vec2::new(7.5, 0.0)) < 1e-6,
+                "Pressing Shift mid-drag must snap AxisX vertex onto y=0 through original (4,0), got {:?}",
+                pts[1]
+            );
+        }
+        // Release Shift mid-drag!
+        ed.shift_held = false;
+        ed.refresh_active_gesture(&settings);
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&poly_id).unwrap().geometry {
+            assert!(pts[1].dist(Vec2::new(7.5, -2.5)) < 1e-6);
+        }
+        // Press Shift again and finish drag!
+        ed.shift_held = true;
+        ed.refresh_active_gesture(&settings);
+        ed.pointer_up();
+        ed.shift_held = false;
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&poly_id).unwrap().geometry {
+            assert!(pts[1].dist(Vec2::new(7.5, 0.0)) < 1e-6);
+        }
+        ed.undo();
+
+        // 2. Drag AxisCustom(35°) vertex v3 freely from (4,6), press Shift -> projects strictly onto
+        //    35° line passing through original (4,6)!
+        let h_v3 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(3))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_v3.pos);
+        let target_raw = Vec2::new(6.0, 9.0);
+        let (tx, ty) = ed.viewport().w2s(target_raw);
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        ed.shift_held = true;
+        ed.refresh_active_gesture(&settings);
+        ed.pointer_up();
+        ed.shift_held = false;
+        let u35 = Vec2::new(ang35.cos(), ang35.sin());
+        let expected_t = (target_raw.x - 4.0) * u35.x + (target_raw.y - 6.0) * u35.y;
+        let expected_v3 = Vec2::new(4.0 + expected_t * u35.x, 6.0 + expected_t * u35.y);
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&poly_id).unwrap().geometry {
+            assert!(
+                pts[3].dist(expected_v3) < 1e-6,
+                "AxisCustom(35°) Shift snap must land at {expected_v3:?}, got {:?}",
+                pts[3]
+            );
+        }
+        ed.undo();
+
+        // 3. Drag Fixed vertex v0 freely to (-2, -2) (allowed without Shift!), press Shift mid-drag ->
+        //    instantly pins back to original (0, 0)!
+        let h_v0 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(0))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_v0.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(-2.0, -2.0));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&poly_id).unwrap().geometry {
+            assert!(pts[0].dist(Vec2::new(-2.0, -2.0)) < 1e-6);
+        }
+        ed.shift_held = true;
+        ed.refresh_active_gesture(&settings);
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&poly_id).unwrap().geometry {
+            assert!(
+                pts[0].dist(Vec2::new(0.0, 0.0)) < 1e-6,
+                "Shift on Fixed vertex must snap back to original (0,0), got {:?}",
+                pts[0]
+            );
+        }
+        ed.cancel_gesture();
+        ed.shift_held = false;
+
+        // 4. Combined Shift + Area Lock ON: drag AxisX vertex v1 off-axis, press Shift ->
+        //    v1 snaps onto y=0 AND unlocked v4 re-solves to maintain EXACT locked area!
+        ed.toggle_area_lock(&poly_id, true);
+        let locked_area = ed.project.footprint(&poly_id).unwrap().geometry.area();
+        let h_v1_b = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(1))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_v1_b.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(5.5, -1.5));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!((ed.project.footprint(&poly_id).unwrap().geometry.area() - locked_area).abs() < AREA_EPS);
+        ed.shift_held = true;
+        ed.refresh_active_gesture(&settings);
+        assert!(ed.glue_drag_warning.is_none());
+        let after_shift = ed.project.footprint(&poly_id).unwrap();
+        assert!((after_shift.geometry.area() - locked_area).abs() < AREA_EPS);
+        if let ShapeGeometry::Poly { pts } = &after_shift.geometry {
+            assert!(
+                pts[1].dist(Vec2::new(5.5, 0.0)) < 1e-6,
+                "Combined Shift + Area Lock must keep v1 on y=0 at (5.5,0), got {:?}",
+                pts[1]
+            );
+            assert!(pts[0].dist(Vec2::new(0.0, 0.0)) < 1e-6, "Fixed v0 must stay fixed");
+        }
+        ed.pointer_up();
+        ed.shift_held = false;
+
+        // 5. Triangle Shift bind (both unglued AxisCustom apex AND glued Fixed base vertex!)
+        ed.glue_walls(
+            WallRef {
+                fp_id: tri_id.clone(),
+                edge_index: 0,
+            },
+            WallRef {
+                fp_id: base_id.clone(),
+                edge_index: 0,
+            },
+        )
+        .unwrap();
+        ed.select_presence(&pr_tri_id, false);
+        // 5a: Drag unglued apex v2 (AxisCustom 45° at (14, 0)) to (16, 0) then press Shift ->
+        //     projects onto 45° line through (14, 0) -> (15, 1)!
+        let h_tv2 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(2))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_tv2.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(16.0, 0.0));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        ed.shift_held = true;
+        ed.refresh_active_gesture(&settings);
+        ed.pointer_up();
+        ed.shift_held = false;
+        if let ShapeGeometry::Tri { v } = ed.project.footprint(&tri_id).unwrap().geometry {
+            assert!(
+                v[2].dist(Vec2::new(15.0, 1.0)) < 1e-6,
+                "Triangle apex Shift bind on 45° axis expected (15,1), got {:?}",
+                v[2]
+            );
+        }
+        // 5b: Drag glued base vertex v0 (Fixed at (12, 4)) along glued y=4 rail to (10, 4),
+        //     press Shift -> pins straight back to (12, 4)!
+        let h_tv0 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(0))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_tv0.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(10.0, 4.0));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        if let ShapeGeometry::Tri { v } = ed.project.footprint(&tri_id).unwrap().geometry {
+            assert!(v[0].dist(Vec2::new(10.0, 4.0)) < 1e-6);
+        }
+        ed.shift_held = true;
+        ed.refresh_active_gesture(&settings);
+        if let ShapeGeometry::Tri { v } = ed.project.footprint(&tri_id).unwrap().geometry {
+            assert!(
+                v[0].dist(Vec2::new(12.0, 4.0)) < 1e-6,
+                "Shift on glued Fixed vertex must pin back to (12,4), got {:?}",
+                v[0]
+            );
+        }
+        ed.cancel_gesture();
+        ed.shift_held = false;
+    }
+
+    #[test]
+    fn glued_l_room_and_rect_set_area_target_free_walls_first_and_kill_switch_fallback() {
+        use crate::geometry::walls_collinearity_error;
+        use crate::model::WallRef;
+
+        // Reproduce Room 41 screenshot:
+        // Room 41 (L-room, 22.37 m² area-locked) glued on 4 walls:
+        //   North (0) <-> Room 44 South (2)
+        //   InnerV (1) <-> Room 42 West (edge 2)
+        //   InnerH (2) <-> Room 42 South (edge 0)
+        //   South (4) <-> Room 43 North (0)
+        // Leaving ONLY East (3) and West (5) free!
+        let mut proj = Project::new_empty("GluedSetAreaTargetTest");
+        let r41 = Footprint::new(
+            "Room 41",
+            ShapeGeometry::L {
+                x: 0.0,
+                y: 2.0,
+                w: 10.0,
+                h: 3.7,
+                leg_w: 2.0,
+                leg_h: 1.85,
+                rotation: 0.0,
+            },
+        );
+        // Area = 2.0 * 3.7 + 8.0 * 1.85 = 7.4 + 14.8 = 22.20 m².
+        let r44 = Footprint::new(
+            "Room 44",
+            ShapeGeometry::Rect {
+                x: -1.0,
+                y: 0.0,
+                w: 3.0,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        let r42 = Footprint::new(
+            "Room 42",
+            ShapeGeometry::Tri {
+                v: [
+                    Vec2::new(2.0, 3.85),
+                    Vec2::new(6.2, 3.85),
+                    Vec2::new(2.0, 0.35),
+                ],
+            },
+        );
+        let r43 = Footprint::new(
+            "Room 43",
+            ShapeGeometry::Rect {
+                x: -0.5,
+                y: 5.7,
+                w: 4.5,
+                h: 1.85,
+                rotation: 0.0,
+            },
+        );
+
+        let id41 = r41.id.clone();
+        let id44 = r44.id.clone();
+        let id42 = r42.id.clone();
+        let id43 = r43.id.clone();
+        proj.floors[0].rooms.extend([
+            Presence::new(&id41, PresenceRole::Occupied),
+            Presence::new(&id44, PresenceRole::Occupied),
+            Presence::new(&id42, PresenceRole::Occupied),
+            Presence::new(&id43, PresenceRole::Occupied),
+        ]);
+        proj.footprints.extend([r41, r44, r42, r43]);
+
+        let mut ed = EditorState::open(proj);
+        ed.glue_walls(
+            WallRef { fp_id: id41.clone(), edge_index: 0 },
+            WallRef { fp_id: id44.clone(), edge_index: 2 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: id41.clone(), edge_index: 1 },
+            WallRef { fp_id: id42.clone(), edge_index: 2 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: id41.clone(), edge_index: 2 },
+            WallRef { fp_id: id42.clone(), edge_index: 0 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: id41.clone(), edge_index: 4 },
+            WallRef { fp_id: id43.clone(), edge_index: 0 },
+        )
+        .unwrap();
+        ed.toggle_area_lock(&id41, true);
+
+        let orig44 = ed.project.footprint(&id44).unwrap().geometry.clone();
+        let orig42 = ed.project.footprint(&id42).unwrap().geometry.clone();
+        let orig43 = ed.project.footprint(&id43).unwrap().geometry.clone();
+
+        let assert_all_glues_collinear = |editor: &EditorState| {
+            for g in &editor.project.glues {
+                let ea = editor.project.footprint(&g.a.fp_id).unwrap().geometry.wall_edge(g.a.edge_index).unwrap();
+                let eb = editor.project.footprint(&g.b.fp_id).unwrap().geometry.wall_edge(g.b.edge_index).unwrap();
+                let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+                assert!(cross < 1e-6 && dist < 1e-6, "Glue broke: cross={cross} dist={dist}");
+            }
+        };
+
+        // 1. Grow Room 41 from 22.20 m² -> 28.00 m²: ONLY free walls (East & West) move!
+        //    All 3 glued neighbor rooms stay 100% UNCHANGED!
+        ed.set_area_target(&id41, 28.0).unwrap();
+        let g41_big = ed.project.footprint(&id41).unwrap().geometry.clone();
+        assert!((g41_big.area() - 28.0).abs() < AREA_EPS);
+        assert_eq!(ed.project.footprint(&id44).unwrap().geometry, orig44);
+        assert_eq!(ed.project.footprint(&id42).unwrap().geometry, orig42);
+        assert_eq!(ed.project.footprint(&id43).unwrap().geometry, orig43);
+        if let ShapeGeometry::L { x, y, w, h, leg_w, leg_h, .. } = g41_big {
+            assert!(x < 0.0, "Free West wall should expand left");
+            assert!(x + w > 10.0, "Free East wall should expand right");
+            assert!((y - 2.0).abs() < 1e-6, "Glued North wall must stay at y=2.0");
+            assert!((x + leg_w - 2.0).abs() < 1e-6, "Glued InnerV must stay at x=2.0");
+            assert!((y + h - leg_h - 3.85).abs() < 1e-6, "Glued InnerH must stay at y=3.85");
+            assert!((y + h - 5.7).abs() < 1e-6, "Glued South wall must stay at y=5.7");
+        }
+        assert_all_glues_collinear(&ed);
+
+        // 2. Shrink Room 41 from 28.00 m² -> 10.00 m² (West hits MIN_DIM first, East absorbs rest!):
+        //    STILL zero glued walls moved orthogonally!
+        ed.set_area_target(&id41, 10.0).unwrap();
+        let g41_small = ed.project.footprint(&id41).unwrap().geometry.clone();
+        assert!((g41_small.area() - 10.0).abs() < AREA_EPS);
+        assert_eq!(ed.project.footprint(&id44).unwrap().geometry, orig44);
+        assert_eq!(ed.project.footprint(&id42).unwrap().geometry, orig42);
+        assert_eq!(ed.project.footprint(&id43).unwrap().geometry, orig43);
+        assert_all_glues_collinear(&ed);
+
+        // 3. Shrink BELOW free-wall minimum (min with N/InnerV/InnerH/S fixed is 0.5*3.7 + 0.5*1.85 = 2.775 m²):
+        //    Target = 2.20 m²!
+        //    3a. Kill switch OFF (`false`) -> MUST error cleanly without mutating anything!
+        assert!(ed.set_area_target_with_fallback(&id41, 2.20, false).is_err());
+        assert_eq!(ed.project.footprint(&id41).unwrap().geometry, g41_small);
+        assert_eq!(ed.project.footprint(&id43).unwrap().geometry, orig43);
+        //    3b. Kill switch ON (`true`) -> Pass 2 last resort adjusts 1 glued wall + partner cleanly!
+        let fallback_toast = ed.set_area_target_with_fallback(&id41, 2.20, true).unwrap();
+        assert!(fallback_toast.is_some());
+        assert!((ed.project.footprint(&id41).unwrap().geometry.area() - 2.20).abs() < AREA_EPS);
+        assert_all_glues_collinear(&ed);
+        // Single Undo restores BOTH Room 41 and the shifted neighbor atomically!
+        ed.undo();
+        assert_eq!(ed.project.footprint(&id41).unwrap().geometry, g41_small);
+        assert_eq!(ed.project.footprint(&id44).unwrap().geometry, orig44);
+        assert_eq!(ed.project.footprint(&id43).unwrap().geometry, orig43);
+
+        // 4. Rotated 35° glued L-room + notch Rect: `set_area_target` adjusts free walls at 35° cleanly!
+        let rot = 35.0_f64.to_radians();
+        let l_rot = Footprint::new(
+            "RotL",
+            ShapeGeometry::L {
+                x: 20.0,
+                y: 0.0,
+                w: 6.0,
+                h: 5.0,
+                leg_w: 2.0,
+                leg_h: 2.0,
+                rotation: rot,
+            },
+        );
+        // Place notch rect rigidly matching the L-room's rotated inner notch [22..26] x [0..3]
+        let l_piv = l_rot.geometry.rotation_pivot();
+        let r_notch_unrot = ShapeGeometry::Rect {
+            x: 22.0,
+            y: 0.0,
+            w: 4.0,
+            h: 3.0,
+            rotation: 0.0,
+        };
+        let r_rot = Footprint::new("RotNotch", r_notch_unrot.rotate_around(l_piv, rot));
+        let l_rot_id = l_rot.id.clone();
+        let r_rot_id = r_rot.id.clone();
+        ed.project.floors[0].rooms.extend([
+            Presence::new(&l_rot_id, PresenceRole::Occupied),
+            Presence::new(&r_rot_id, PresenceRole::Occupied),
+        ]);
+        ed.project.footprints.extend([l_rot, r_rot]);
+        ed.glue_walls(
+            WallRef { fp_id: l_rot_id.clone(), edge_index: 1 },
+            WallRef { fp_id: r_rot_id.clone(), edge_index: 3 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: l_rot_id.clone(), edge_index: 2 },
+            WallRef { fp_id: r_rot_id.clone(), edge_index: 2 },
+        )
+        .unwrap();
+        let orig_r_rot = ed.project.footprint(&r_rot_id).unwrap().geometry.clone();
+        ed.set_area_target(&l_rot_id, 26.0).unwrap();
+        assert!((ed.project.footprint(&l_rot_id).unwrap().geometry.area() - 26.0).abs() < AREA_EPS);
+        assert_eq!(
+            ed.project.footprint(&r_rot_id).unwrap().geometry,
+            orig_r_rot,
+            "Rotated glued notch partner must remain untouched during Pass 1"
+        );
+        assert_all_glues_collinear(&ed);
+
+        // 5. 4-wall-glued Rect (ZERO free walls!) surrounded by 3 locked rooms + 1 unlocked room:
+        //    - Kill switch OFF -> Err!
+        //    - Kill switch ON -> Pass 2 smartly picks the ONE unlocked neighbor wall!
+        //    - Lock that 4th neighbor (and pin its ortho wall too) -> even Pass 2 returns Err cleanly!
+        let mut p2 = Project::new_empty("AllGluedRectFallback");
+        let center = Footprint::new(
+            "Core",
+            ShapeGeometry::Rect { x: 4.0, y: 4.0, w: 4.0, h: 4.0, rotation: 0.0 },
+        );
+        let top = Footprint::new(
+            "Top",
+            ShapeGeometry::Rect { x: 4.0, y: 1.0, w: 4.0, h: 3.0, rotation: 0.0 },
+        );
+        let bot = Footprint::new(
+            "Bot",
+            ShapeGeometry::Rect { x: 4.0, y: 8.0, w: 4.0, h: 3.0, rotation: 0.0 },
+        );
+        let left = Footprint::new(
+            "Left",
+            ShapeGeometry::Rect { x: 1.0, y: 4.0, w: 3.0, h: 4.0, rotation: 0.0 },
+        );
+        let right = Footprint::new(
+            "Right",
+            ShapeGeometry::Rect { x: 8.0, y: 4.0, w: 4.0, h: 4.0, rotation: 0.0 },
+        );
+        let cid = center.id.clone();
+        let tid = top.id.clone();
+        let bid = bot.id.clone();
+        let lid = left.id.clone();
+        let rid = right.id.clone();
+        for id in [&cid, &tid, &bid, &lid, &rid] {
+            p2.floors[0].rooms.push(Presence::new(id, PresenceRole::Occupied));
+        }
+        p2.footprints.extend([center, top, bot, left, right]);
+        let mut ed2 = EditorState::open(p2);
+        ed2.glue_walls(WallRef { fp_id: cid.clone(), edge_index: 0 }, WallRef { fp_id: tid.clone(), edge_index: 2 }).unwrap();
+        ed2.glue_walls(WallRef { fp_id: cid.clone(), edge_index: 2 }, WallRef { fp_id: bid.clone(), edge_index: 0 }).unwrap();
+        ed2.glue_walls(WallRef { fp_id: cid.clone(), edge_index: 3 }, WallRef { fp_id: lid.clone(), edge_index: 1 }).unwrap();
+        ed2.glue_walls(WallRef { fp_id: cid.clone(), edge_index: 1 }, WallRef { fp_id: rid.clone(), edge_index: 3 }).unwrap();
+        // Lock Top, Bot, Left (leaving ONLY Right unlocked!)
+        ed2.toggle_area_lock(&tid, true);
+        ed2.toggle_area_lock(&bid, true);
+        ed2.toggle_area_lock(&lid, true);
+
+        let orig_top = ed2.project.footprint(&tid).unwrap().geometry.clone();
+        let orig_bot = ed2.project.footprint(&bid).unwrap().geometry.clone();
+        let orig_left = ed2.project.footprint(&lid).unwrap().geometry.clone();
+
+        // Kill switch OFF -> must reject!
+        assert!(ed2.set_area_target_with_fallback(&cid, 20.0, false).is_err());
+        // Kill switch ON -> prefers unlocked Right neighbor, shifts East wall right by +1.0 m!
+        ed2.set_area_target_with_fallback(&cid, 20.0, true).unwrap();
+        assert!((ed2.project.footprint(&cid).unwrap().geometry.area() - 20.0).abs() < AREA_EPS);
+        assert_eq!(ed2.project.footprint(&tid).unwrap().geometry, orig_top);
+        assert_eq!(ed2.project.footprint(&bid).unwrap().geometry, orig_bot);
+        assert_eq!(ed2.project.footprint(&lid).unwrap().geometry, orig_left);
+        if let ShapeGeometry::Rect { x, w, .. } = ed2.project.footprint(&rid).unwrap().geometry {
+            assert!((x - 9.0).abs() < 1e-6 && (w - 3.0).abs() < 1e-6);
+        }
+        assert_all_glues_collinear(&ed2);
+
+        // If Right is pushed past its minimum width (e.g. target 31.5 m² -> Right would be 0.125m < 0.5m)
+        // AND Top/Bot/Left are also glued orthogonally so none can yield -> Err cleanly!
+        let cap_top = Footprint::new(
+            "CapTop",
+            ShapeGeometry::Rect { x: 8.0, y: 1.0, w: 4.0, h: 3.0, rotation: 0.0 },
+        );
+        let cap_id = cap_top.id.clone();
+        ed2.project.floors[0].rooms.push(Presence::new(&cap_id, PresenceRole::Occupied));
+        ed2.project.footprints.push(cap_top);
+        ed2.glue_walls(WallRef { fp_id: rid.clone(), edge_index: 0 }, WallRef { fp_id: cap_id.clone(), edge_index: 2 }).unwrap();
+        ed2.glue_walls(WallRef { fp_id: tid.clone(), edge_index: 1 }, WallRef { fp_id: cap_id.clone(), edge_index: 3 }).unwrap();
+        ed2.toggle_area_lock(&rid, true);
+        // Now try shrinking Core to an impossible 1.0 m² (below MIN_DIM on all single-wall moves):
+        assert!(ed2.set_area_target_with_fallback(&cid, 1.0, true).is_err());
+        assert_all_glues_collinear(&ed2);
+    }
+
+    #[test]
+    fn crazy_geometry_e2e_edge_case_stress_suite() {
+        use crate::export::{render_pdf, render_png, render_svg, ExportOptions};
+        use crate::geometry::{
+            polygon_area, polygon_is_simple, solve_polygon_area_lock, walls_collinearity_error,
+            MIN_POLY_AREA,
+        };
+        use crate::model::{LeaderAnchorMode, LeaderAttachment, VertexLock, WallRef};
+
+        // =====================================================================
+        // A. 8-vertex concave U-room in BOTH CCW and CW winding with mixed locks:
+        //    insert vertex, remove vertex, undo/redo, lock sync, & set_area_target!
+        // =====================================================================
+        let u_ccw = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(6.0, 0.0),
+            Vec2::new(6.0, 5.0),
+            Vec2::new(4.5, 5.0),
+            Vec2::new(4.5, 2.0),
+            Vec2::new(1.5, 2.0),
+            Vec2::new(1.5, 5.0),
+            Vec2::new(0.0, 5.0),
+        ];
+        let mut u_cw = u_ccw.clone();
+        u_cw.reverse();
+        let u_locks = [
+            VertexLock::Fixed,
+            VertexLock::AxisX,
+            VertexLock::Unlocked,
+            VertexLock::AxisCustom {
+                angle_rad: 60.0_f64.to_radians(),
+            },
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+            VertexLock::AxisY,
+            VertexLock::Unlocked,
+        ];
+        for (winding_name, pts) in [("CCW", &u_ccw), ("CW", &u_cw)] {
+            let mut locks_ordered = u_locks.to_vec();
+            if winding_name == "CW" {
+                locks_ordered.reverse();
+            }
+            let base_area = polygon_area(pts);
+            let fm = vec![false; pts.len()];
+            // Grow & shrink via projected-gradient solver on concave 8-gon!
+            for target in [base_area + 4.5, base_area - 3.0] {
+                let sol = solve_polygon_area_lock(pts, pts, &fm, &locks_ordered, target, MIN_POLY_AREA);
+                assert!(
+                    sol.exact,
+                    "8-vertex concave {winding_name} target={target} failed: {:?}",
+                    sol.failure_reason
+                );
+                assert!((polygon_area(&sol.pts) - target).abs() < AREA_EPS);
+                assert!(polygon_is_simple(&sol.pts));
+            }
+        }
+
+        // =====================================================================
+        // B. Section 7 `b == 0` zero-gradient adjacent-pair quadratic solver!
+        //    Axis-aligned 4×4 square where v0, v1 are Fixed, v2 has AxisY (chord v1->v3 is horizontal?
+        //    Wait: for v2=(4,4), prev=v1=(4,0), next=v3=(0,4) -> chord=(-4,4), g_2=(2,2)!
+        //    So lock v2 to AxisCustom(135°) [u=(-1/√2, 1/√2) ⊥ g_2] AND v3=(0,4) [prev=(4,4), next=(0,0) ->
+        //    chord=(-4,-4), g_3=(-2,2)] locked to AxisCustom(45°) [u=(1/√2, 1/√2) ⊥ g_3]!
+        //    Then P_2 g_2 == 0 AND P_3 g_3 == 0 -> `b == 0` identically, yet u_2 × u_3 != 0!
+        // =====================================================================
+        let sq = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(4.0, 0.0),
+            Vec2::new(4.0, 4.0),
+            Vec2::new(0.0, 4.0),
+        ];
+        let sq_locks = [
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+            VertexLock::AxisCustom {
+                angle_rad: 135.0_f64.to_radians(),
+            },
+            VertexLock::AxisCustom {
+                angle_rad: 45.0_f64.to_radians(),
+            },
+        ];
+        let sol_b0 = solve_polygon_area_lock(&sq, &sq, &[false; 4], &sq_locks, 18.0, MIN_POLY_AREA);
+        assert!(
+            sol_b0.exact,
+            "Section 7 b==0 adjacent-pair solver must succeed: {:?}",
+            sol_b0.failure_reason
+        );
+        assert!((polygon_area(&sol_b0.pts) - 18.0).abs() < AREA_EPS);
+        assert!(polygon_is_simple(&sol_b0.pts));
+
+        // =====================================================================
+        // C. Glued 3-room chain (Rect <-> locked L-room <-> locked Poly) +
+        //    coupled GlueWallDrag, coupled 45°-snap Rotate, Ctrl+C/Ctrl+V cluster,
+        //    AND attached text leader following solver-compensated polygon vertex!
+        // =====================================================================
+        let mut proj = Project::new_empty("CrazyChainE2E");
+        let fl_id = proj.floors[0].id.clone();
+        let rect_a = Footprint::new(
+            "Wing A",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let l_b = Footprint::new(
+            "Core L",
+            ShapeGeometry::L {
+                x: 4.0,
+                y: 0.0,
+                w: 6.0,
+                h: 4.0,
+                leg_w: 2.5,
+                leg_h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        // Poly C glued along its West edge (10,2)->(10,4) to Core L's East edge (edge 3)
+        let mut poly_c = Footprint::new(
+            "Annex Poly",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(10.0, 2.0), // v0
+                    Vec2::new(14.0, 2.0), // v1 Unlocked
+                    Vec2::new(14.0, 4.0), // v2 Unlocked
+                    Vec2::new(10.0, 4.0), // v3
+                ],
+            },
+        );
+        poly_c.vertex_locks = vec![
+            VertexLock::Fixed,
+            VertexLock::Unlocked,
+            VertexLock::Unlocked,
+            VertexLock::Fixed,
+        ];
+        // Extreme aspect-ratio rotated room (20m × 0.55m at 17°) for numerical stability & export test
+        let thin_rot = Footprint::new(
+            "Thin Gallery",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 12.0,
+                w: 20.0,
+                h: 0.55,
+                rotation: 17.0_f64.to_radians(),
+            },
+        );
+        // Area-locked Triangle glued to a Rect to verify `move_wall_to_plane` honors Tri vertex_locks!
+        let tri_host = Footprint::new(
+            "Tri Host",
+            ShapeGeometry::Rect {
+                x: 20.0,
+                y: 0.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        let mut tri_glued = Footprint::new(
+            "Locked Glued Tri",
+            ShapeGeometry::Tri {
+                v: [
+                    Vec2::new(20.0, 3.0), // v0 Fixed
+                    Vec2::new(24.0, 3.0), // v1 Fixed
+                    Vec2::new(22.0, 7.0), // v2 AxisY (must slide vertically when base moves!)
+                ],
+            },
+        );
+        tri_glued.vertex_locks = vec![VertexLock::Fixed, VertexLock::Fixed, VertexLock::AxisY];
+
+        let id_a = rect_a.id.clone();
+        let id_b = l_b.id.clone();
+        let id_c = poly_c.id.clone();
+        let id_thin = thin_rot.id.clone();
+        let id_thost = tri_host.id.clone();
+        let id_tg = tri_glued.id.clone();
+
+        let pr_a = Presence::new(&id_a, PresenceRole::Occupied);
+        let pr_b = Presence::new(&id_b, PresenceRole::Occupied);
+        let pr_c = Presence::new(&id_c, PresenceRole::Occupied);
+        let pr_thost = Presence::new(&id_thost, PresenceRole::Occupied);
+        let pr_a_id = pr_a.id.clone();
+        let pr_b_id = pr_b.id.clone();
+        let pr_c_id = pr_c.id.clone();
+        let pr_thost_id = pr_thost.id.clone();
+
+        proj.floors[0].rooms.extend([
+            pr_a,
+            pr_b,
+            pr_c,
+            Presence::new(&id_thin, PresenceRole::Occupied),
+            pr_thost,
+            Presence::new(&id_tg, PresenceRole::Occupied),
+        ]);
+        proj.footprints
+            .extend([rect_a, l_b, poly_c, thin_rot, tri_host, tri_glued]);
+
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 120.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // Glue Wing A.East (1) <-> Core L.West (5), and Core L.East (3) <-> Annex Poly edge 3 (v3->v0)
+        ed.glue_walls(
+            WallRef { fp_id: id_a.clone(), edge_index: 1 },
+            WallRef { fp_id: id_b.clone(), edge_index: 5 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: id_b.clone(), edge_index: 3 },
+            WallRef { fp_id: id_c.clone(), edge_index: 3 },
+        )
+        .unwrap();
+        // Glue Tri Host.South (2) <-> Locked Glued Tri edge 0 (v0->v1)
+        ed.glue_walls(
+            WallRef { fp_id: id_thost.clone(), edge_index: 2 },
+            WallRef { fp_id: id_tg.clone(), edge_index: 0 },
+        )
+        .unwrap();
+
+        ed.toggle_area_lock(&id_b, true);
+        ed.toggle_area_lock(&id_c, true);
+        ed.toggle_area_lock(&id_tg, true);
+        let b_area = ed.project.footprint(&id_b).unwrap().geometry.area();
+        let c_area = ed.project.footprint(&id_c).unwrap().geometry.area();
+        let tg_area = ed.project.footprint(&id_tg).unwrap().geometry.area();
+
+        // Attach a text annotation leader to Annex Poly vertex v1 (which moves when locked Poly solves!)
+        let txt_id = ed
+            .add_text_annotation(Vec2::new(15.5, 1.0), "Annex Corner")
+            .unwrap();
+        if let Some(an) = ed
+            .project
+            .floor_mut(&fl_id)
+            .unwrap()
+            .annotations
+            .iter_mut()
+            .find(|a| a.id == txt_id)
+            && let AnnotationKind::Text {
+                has_leader,
+                leader_tip,
+                leader_attach,
+                ..
+            } = &mut an.kind
+        {
+            *has_leader = true;
+            *leader_tip = Some(Vec2::new(14.0, 2.0));
+            *leader_attach = Some(LeaderAttachment {
+                fp_id: id_c.clone(),
+                mode: LeaderAnchorMode::Vertex { index: 1 },
+            });
+        }
+
+        // C1. Drag shared wall between Tri Host and Locked Glued Tri down by +0.8 m ->
+        //     Locked Glued Tri's apex v2 MUST honor its AxisY lock (x stays 22.0!) and preserve exact area!
+        ed.select_presence(&pr_thost_id, false);
+        let h_ths = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::S)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_ths.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(h_ths.pos.x, 3.8));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "Pushing glued wall on AxisY-locked Tri must succeed, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+        let tg_after = ed.project.footprint(&id_tg).unwrap();
+        assert!((tg_after.geometry.area() - tg_area).abs() < AREA_EPS);
+        if let ShapeGeometry::Tri { v } = tg_after.geometry {
+            assert!((v[0].y - 3.8).abs() < 1e-6 && (v[1].y - 3.8).abs() < 1e-6);
+            assert!(
+                (v[2].x - 22.0).abs() < 1e-6 && v[2].y > 7.5,
+                "Tri apex v2 must stay on AxisY (x=22.0) and shift down, got {:?}",
+                v[2]
+            );
+        }
+
+        // C2. Drag Wing A <-> Core L shared seam right by +0.8 m!
+        //     Core L stays area-locked via its free walls (N/S/Inner), Annex Poly stays glued at x=10!
+        ed.clear_selection();
+        let (seam_x, seam_y) = ed.viewport().w2s(Vec2::new(4.0, 2.0));
+        let (dest_x, dest_y) = ed.viewport().w2s(Vec2::new(4.8, 2.0));
+        ed.pointer_down(f64::from(seam_x), f64::from(seam_y), false, false, &settings);
+        ed.pointer_move(f64::from(dest_x), f64::from(dest_y), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "Coupled drag on glued chain Wing A <-> locked Core L must succeed, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+        assert!((ed.project.footprint(&id_b).unwrap().geometry.area() - b_area).abs() < AREA_EPS);
+        assert!((ed.project.footprint(&id_c).unwrap().geometry.area() - c_area).abs() < AREA_EPS);
+
+        // C3. Drag Core L's glued East wall (pushed into locked Annex Poly!) ->
+        //     Annex Poly's unlocked v1, v2 compensate to keep exact `c_area` AND attached text leader follows v1!
+        ed.select_presence(&pr_b_id, false);
+        let h_be = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_be.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(10.8, h_be.pos.y));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "Pushing glued wall into locked Poly with unlocked v1/v2 must solve cleanly, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+        let c_after = ed.project.footprint(&id_c).unwrap();
+        assert!((c_after.geometry.area() - c_area).abs() < AREA_EPS);
+        if let ShapeGeometry::Poly { pts } = &c_after.geometry {
+            let leader_pos = ed
+                .project
+                .floor(&fl_id)
+                .unwrap()
+                .annotations
+                .iter()
+                .find(|a| a.id == txt_id)
+                .unwrap()
+                .resolved_leader_tip(&ed.project, &fl_id)
+                .unwrap();
+            assert!(
+                leader_pos.dist(pts[1]) < 1e-6,
+                "Attached text leader must track solver-compensated poly vertex v1!"
+            );
+        }
+
+        // Now lock v1 & v2 on Annex Poly as Fixed too, and push Core L's East wall -> MUST block cleanly!
+        ed.set_vertex_lock(&id_c, 1, VertexLock::Fixed);
+        ed.set_vertex_lock(&id_c, 2, VertexLock::Fixed);
+        let c_before_block = ed.project.footprint(&id_c).unwrap().geometry.clone();
+        let h_be2 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_be2.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(11.6, h_be2.pos.y));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(ed.glue_drag_warning.is_some());
+        ed.pointer_up();
+        assert_eq!(ed.project.footprint(&id_c).unwrap().geometry, c_before_block);
+
+        // C4. Rotate entire 3-room glued chain via Wing A's rotation handle -> all 3 rooms rotate
+        //     rigidly together and EVERY glue stays 100% collinear!
+        ed.select_presence(&pr_a_id, false);
+        let h_rot = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Rotate)
+            .unwrap();
+        let piv = ed.project.footprint(&id_a).unwrap().geometry.rotation_pivot();
+        let (sx, sy) = ed.viewport().w2s(h_rot.pos);
+        // Rotate by ~45° clockwise (triggers 45° magnetic snap!)
+        let target_rot = Vec2::new(piv.x + 2.0, piv.y - 2.0);
+        let (tx, ty) = ed.viewport().w2s(target_rot);
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        ed.pointer_up();
+        assert!((ed.project.footprint(&id_b).unwrap().geometry.area() - b_area).abs() < AREA_EPS);
+        assert!((ed.project.footprint(&id_c).unwrap().geometry.area() - c_area).abs() < AREA_EPS);
+        for g in &ed.project.glues {
+            let ea = ed.project.footprint(&g.a.fp_id).unwrap().geometry.wall_edge(g.a.edge_index).unwrap();
+            let eb = ed.project.footprint(&g.b.fp_id).unwrap().geometry.wall_edge(g.b.edge_index).unwrap();
+            let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+            assert!(cross < 1e-5 && dist < 1e-5, "Glue broke after cluster rotation: cross={cross} dist={dist}");
+        }
+
+        // C5. Copy + Paste the entire 3-room rotated glued cluster -> preserves internal glues & locks!
+        ed.selection = vec![pr_a_id, pr_b_id, pr_c_id];
+        let glues_before = ed.project.glues.len();
+        assert!(ed.copy_selection().is_some());
+        ed.begin_paste(&settings);
+        assert!(ed.paste_preview.is_some());
+        ed.update_paste_preview(Vec2::new(0.0, 20.0), &settings);
+        assert!(ed.commit_paste().is_some());
+        assert_eq!(
+            ed.project.glues.len(),
+            glues_before + 2,
+            "Pasted 3-room glued chain must preserve its 2 internal glues!"
+        );
+
+        // C6. Vertex insert/remove on a glued polygon keeps BOTH `vertex_locks` AND glue edge indices
+        //     in exact sync, and Undo restores everything cleanly!
+        let mut gpoly = Footprint::new(
+            "Glued Index Poly",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(30.0, 0.0), // v0 Fixed
+                    Vec2::new(34.0, 0.0), // v1 AxisX
+                    Vec2::new(36.0, 2.0), // v2 Unlocked
+                    Vec2::new(34.0, 4.0), // v3 Fixed
+                    Vec2::new(30.0, 4.0), // v4 AxisY
+                ],
+            },
+        );
+        gpoly.vertex_locks = vec![
+            VertexLock::Fixed,
+            VertexLock::AxisX,
+            VertexLock::Unlocked,
+            VertexLock::Fixed,
+            VertexLock::AxisY,
+        ];
+        let gpoly_partner = Footprint::new(
+            "Glued Partner",
+            ShapeGeometry::Rect {
+                x: 30.0,
+                y: 4.0,
+                w: 4.0,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        let gpoly_id = gpoly.id.clone();
+        let gpart_id = gpoly_partner.id.clone();
+        ed.project.floors[0].rooms.extend([
+            Presence::new(&gpoly_id, PresenceRole::Occupied),
+            Presence::new(&gpart_id, PresenceRole::Occupied),
+        ]);
+        ed.project.footprints.extend([gpoly, gpoly_partner]);
+        // Glue edge 3 ((34,4)->(30,4)) to Partner North (edge 0)
+        ed.glue_walls(
+            WallRef { fp_id: gpoly_id.clone(), edge_index: 3 },
+            WallRef { fp_id: gpart_id.clone(), edge_index: 0 },
+        )
+        .unwrap();
+        // Insert vertex on edge 1 ((34,0)->(36,2)) -> glue on edge 3 must shift to edge 4!
+        ed.insert_poly_vertex(&gpoly_id, 1, Vec2::new(35.0, 1.0))
+            .unwrap();
+        let fp_after_ins = ed.project.footprint(&gpoly_id).unwrap();
+        assert_eq!(fp_after_ins.vertex_locks.len(), 6);
+        assert_eq!(fp_after_ins.vertex_lock(4), VertexLock::Fixed);
+        assert_eq!(fp_after_ins.vertex_lock(5), VertexLock::AxisY);
+        assert!(
+            ed.project.glues.iter().any(|g| {
+                (g.a.fp_id == gpoly_id && g.a.edge_index == 4)
+                    || (g.b.fp_id == gpoly_id && g.b.edge_index == 4)
+            }),
+            "Glue index must shift from 3 -> 4 after inserting vertex on edge 1"
+        );
+        // Remove vertex 1 -> glue on edge 4 must shift back to edge 3!
+        ed.remove_poly_vertex(&gpoly_id, 1).unwrap();
+        assert!(
+            ed.project.glues.iter().any(|g| {
+                (g.a.fp_id == gpoly_id && g.a.edge_index == 3)
+                    || (g.b.fp_id == gpoly_id && g.b.edge_index == 3)
+            }),
+            "Glue index must shift from 4 -> 3 after removing vertex 1"
+        );
+        // Undo twice -> back to exact original 5 vertices, locks, and glue index 3!
+        ed.undo();
+        ed.undo();
+        let fp_restored = ed.project.footprint(&gpoly_id).unwrap();
+        assert_eq!(fp_restored.vertex_count(), 5);
+        assert_eq!(fp_restored.vertex_lock(3), VertexLock::Fixed);
+        assert!(ed.project.glues.iter().any(|g| {
+            (g.a.fp_id == gpoly_id && g.a.edge_index == 3)
+                || (g.b.fp_id == gpoly_id && g.b.edge_index == 3)
+        }));
+
+        // C7. Multi-floor Option B shared footprint: add Floor 2 with OpenToBelow of Core L,
+        //     resize Core L via `set_area_target` -> Floor 2 stays synced & validates cleanly!
+        ed.add_floor();
+        let fl2_id = ed.active_floor_id.clone();
+        ed.switch_floor(&fl_id);
+        ed.show_on_other_floors(&id_b, &[(fl2_id.clone(), PresenceRole::OpenToBelow)]);
+        let b_new_target = b_area + 2.5;
+        ed.set_area_target(&id_b, b_new_target).unwrap();
+        assert!((ed.project.footprint(&id_b).unwrap().geometry.area() - b_new_target).abs() < AREA_EPS);
+        assert!(ed.project.floor(&fl2_id).unwrap().rooms.iter().any(|r| r.fp_id == id_b));
+
+        // C8. Negative-discriminant fallback in `solve_polygon_area_lock` (Section 7):
+        //     Two adjacent unlocked vertices moving together along `d` would yield a > 0 with
+        //     b² + 4ae < 0 for a large negative deficit; single-vertex fallback still hits exact area!
+        let tall_quad = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        // Area = 10.0. Keep v0, v1 Fixed; v2, v3 Unlocked; ask for target = 2.0 (large drop!)
+        let sol_neg = solve_polygon_area_lock(
+            &tall_quad,
+            &tall_quad,
+            &[false; 4],
+            &[
+                VertexLock::Fixed,
+                VertexLock::Fixed,
+                VertexLock::Unlocked,
+                VertexLock::Unlocked,
+            ],
+            2.0,
+            MIN_POLY_AREA,
+        );
+        assert!(
+            sol_neg.exact,
+            "Large area drop on thin quad must still solve cleanly: {:?}",
+            sol_neg.failure_reason
+        );
+        assert!((polygon_area(&sol_neg.pts) - 2.0).abs() < AREA_EPS);
+        assert!(polygon_is_simple(&sol_neg.pts));
+
+        // C9. Thin 20m × 0.55m 17°-rotated room + entire crazy scene: label anchor inside room,
+        //     project validates cleanly, and SVG / PNG / PDF exports all succeed with zero NaNs!
+        let thin_fp = ed.project.footprint(&id_thin).unwrap();
+        assert!(thin_fp.geometry.hit_test(thin_fp.label_anchor(), 1e-3));
+        assert!(ed.project.validate().is_ok());
+        let opts = ExportOptions::default();
+        let svg = render_svg(&ed.project, &fl_id, &settings, &opts).unwrap();
+        assert!(!svg.contains("NaN"));
+        let png = render_png(&ed.project, &fl_id, &settings, &opts).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let pdf = render_pdf(&ed.project, &fl_id, &settings, &opts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn single_vertex_area_fallback_spec_regression_cases_both_windings() {
+        use crate::geometry::{
+            polygon_area, polygon_is_simple, signed_polygon_area, solve_polygon_area_lock,
+            MIN_POLY_AREA,
+        };
+        use crate::model::VertexLock;
+
+        // Exact L-shaped room from `Single-Vertex-Area-Fallback.md` (target area = 34 m²):
+        // A=(0,0), B=(8,0), C=(8,3), D=(5,3), E=(5,5), F=(0,5).
+        let orig = vec![
+            Vec2::new(0.0, 0.0), // 0: A
+            Vec2::new(8.0, 0.0), // 1: B
+            Vec2::new(8.0, 3.0), // 2: C
+            Vec2::new(5.0, 3.0), // 3: D
+            Vec2::new(5.0, 5.0), // 4: E
+            Vec2::new(0.0, 5.0), // 5: F
+        ];
+        assert!((signed_polygon_area(&orig) - 34.0).abs() < 1e-9);
+
+        // --- Regression Case 1: Negative discriminant (-1.4375) ---
+        // Move A -> (0, 1). C = AxisY, D = AxisX, B/E/F = Fixed.
+        // Proposed area = 30, e = 4. Fallback tries C first (w_C = 2.25 > w_D = 1.0) -> C = (8, 17/3)!
+        let mut p1 = orig.clone();
+        p1[0] = Vec2::new(0.0, 1.0);
+        let fm1 = [true, false, false, false, false, false];
+        let locks1 = [
+            VertexLock::Unlocked, // A (dragged)
+            VertexLock::Fixed,    // B
+            VertexLock::AxisY,    // C
+            VertexLock::AxisX,    // D
+            VertexLock::Fixed,    // E
+            VertexLock::Fixed,    // F
+        ];
+        let sol1 = solve_polygon_area_lock(&orig, &p1, &fm1, &locks1, 34.0, MIN_POLY_AREA);
+        assert!(sol1.exact, "Case 1 must succeed via single-vertex fallback: {:?}", sol1.failure_reason);
+        assert!((signed_polygon_area(&sol1.pts) - 34.0).abs() < 1e-9);
+        assert!(polygon_is_simple(&sol1.pts));
+        assert!(sol1.pts[0].dist(Vec2::new(0.0, 1.0)) < 1e-9, "Dragged A must stay (0,1)");
+        assert!(
+            sol1.pts[2].dist(Vec2::new(8.0, 17.0 / 3.0)) < 1e-9,
+            "C must move to (8, 17/3), got {:?}",
+            sol1.pts[2]
+        );
+        assert!(sol1.pts[3].dist(Vec2::new(5.0, 3.0)) < 1e-9, "D must remain unchanged at (5,3)");
+
+        // Reversed vertex order (signed area = -34 m²) -> exact same physical coordinates!
+        let orig_rev: Vec<Vec2> = orig.iter().copied().rev().collect();
+        let p1_rev: Vec<Vec2> = p1.iter().copied().rev().collect();
+        let fm1_rev: Vec<bool> = fm1.iter().copied().rev().collect();
+        let locks1_rev: Vec<VertexLock> = locks1.iter().copied().rev().collect();
+        assert!((signed_polygon_area(&orig_rev) + 34.0).abs() < 1e-9);
+        let sol1_rev =
+            solve_polygon_area_lock(&orig_rev, &p1_rev, &fm1_rev, &locks1_rev, 34.0, MIN_POLY_AREA);
+        assert!(sol1_rev.exact);
+        assert!((signed_polygon_area(&sol1_rev.pts) + 34.0).abs() < 1e-9);
+        let sol1_rev_unrev: Vec<Vec2> = sol1_rev.pts.iter().copied().rev().collect();
+        for (a, b) in sol1.pts.iter().zip(sol1_rev_unrev.iter()) {
+            assert!(a.dist(*b) < 1e-9, "Reversed winding mismatch: {a:?} vs {b:?}");
+        }
+
+        // --- Regression Case 2: First single-vertex correction ALSO fails (AB/CD cross) ---
+        // Move F -> (-3, 5). C = AxisY, E = AxisX, A/B/D = Fixed.
+        // Proposed area = 41.5, e = -7.5. Simultaneous & C alone cross; E alone (-2.5, 5) succeeds
+        // with C cleanly restored to (8, 3)!
+        let mut p2 = orig.clone();
+        p2[5] = Vec2::new(-3.0, 5.0);
+        let fm2 = [false, false, false, false, false, true];
+        let locks2 = [
+            VertexLock::Fixed,    // A
+            VertexLock::Fixed,    // B
+            VertexLock::AxisY,    // C
+            VertexLock::Fixed,    // D
+            VertexLock::AxisX,    // E
+            VertexLock::Unlocked, // F (dragged)
+        ];
+        let sol2 = solve_polygon_area_lock(&orig, &p2, &fm2, &locks2, 34.0, MIN_POLY_AREA);
+        assert!(sol2.exact, "Case 2 must succeed on second candidate E: {:?}", sol2.failure_reason);
+        assert!((signed_polygon_area(&sol2.pts) - 34.0).abs() < 1e-9);
+        assert!(polygon_is_simple(&sol2.pts));
+        assert!(sol2.pts[5].dist(Vec2::new(-3.0, 5.0)) < 1e-9, "Dragged F must stay (-3,5)");
+        assert!(
+            sol2.pts[2].dist(Vec2::new(8.0, 3.0)) < 1e-9,
+            "Rejected C movement must be discarded (back to (8,3)), got {:?}",
+            sol2.pts[2]
+        );
+        assert!(
+            sol2.pts[4].dist(Vec2::new(-2.5, 5.0)) < 1e-9,
+            "E alone must move to (-2.5, 5), got {:?}",
+            sol2.pts[4]
+        );
+
+        // Reversed vertex order on Case 2 -> exact same physical coordinates!
+        let p2_rev: Vec<Vec2> = p2.iter().copied().rev().collect();
+        let fm2_rev: Vec<bool> = fm2.iter().copied().rev().collect();
+        let locks2_rev: Vec<VertexLock> = locks2.iter().copied().rev().collect();
+        let sol2_rev =
+            solve_polygon_area_lock(&orig_rev, &p2_rev, &fm2_rev, &locks2_rev, 34.0, MIN_POLY_AREA);
+        assert!(sol2_rev.exact);
+        assert!((signed_polygon_area(&sol2_rev.pts) + 34.0).abs() < 1e-9);
+        let sol2_rev_unrev: Vec<Vec2> = sol2_rev.pts.iter().copied().rev().collect();
+        for (a, b) in sol2.pts.iter().zip(sol2_rev_unrev.iter()) {
+            assert!(a.dist(*b) < 1e-9, "Case 2 reversed winding mismatch: {a:?} vs {b:?}");
+        }
+
+        // Verify area recomputed cleanly
+        assert!((polygon_area(&sol1.pts) - 34.0).abs() < 1e-9);
+        assert!((polygon_area(&sol2.pts) - 34.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn manual_vs_automatic_vertex_locks_survive_move_nudge_rotate_and_paste() {
+        use crate::model::VertexLock;
+
+        let mut proj = Project::new_empty("ManualVsAutoLocksTest");
+        let ref_rect = Footprint::new(
+            "Anchor Rect",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        // Free-Draw quad touching Ref Rect:
+        // v0=(4,0) on corner (auto Fixed), v1=(4,2.5) on East wall (auto AxisY),
+        // v2=(7,2.5) open (auto Unlocked), v3=(7,0) open (auto Unlocked).
+        let poly = Footprint::new(
+            "Test Poly",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(4.0, 0.0),
+                    Vec2::new(4.0, 2.5),
+                    Vec2::new(7.0, 2.5),
+                    Vec2::new(7.0, 0.0),
+                ],
+            },
+        );
+        let tri = Footprint::new(
+            "Test Tri",
+            ShapeGeometry::Tri {
+                v: [
+                    Vec2::new(0.0, 4.0), // corner -> auto Fixed
+                    Vec2::new(2.0, 4.0), // South wall -> auto AxisX
+                    Vec2::new(1.0, 7.0), // open -> auto Unlocked
+                ],
+            },
+        );
+        let poly_id = poly.id.clone();
+        let tri_id = tri.id.clone();
+        let pr_poly = Presence::new(&poly_id, PresenceRole::Occupied);
+        let pr_tri = Presence::new(&tri_id, PresenceRole::Occupied);
+        let pr_poly_id = pr_poly.id.clone();
+        let pr_tri_id = pr_tri.id.clone();
+        proj.floors[0].rooms.extend([
+            Presence::new(&ref_rect.id, PresenceRole::Occupied),
+            pr_poly,
+            pr_tri,
+        ]);
+        proj.footprints.extend([ref_rect, poly, tri]);
+
+        let mut ed = EditorState::open(proj);
+        ed.auto_infer_vertex_locks(&poly_id);
+        ed.auto_infer_vertex_locks(&tri_id);
+        assert_eq!(ed.project.footprint(&poly_id).unwrap().vertex_lock(0), VertexLock::Fixed);
+        assert_eq!(ed.project.footprint(&poly_id).unwrap().vertex_lock(1), VertexLock::AxisY);
+        assert!(!ed.project.footprint(&poly_id).unwrap().is_vertex_lock_manual(0));
+        assert!(!ed.project.footprint(&poly_id).unwrap().is_vertex_lock_manual(1));
+
+        // User MANUALLY sets:
+        // - Poly v0 -> AxisX (manual!)
+        // - Poly v2 -> Custom 30° (manual!)
+        // - Poly v3 -> Fixed (manual!)
+        // Leaving ONLY Poly v1 automatic (`AxisY`, manual = false)!
+        let custom30 = VertexLock::AxisCustom {
+            angle_rad: 30.0_f64.to_radians(),
+        };
+        ed.set_vertex_lock(&poly_id, 0, VertexLock::AxisX);
+        ed.set_vertex_lock(&poly_id, 2, custom30);
+        ed.set_vertex_lock(&poly_id, 3, VertexLock::Fixed);
+        // On Tri: manually set v0 -> Unlocked (manual!) and v2 -> AxisY (manual!); leave v1 auto!
+        ed.set_vertex_lock(&tri_id, 0, VertexLock::Unlocked);
+        ed.set_vertex_lock(&tri_id, 2, VertexLock::AxisY);
+
+        // 1. Move Poly far away into open space via nudge AND mouse drag!
+        ed.select_presence(&pr_poly_id, false);
+        ed.nudge_selection(10.0, 5.0);
+        let fp_p = ed.project.footprint(&poly_id).unwrap();
+        // Manual locks MUST NOT be overwritten!
+        assert_eq!(fp_p.vertex_lock(0), VertexLock::AxisX);
+        assert_eq!(fp_p.vertex_lock(2), custom30);
+        assert_eq!(fp_p.vertex_lock(3), VertexLock::Fixed);
+        assert!(fp_p.is_vertex_lock_manual(0));
+        assert!(fp_p.is_vertex_lock_manual(2));
+        assert!(fp_p.is_vertex_lock_manual(3));
+        // Automatic v1 moved off the East wall into open space -> MUST update to Unlocked!
+        assert_eq!(fp_p.vertex_lock(1), VertexLock::Unlocked);
+        assert!(!fp_p.is_vertex_lock_manual(1));
+
+        // 2. Move Tri away via nudge -> manual v0 (Unlocked) & v2 (AxisY) preserved; auto v1 updated!
+        ed.select_presence(&pr_tri_id, false);
+        ed.nudge_selection(0.0, 6.0);
+        let fp_t = ed.project.footprint(&tri_id).unwrap();
+        assert_eq!(fp_t.vertex_lock(0), VertexLock::Unlocked);
+        assert_eq!(fp_t.vertex_lock(1), VertexLock::Unlocked); // auto updated!
+        assert_eq!(fp_t.vertex_lock(2), VertexLock::AxisY);
+        assert!(fp_t.is_vertex_lock_manual(0));
+        assert!(!fp_t.is_vertex_lock_manual(1));
+        assert!(fp_t.is_vertex_lock_manual(2));
+
+        // Move Tri BACK onto Ref Rect's corner (0,4) -> manual v0 stays Unlocked (NOT overwritten to Fixed!),
+        // while auto v1 updates back to AxisX!
+        ed.nudge_selection(0.0, -6.0);
+        let fp_t2 = ed.project.footprint(&tri_id).unwrap();
+        assert_eq!(
+            fp_t2.vertex_lock(0),
+            VertexLock::Unlocked,
+            "Manual Unlocked on Tri v0 must NOT be overwritten when moved back onto a corner!"
+        );
+        assert_eq!(
+            fp_t2.vertex_lock(1),
+            VertexLock::AxisX,
+            "Auto Tri v1 must re-infer AxisX when moved back onto South wall!"
+        );
+
+        // 3. Insert & remove vertex on Poly preserves `vertex_locks_manual` index alignment!
+        ed.insert_poly_vertex(&poly_id, 1, Vec2::new(15.5, 7.5))
+            .unwrap();
+        let fp_ins = ed.project.footprint(&poly_id).unwrap();
+        assert_eq!(fp_ins.vertex_locks.len(), 5);
+        assert_eq!(fp_ins.vertex_locks_manual, vec![true, false, false, true, true]);
+        assert_eq!(fp_ins.vertex_lock(3), custom30);
+        assert_eq!(fp_ins.vertex_lock(4), VertexLock::Fixed);
+        ed.remove_poly_vertex(&poly_id, 2).unwrap();
+        let fp_rem = ed.project.footprint(&poly_id).unwrap();
+        assert_eq!(fp_rem.vertex_locks_manual, vec![true, false, true, true]);
+
+        // 4. Copy + Paste preserves manual flags cleanly!
+        ed.select_presence(&pr_poly_id, false);
+        let settings = AppSettings::default();
+        ed.copy_selection();
+        ed.begin_paste(&settings);
+        ed.update_paste_preview(Vec2::new(20.0, 20.0), &settings);
+        ed.commit_paste();
+        let pasted = ed.anchor_footprint().unwrap();
+        assert_eq!(pasted.vertex_lock(0), VertexLock::AxisX);
+        assert_eq!(pasted.vertex_lock(2), custom30);
+        assert_eq!(pasted.vertex_lock(3), VertexLock::Fixed);
+        assert!(pasted.is_vertex_lock_manual(0) && pasted.is_vertex_lock_manual(2));
+    }
+
+    #[test]
+    fn revit_three_click_rotate_tool_pivot_ray_live_angle_45_snap_glued_cluster_and_esc() {
+        use crate::editor::RotateToolStage;
+        use crate::geometry::walls_collinearity_error;
+        use crate::model::WallRef;
+
+        let mut proj = Project::new_empty("RevitRotateToolTest");
+        let r1 = Footprint::new(
+            "Room A",
+            ShapeGeometry::Rect {
+                x: 2.0,
+                y: 2.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let r2 = Footprint::new(
+            "Room B",
+            ShapeGeometry::Rect {
+                x: 6.0,
+                y: 2.0,
+                w: 3.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let id1 = r1.id.clone();
+        let id2 = r2.id.clone();
+        let pr1 = Presence::new(&id1, PresenceRole::Occupied);
+        let pr1_id = pr1.id.clone();
+        proj.floors[0].rooms.extend([
+            pr1,
+            Presence::new(&id2, PresenceRole::Occupied),
+        ]);
+        proj.footprints.extend([r1, r2]);
+
+        let settings = AppSettings {
+            snap: true,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 120.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // Glue Room A East (1) <-> Room B West (3)
+        ed.glue_walls(
+            WallRef { fp_id: id1.clone(), edge_index: 1 },
+            WallRef { fp_id: id2.clone(), edge_index: 3 },
+        )
+        .unwrap();
+
+        // 1. Pre-select Room A, switch to Tool::Rotate -> MUST keep Room A selected!
+        ed.select_presence(&pr1_id, false);
+        ed.set_tool(Tool::Rotate);
+        assert_eq!(ed.selection, vec![pr1_id.clone()]);
+
+        // Click 1 near SW corner (2.02, 5.98) -> snaps to exact vertex (2.0, 6.0)!
+        let (p1x, p1y) = ed.viewport().w2s(Vec2::new(2.02, 5.98));
+        ed.pointer_down(f64::from(p1x), f64::from(p1y), false, false, &settings);
+        ed.pointer_up();
+        match ed.rotate_draft.as_ref().map(|d| &d.stage) {
+            Some(RotateToolStage::PickingRefRay { pivot, .. }) => {
+                assert!(pivot.dist(Vec2::new(2.0, 6.0)) < 1e-6);
+            }
+            other => panic!("Expected PickingRefRay, got {other:?}"),
+        }
+
+        // Click 2 near SE corner (5.98, 6.02) -> snaps to exact vertex (6.0, 6.0), ref_angle = 0°!
+        let (p2x, p2y) = ed.viewport().w2s(Vec2::new(5.98, 6.02));
+        ed.pointer_move(f64::from(p2x), f64::from(p2y), &settings);
+        ed.pointer_down(f64::from(p2x), f64::from(p2y), false, false, &settings);
+        ed.pointer_up();
+        assert!(matches!(
+            ed.rotate_draft.as_ref().map(|d| &d.stage),
+            Some(RotateToolStage::Rotating { .. })
+        ));
+
+        // Move mouse to +43° from horizontal ray (within 8° magnetic snap window -> snaps to +45°!)
+        let a43 = 43.0_f64.to_radians();
+        let target_43 = Vec2::new(2.0 + 4.0 * a43.cos(), 6.0 + 4.0 * a43.sin());
+        let (m1x, m1y) = ed.viewport().w2s(target_43);
+        ed.pointer_move(f64::from(m1x), f64::from(m1y), &settings);
+        if let Some(RotateToolStage::Rotating {
+            delta_angle_rad,
+            snapped_45,
+            ..
+        }) = ed.rotate_draft.as_ref().map(|d| &d.stage)
+        {
+            assert!(*snapped_45, "43° should magnetically snap to 45°");
+            assert!((delta_angle_rad.to_degrees() - 45.0).abs() < 1e-6);
+        } else {
+            panic!("Expected Rotating stage");
+        }
+
+        // Hold Alt mid-rotation -> immediately bypasses 45° snap back to exact 43°!
+        ed.alt_held = true;
+        ed.refresh_active_gesture(&settings);
+        if let Some(RotateToolStage::Rotating {
+            delta_angle_rad,
+            snapped_45,
+            ..
+        }) = ed.rotate_draft.as_ref().map(|d| &d.stage)
+        {
+            assert!(!*snapped_45);
+            assert!((delta_angle_rad.to_degrees() - 43.0).abs() < 0.05);
+        }
+        ed.alt_held = false;
+        ed.refresh_active_gesture(&settings);
+
+        // Click 3 confirms 45° rotation of BOTH glued rooms around exact pivot (2.0, 6.0)!
+        let toast = ed.pointer_down(f64::from(m1x), f64::from(m1y), false, false, &settings);
+        ed.pointer_up();
+        assert!(toast.is_some());
+        assert!(ed.rotate_draft.is_none());
+        assert_eq!(ed.tool, Tool::Select);
+        assert!((ed.project.footprint(&id1).unwrap().geometry.rotation().to_degrees() - 45.0).abs() < 1e-6);
+        assert!((ed.project.footprint(&id2).unwrap().geometry.rotation().to_degrees() - 45.0).abs() < 1e-6);
+        // Verify SW corner stayed pinned at exact pivot (2.0, 6.0)!
+        let poly1 = ed.project.footprint(&id1).unwrap().geometry.outline_polygon().unwrap();
+        assert!(
+            poly1.iter().any(|v| v.dist(Vec2::new(2.0, 6.0)) < 1e-6),
+            "Pivot corner (2,6) must remain fixed under 3-click rotation"
+        );
+        // Verify glue stayed 100% collinear!
+        let ea = ed.project.footprint(&id1).unwrap().geometry.wall_edge(1).unwrap();
+        let eb = ed.project.footprint(&id2).unwrap().geometry.wall_edge(3).unwrap();
+        let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+        assert!(cross < 1e-6 && dist < 1e-6);
+
+        // 2. Start another 3-click rotation with NO room selected (auto-picks room at Click 1!),
+        //    spin to 90°, then press Esc -> cleanly cancels and restores!
+        let before_esc = ed.project.clone();
+        ed.clear_selection();
+        ed.set_tool(Tool::Rotate);
+        let (px, py) = ed.viewport().w2s(Vec2::new(2.0, 6.0));
+        ed.pointer_down(f64::from(px), f64::from(py), false, false, &settings);
+        ed.pointer_up();
+        assert!(!ed.selection.is_empty(), "Click 1 with empty selection must auto-select room");
+        let (rx, ry) = ed.viewport().w2s(Vec2::new(6.0, 6.0));
+        ed.pointer_down(f64::from(rx), f64::from(ry), false, false, &settings);
+        ed.pointer_up();
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(2.0, 10.0));
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(ed.cancel_rotate_tool());
+        assert_eq!(ed.project, before_esc);
+    }
+
+    #[test]
+    fn autocad_osnap_options_and_perpendicular_parallel_edge_highlighting() {
+        use crate::model::{SnapOptionKind, SnapOptions};
+        use crate::snap::SnapKind;
+
+        let mut proj = Project::new_empty("AutoCadOsnapTest");
+        // 35°-rotated guide rectangle in clear open space
+        let rot35 = 35.0_f64.to_radians();
+        let guide = Footprint::new(
+            "Guide 35",
+            ShapeGeometry::Rect {
+                x: 2.0,
+                y: 2.0,
+                w: 5.0,
+                h: 2.0,
+                rotation: rot35,
+            },
+        );
+        // Movable room sitting south of the 35° guide
+        let mover = Footprint::new(
+            "Mover",
+            ShapeGeometry::Rect {
+                x: 10.0,
+                y: 8.0,
+                w: 2.0,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        // Editable Free-Draw room to test Perpendicular & Parallel vertex dragging
+        let poly = Footprint::new(
+            "Edit Poly",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(0.0, 10.0),
+                    Vec2::new(4.0, 10.0),
+                    Vec2::new(4.0, 13.0),
+                    Vec2::new(0.0, 13.0),
+                ],
+            },
+        );
+        // Off-screen 22°-rotated room (MUST NOT trigger Parallel/Perpendicular!)
+        let off_guide = Footprint::new(
+            "Offscreen 22",
+            ShapeGeometry::Rect {
+                x: 50.0,
+                y: 50.0,
+                w: 6.0,
+                h: 2.0,
+                rotation: 22.0_f64.to_radians(),
+            },
+        );
+
+        let guide_id = guide.id.clone();
+        let mover_id = mover.id.clone();
+        let poly_id = poly.id.clone();
+        let pr_mover = Presence::new(&mover_id, PresenceRole::Occupied);
+        let pr_poly = Presence::new(&poly_id, PresenceRole::Occupied);
+        let pr_mover_id = pr_mover.id.clone();
+        let pr_poly_id = pr_poly.id.clone();
+        proj.floors[0].rooms.extend([
+            Presence::new(&guide_id, PresenceRole::Occupied),
+            pr_mover,
+            pr_poly,
+            Presence::new(&off_guide.id, PresenceRole::Occupied),
+        ]);
+        proj.footprints.extend([guide, mover, poly, off_guide]);
+
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 0.0;
+        ed.viewport_mut().pan_y = 0.0;
+        ed.viewport_mut().zoom = 40.0;
+        ed.set_canvas_size(900.0, 700.0); // visible world [0..22.5] x [0..17.5]
+
+        let u35 = Vec2::new(rot35.cos(), rot35.sin());
+        let n35 = Vec2::new(-rot35.sin(), rot35.cos());
+
+        // 1. Forming a Free-Draw room: enable ONLY Parallel -> snaps strictly parallel to 35° wall
+        //    AND highlights the exact 35° edge!
+        let mut par_only = SnapOptions::none();
+        par_only.parallel = true;
+        let settings_par = AppSettings {
+            snap: true,
+            grid: false,
+            snap_options: par_only,
+            ..AppSettings::default()
+        };
+        ed.set_tool(Tool::FreeDraw);
+        let start_fd = Vec2::new(10.0, 2.0);
+        let (sx, sy) = ed.viewport().w2s(start_fd);
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings_par);
+        ed.pointer_up();
+        // Aim 3.5m along u35 with 0.05m perpendicular error -> must snap strictly parallel to u35!
+        let raw_par = Vec2::new(
+            start_fd.x + 3.5 * u35.x + 0.05 * n35.x,
+            start_fd.y + 3.5 * u35.y + 0.05 * n35.y,
+        );
+        let (mx, my) = ed.viewport().w2s(raw_par);
+        ed.pointer_move(f64::from(mx), f64::from(my), &settings_par);
+        let hit = ed.active_snaps.first().expect("Expected Parallel snap hit");
+        assert_eq!(hit.kind, SnapKind::Parallel);
+        assert!(
+            hit.highlight_edge.is_some(),
+            "Parallel snap MUST highlight the reference edge!"
+        );
+        let seg_v = Vec2::new(hit.point.x - start_fd.x, hit.point.y - start_fd.y);
+        assert!(
+            (seg_v.x * u35.y - seg_v.y * u35.x).abs() < 1e-6,
+            "Snapped segment must be strictly parallel to 35° wall"
+        );
+
+        // 2. Toggle Parallel OFF and Perpendicular ON -> aim 3.0m along n35 -> snaps strictly ⊥
+        //    to the 35° wall AND highlights that exact edge!
+        let mut perp_only = SnapOptions::none();
+        perp_only.perpendicular = true;
+        let settings_perp = AppSettings {
+            snap: true,
+            grid: false,
+            snap_options: perp_only,
+            ..AppSettings::default()
+        };
+        let raw_perp = Vec2::new(
+            start_fd.x + 3.0 * n35.x + 0.04 * u35.x,
+            start_fd.y + 3.0 * n35.y + 0.04 * u35.y,
+        );
+        let (px, py) = ed.viewport().w2s(raw_perp);
+        ed.pointer_move(f64::from(px), f64::from(py), &settings_perp);
+        let hit_p = ed.active_snaps.first().expect("Expected Perpendicular snap hit");
+        assert_eq!(hit_p.kind, SnapKind::Perpendicular);
+        assert!(
+            hit_p.highlight_edge.is_some(),
+            "Perpendicular snap MUST highlight the reference edge!"
+        );
+        let seg_p = Vec2::new(hit_p.point.x - start_fd.x, hit_p.point.y - start_fd.y);
+        assert!(
+            (seg_p.x * u35.x + seg_p.y * u35.y).abs() < 1e-6,
+            "Snapped segment must be strictly perpendicular to 35° wall"
+        );
+        ed.cancel_free_draw();
+
+        // 3. Dragging an entire ROOM (`DragGesture::Move`) parallel to 35° wall -> snaps & highlights!
+        ed.set_tool(Tool::Select);
+        ed.select_presence(&pr_mover_id, false);
+        let (m0x, m0y) = ed.viewport().w2s(Vec2::new(11.0, 9.0));
+        let drag_par = Vec2::new(
+            11.0 + 3.0 * u35.x + 0.04 * n35.x,
+            9.0 + 3.0 * u35.y + 0.04 * n35.y,
+        );
+        let (m1x, m1y) = ed.viewport().w2s(drag_par);
+        ed.pointer_down(f64::from(m0x), f64::from(m0y), false, false, &settings_par);
+        ed.pointer_move(f64::from(m1x), f64::from(m1y), &settings_par);
+        let hit_rm = ed.active_snaps.first().expect("Room drag should trigger Parallel snap");
+        assert_eq!(hit_rm.kind, SnapKind::Parallel);
+        assert!(hit_rm.highlight_edge.is_some());
+        ed.cancel_gesture();
+
+        // 4. Dragging a Free-Draw VERTEX perpendicular to 35° wall -> snaps & highlights!
+        ed.select_presence(&pr_poly_id, false);
+        assert!(ed.enter_poly_vertex_edit(&poly_id));
+        let h_v1 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(1))
+            .unwrap();
+        let (vsx, vsy) = ed.viewport().w2s(h_v1.pos);
+        // Drag v1 from (4,10) so edge v0(0,10)->v1 is perpendicular to 35° wall!
+        let v_target = Vec2::new(
+            0.0 + 3.5 * n35.x + 0.03 * u35.x,
+            10.0 + 3.5 * n35.y + 0.03 * u35.y,
+        );
+        let (vtx, vty) = ed.viewport().w2s(v_target);
+        ed.pointer_down(f64::from(vsx), f64::from(vsy), false, false, &settings_perp);
+        ed.pointer_move(f64::from(vtx), f64::from(vty), &settings_perp);
+        let hit_v = ed
+            .active_snaps
+            .first()
+            .expect("Vertex drag should trigger Perpendicular snap");
+        assert_eq!(hit_v.kind, SnapKind::Perpendicular);
+        assert!(hit_v.highlight_edge.is_some());
+        ed.cancel_gesture();
+
+        // 5. Off-screen 22° wall MUST NOT trigger Parallel snap!
+        let rot22 = 22.0_f64.to_radians();
+        let u22 = Vec2::new(rot22.cos(), rot22.sin());
+        ed.select_presence(&pr_mover_id, false);
+        let drag_22 = Vec2::new(11.0 + 3.0 * u22.x, 9.0 + 3.0 * u22.y);
+        let (o1x, o1y) = ed.viewport().w2s(drag_22);
+        ed.pointer_down(f64::from(m0x), f64::from(m0y), false, false, &settings_par);
+        ed.pointer_move(f64::from(o1x), f64::from(o1y), &settings_par);
+        assert!(
+            ed.active_snaps.is_empty(),
+            "Off-screen 22° wall must NOT trigger Parallel snap, got {:?}",
+            ed.active_snaps
+        );
+        ed.cancel_gesture();
+
+        // 6. Individual SnapOptions toggle & JSON persistence round-trip (including legacy settings.json!)
+        let mut opts = SnapOptions::all();
+        opts.toggle(SnapOptionKind::Perpendicular);
+        opts.toggle(SnapOptionKind::Midpoint);
+        assert!(!opts.perpendicular && !opts.midpoint && opts.parallel && opts.vertex);
+        let s = AppSettings {
+            snap_options: opts,
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.snap_options, opts);
+        let legacy: AppSettings = serde_json::from_str(r#"{"snap":true,"grid":true}"#).unwrap();
+        assert_eq!(legacy.snap_options, SnapOptions::all());
+    }
+
+    #[test]
+    fn edge_case_showcase_projects_validate_and_export_cleanly() {
+        use crate::export::{render_pdf, render_png, render_svg, ExportOptions};
+        use crate::geometry::walls_collinearity_error;
+        use crate::model::edge_case_showcase_projects;
+
+        let projects = edge_case_showcase_projects();
+        assert_eq!(projects.len(), 3);
+        let settings = AppSettings::default();
+        let opts = ExportOptions::default();
+
+        for proj in &projects {
+            proj.validate()
+                .unwrap_or_else(|e| panic!("Project '{}' failed validation: {e}", proj.name));
+            // Every glue across every edge-case project must be strictly collinear!
+            for g in &proj.glues {
+                let ea = proj.footprint(&g.a.fp_id).unwrap().geometry.wall_edge(g.a.edge_index).unwrap();
+                let eb = proj.footprint(&g.b.fp_id).unwrap().geometry.wall_edge(g.b.edge_index).unwrap();
+                let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+                assert!(
+                    cross < 1e-6 && dist < 1e-6,
+                    "Glue in '{}' not collinear: cross={cross} dist={dist}",
+                    proj.name
+                );
+            }
+            // Every floor renders cleanly to SVG, PNG, and PDF!
+            for fl in &proj.floors {
+                let svg = render_svg(proj, &fl.id, &settings, &opts).unwrap();
+                assert!(!svg.contains("NaN"));
+                let png = render_png(proj, &fl.id, &settings, &opts).unwrap();
+                assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+                let pdf = render_pdf(proj, &fl.id, &settings, &opts).unwrap();
+                assert!(pdf.starts_with(b"%PDF-"));
+            }
+        }
+
+        // Verify Edge Case 3 Left Bay L-room Pass 2 actually works live!
+        let mut ed3 = EditorState::open(projects[2].clone());
+        let gal_id = ed3
+            .project
+            .footprints
+            .iter()
+            .find(|f| f.label == "Locked Gallery (L)")
+            .unwrap()
+            .id
+            .clone();
+        assert!(ed3.set_area_target(&gal_id, 18.0).is_ok());
+        assert!((ed3.project.footprint(&gal_id).unwrap().geometry.area() - 18.0).abs() < AREA_EPS);
+    }
+
+    #[test]
+    fn edge_case_1_option_a_remove_poly_vertex_auto_solves_and_rejects_overconstrained() {
+        use crate::geometry::walls_collinearity_error;
+        use crate::model::{edge_case_showcase_projects, VertexLock, WallRef};
+
+        // 1. Live Pentagon Atrium from Edge Case 1 showcase:
+        //    Base v0=(0,4), v1=(6,4) Fixed; eaves v2=(6,1), v4=(0,1) AxisY; peak v3=(3,-1) Unlocked.
+        //    Locked area = 24.0 m². Removing peak v3 drops raw area to 18.0 m², so Option A
+        //    auto-solves the remaining 4 vertices -> eaves rise along AxisY to y = 0.0 (exact 24.0 m²)!
+        let ec1 = edge_case_showcase_projects().into_iter().next().unwrap();
+        let mut ed = EditorState::open(ec1);
+        let atrium_id = ed
+            .project
+            .footprints
+            .iter()
+            .find(|f| f.label == "Pentagon Atrium")
+            .unwrap()
+            .id
+            .clone();
+        assert!((ed.project.footprint(&atrium_id).unwrap().geometry.area() - 24.0).abs() < AREA_EPS);
+
+        let toast = ed
+            .remove_poly_vertex(&atrium_id, 3)
+            .expect("Option A should auto-solve remaining vertices to preserve 24.0 m²");
+        assert!(toast.message.contains("preserve locked area"));
+        let fp_after = ed.project.footprint(&atrium_id).unwrap();
+        assert!((fp_after.geometry.area() - 24.0).abs() < AREA_EPS);
+        assert!(ed.live_drift.is_none());
+        if let ShapeGeometry::Poly { pts } = &fp_after.geometry {
+            assert_eq!(pts.len(), 4);
+            assert!(pts[0].dist(Vec2::new(0.0, 4.0)) < 1e-6, "Fixed v0 must stay put");
+            assert!(pts[1].dist(Vec2::new(6.0, 4.0)) < 1e-6, "Fixed v1 must stay put");
+            assert!((pts[2].x - 6.0).abs() < 1e-6 && pts[2].y.abs() < 1e-6, "AxisY v2 -> (6,0), got {:?}", pts[2]);
+            assert!(pts[3].x.abs() < 1e-6 && pts[3].y.abs() < 1e-6, "AxisY v3 -> (0,0), got {:?}", pts[3]);
+        } else {
+            panic!("Expected Poly");
+        }
+
+        // Undo cleanly restores all 5 vertices & 5 vertex locks!
+        ed.undo();
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&atrium_id).unwrap().geometry {
+            assert_eq!(pts.len(), 5);
+        }
+
+        // 2. Over-constrained case: lock all remaining vertices Fixed -> Option A MUST reject cleanly!
+        for vi in [0, 1, 2, 4] {
+            ed.set_vertex_lock(&atrium_id, vi, VertexLock::Fixed);
+        }
+        let before_reject = ed.project.footprint(&atrium_id).unwrap().geometry.clone();
+        assert!(
+            ed.remove_poly_vertex(&atrium_id, 3).is_err(),
+            "Removing peak when all remaining vertices are Fixed must be rejected"
+        );
+        assert_eq!(ed.project.footprint(&atrium_id).unwrap().geometry, before_reject);
+
+        // 3. Surviving glued wall on a locked polygon stays strictly collinear during Option A removal!
+        let mut proj = Project::new_empty("GluedPolyRemoveVertex");
+        let mut poly = Footprint::new(
+            "GluedPent",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(0.0, 4.0),
+                    Vec2::new(6.0, 4.0),
+                    Vec2::new(6.0, 1.0),
+                    Vec2::new(3.0, -1.0),
+                    Vec2::new(0.0, 1.0),
+                ],
+            },
+        );
+        poly.area_lock = true;
+        poly.area_target = Some(24.0);
+        poly.vertex_locks = vec![
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+            VertexLock::Unlocked,
+            VertexLock::Unlocked,
+            VertexLock::Unlocked,
+        ];
+        let base_room = Footprint::new(
+            "South Anchor",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 4.0,
+                w: 6.0,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        let pid = poly.id.clone();
+        let bid = base_room.id.clone();
+        proj.floors[0].rooms.extend([
+            Presence::new(&pid, PresenceRole::Occupied),
+            Presence::new(&bid, PresenceRole::Occupied),
+        ]);
+        proj.footprints.extend([poly, base_room]);
+        let mut ed2 = EditorState::open(proj);
+        // Glue edge 0 (base v0->v1) to South Anchor's North wall (0)
+        ed2.glue_walls(
+            WallRef { fp_id: pid.clone(), edge_index: 0 },
+            WallRef { fp_id: bid.clone(), edge_index: 0 },
+        )
+        .unwrap();
+        ed2.remove_poly_vertex(&pid, 3).unwrap();
+        assert!((ed2.project.footprint(&pid).unwrap().geometry.area() - 24.0).abs() < AREA_EPS);
+        let ea = ed2.project.footprint(&pid).unwrap().geometry.wall_edge(0).unwrap();
+        let eb = ed2.project.footprint(&bid).unwrap().geometry.wall_edge(0).unwrap();
+        let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+        assert!(cross < 1e-6 && dist < 1e-6, "Surviving glue must stay strictly collinear");
+    }
+
+    #[test]
+    fn edge_case_2_glued_locked_rect_compensates_via_free_opposite_wall_and_blocks_when_both_glued() {
+        use crate::geometry::walls_collinearity_error;
+        use crate::model::{edge_case_showcase_projects, WallRef};
+
+        let ec2 = edge_case_showcase_projects().into_iter().nth(1).unwrap();
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(ec2);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 120.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // 1. Floor 1: Living West (x=0..5) <-> Locked Kitchen (x=5..10, y=3..6, area=15) <-> Pantry North (y=0..3).
+        //    South wall of Locked Kitchen is FREE!
+        //    Dragging the purple West seam at (5.0, 4.5) right to x = 6.0 shrinks Kitchen width 5 -> 4,
+        //    moves Kitchen's FREE South wall down to y = 6.75 (h = 3.75, exact 15.0 m²), and keeps
+        //    North wall strictly glued to Pantry North at y = 3.0!
+        let lw_id = ed.project.footprints.iter().find(|f| f.label == "Living West").unwrap().id.clone();
+        let kc_id = ed.project.footprints.iter().find(|f| f.label == "Locked Kitchen").unwrap().id.clone();
+        let pn_id = ed.project.footprints.iter().find(|f| f.label == "Pantry North").unwrap().id.clone();
+        let pantry_before = ed.project.footprint(&pn_id).unwrap().geometry.clone();
+
+        let (sx, sy) = ed.viewport().w2s(Vec2::new(5.0, 4.5));
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(6.0, 4.5));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "Free South wall must compensate cleanly, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+
+        if let ShapeGeometry::Rect { x, y, w, h, .. } = ed.project.footprint(&kc_id).unwrap().geometry {
+            assert!((x - 6.0).abs() < 1e-6);
+            assert!((w - 4.0).abs() < 1e-6);
+            assert!((y - 3.0).abs() < 1e-6, "North wall must stay glued at y=3.0, got {y}");
+            assert!((h - 3.75).abs() < 1e-6, "South wall must compensate to h=3.75, got {h}");
+            assert!((w * h - 15.0).abs() < AREA_EPS);
+        }
+        if let ShapeGeometry::Rect { w, .. } = ed.project.footprint(&lw_id).unwrap().geometry {
+            assert!((w - 6.0).abs() < 1e-6);
+        }
+        assert_eq!(ed.project.footprint(&pn_id).unwrap().geometry, pantry_before);
+        // Verify both glues remain strictly collinear
+        for g in &ed.project.glues {
+            let ea = ed.project.footprint(&g.a.fp_id).unwrap().geometry.wall_edge(g.a.edge_index).unwrap();
+            let eb = ed.project.footprint(&g.b.fp_id).unwrap().geometry.wall_edge(g.b.edge_index).unwrap();
+            let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+            assert!(cross < 1e-6 && dist < 1e-6);
+        }
+
+        // 2. Floor 2 (Control): West + North + South ALL glued on Boxed Kitchen -> dragging West seam MUST block!
+        let fl2_id = ed.project.floors[1].id.clone();
+        ed.switch_floor(&fl2_id);
+        let k2_id = ed.project.footprints.iter().find(|f| f.label == "Boxed Kitchen").unwrap().id.clone();
+        let k2_before = ed.project.footprint(&k2_id).unwrap().geometry.clone();
+        let (sx2, sy2) = ed.viewport().w2s(Vec2::new(5.0, 4.5));
+        let (tx2, ty2) = ed.viewport().w2s(Vec2::new(6.0, 4.5));
+        ed.pointer_down(f64::from(sx2), f64::from(sy2), false, false, &settings);
+        ed.pointer_move(f64::from(tx2), f64::from(ty2), &settings);
+        assert!(
+            ed.glue_drag_warning
+                .as_deref()
+                .is_some_and(|m| m.contains("Boxed Kitchen")),
+            "Expected locked-area warning when both North & South are glued, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+        assert_eq!(ed.project.footprint(&k2_id).unwrap().geometry, k2_before);
+
+        // 3. Rotated 30° glued locked Rect with 1 ortho wall glued -> free opposite wall compensates cleanly!
+        let mut proj30 = Project::new_empty("Rot30EdgeCase2");
+        let ang = 30.0_f64.to_radians();
+        let u = Vec2::new(ang.cos(), ang.sin());
+        let v = Vec2::new(-ang.sin(), ang.cos());
+        let c_mid = Vec2::new(5.0, 5.0);
+        let c_west = Vec2::new(c_mid.x - u.x * 4.0, c_mid.y - u.y * 4.0);
+        let c_north = Vec2::new(c_mid.x - v.x * 3.0, c_mid.y - v.y * 3.0);
+        let r_west = Footprint::new(
+            "RotWest",
+            ShapeGeometry::Rect { x: c_west.x - 2.0, y: c_west.y - 1.5, w: 4.0, h: 3.0, rotation: ang },
+        );
+        let mut r_mid = Footprint::new(
+            "RotLocked",
+            ShapeGeometry::Rect { x: c_mid.x - 2.0, y: c_mid.y - 1.5, w: 4.0, h: 3.0, rotation: ang },
+        );
+        r_mid.area_lock = true;
+        r_mid.area_target = Some(12.0);
+        let r_north = Footprint::new(
+            "RotNorth",
+            ShapeGeometry::Rect { x: c_north.x - 2.0, y: c_north.y - 1.5, w: 4.0, h: 3.0, rotation: ang },
+        );
+        let rw_id = r_west.id.clone();
+        let rm_id = r_mid.id.clone();
+        let rn_id = r_north.id.clone();
+        proj30.floors[0].rooms.extend([
+            Presence::new(&rw_id, PresenceRole::Occupied),
+            Presence::new(&rm_id, PresenceRole::Occupied),
+            Presence::new(&rn_id, PresenceRole::Occupied),
+        ]);
+        proj30.footprints.extend([r_west, r_mid, r_north]);
+        let mut ed30 = EditorState::open(proj30);
+        ed30.viewport_mut().pan_x = 120.0;
+        ed30.viewport_mut().pan_y = 120.0;
+        ed30.viewport_mut().zoom = 40.0;
+        ed30.glue_walls(WallRef { fp_id: rw_id.clone(), edge_index: 1 }, WallRef { fp_id: rm_id.clone(), edge_index: 3 }).unwrap();
+        ed30.glue_walls(WallRef { fp_id: rn_id.clone(), edge_index: 2 }, WallRef { fp_id: rm_id.clone(), edge_index: 0 }).unwrap();
+        let seam_e = ed30.project.footprint(&rm_id).unwrap().geometry.wall_edge(3).unwrap();
+        let seam_mid = Vec2::new((seam_e.0.x + seam_e.1.x) * 0.5, (seam_e.0.y + seam_e.1.y) * 0.5);
+        let target_pt = Vec2::new(seam_mid.x + u.x * 1.0, seam_mid.y + u.y * 1.0);
+        let (rx0, ry0) = ed30.viewport().w2s(seam_mid);
+        let (rx1, ry1) = ed30.viewport().w2s(target_pt);
+        ed30.pointer_down(f64::from(rx0), f64::from(ry0), false, false, &settings);
+        ed30.pointer_move(f64::from(rx1), f64::from(ry1), &settings);
+        assert!(ed30.glue_drag_warning.is_none());
+        ed30.pointer_up();
+        assert!((ed30.project.footprint(&rm_id).unwrap().geometry.area() - 12.0).abs() < AREA_EPS);
+        for g in &ed30.project.glues {
+            let ea = ed30.project.footprint(&g.a.fp_id).unwrap().geometry.wall_edge(g.a.edge_index).unwrap();
+            let eb = ed30.project.footprint(&g.b.fp_id).unwrap().geometry.wall_edge(g.b.edge_index).unwrap();
+            let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+            assert!(cross < 1e-6 && dist < 1e-6);
+        }
+    }
+
+    #[test]
+    fn edge_case_3_poly_tri_area_target_respects_manual_locks_and_pushes_auto_locks() {
+        use crate::geometry::walls_collinearity_error;
+        use crate::model::{edge_case_showcase_projects, VertexLock, WallRef};
+
+        let ec3 = edge_case_showcase_projects().into_iter().nth(2).unwrap();
+        let mut ed = EditorState::open(ec3);
+
+        let vault_id = ed.project.footprints.iter().find(|f| f.label == "Locked Vault (Poly)").unwrap().id.clone();
+        let buf_id = ed.project.footprints.iter().find(|f| f.label == "Flexible Buffer").unwrap().id.clone();
+        let sun_id = ed.project.footprints.iter().find(|f| f.label.starts_with("Sunroom")).unwrap().id.clone();
+        let ter_id = ed.project.footprints.iter().find(|f| f.label == "Terrace").unwrap().id.clone();
+
+        // 1. MANUAL locks on `Locked Vault (Poly)` MUST stay 100% locked — Pass 2 MUST reject!
+        let vault_before = ed.project.footprint(&vault_id).unwrap().geometry.clone();
+        let buf_before = ed.project.footprint(&buf_id).unwrap().geometry.clone();
+        assert!(
+            ed.set_area_target(&vault_id, 22.0).is_err(),
+            "Manually locked Poly vertices MUST stay 100% locked"
+        );
+        assert_eq!(ed.project.footprint(&vault_id).unwrap().geometry, vault_before);
+        assert_eq!(ed.project.footprint(&buf_id).unwrap().geometry, buf_before);
+
+        // 2. AUTO locks on `Sunroom (Tri)` MAY be overwritten — Pass 2 pushes Terrace & hits exact 9.0 m²!
+        //    First verify the kill switch (`allow_glued_wall_fallback = false`) still blocks it:
+        assert!(ed.set_area_target_with_fallback(&sun_id, 9.0, false).is_err());
+        //    Now with fallback enabled (default):
+        let toast = ed
+            .set_area_target(&sun_id, 9.0)
+            .expect("Auto-locked glued Tri must push Terrace in Pass 2");
+        assert!(toast.is_some());
+        assert!((ed.project.footprint(&sun_id).unwrap().geometry.area() - 9.0).abs() < AREA_EPS);
+        // Terrace North wall moved down cleanly and stays strictly collinear with Sunroom base!
+        let ea = ed.project.footprint(&sun_id).unwrap().geometry.wall_edge(0).unwrap();
+        let eb = ed.project.footprint(&ter_id).unwrap().geometry.wall_edge(0).unwrap();
+        let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+        assert!(cross < 1e-6 && dist < 1e-6);
+        assert!(ea.0.y > 10.2, "Sunroom glued base should have pushed down into Terrace");
+        // Single Undo step restores BOTH Sunroom and Terrace cleanly!
+        ed.undo();
+        assert!((ed.project.footprint(&sun_id).unwrap().geometry.area() - 6.0).abs() < AREA_EPS);
+
+        // 3. Mixed manual + auto locks on a glued Poly:
+        //    v0, v3, v4 are MANUALLY Fixed (MUST NOT move!), while glued wall endpoints v1 & v2 are
+        //    AUTO Fixed (touching Flexible Buffer corners -> MAY be overwritten & pushed!).
+        let mut proj = Project::new_empty("MixedManualAutoPoly");
+        let mut mixed = Footprint::new(
+            "MixedVault",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(0.0, 0.0), // v0: manual Fixed
+                    Vec2::new(4.0, 0.0), // v1: auto Fixed (on glued East wall)
+                    Vec2::new(4.0, 4.0), // v2: auto Fixed (on glued East wall)
+                    Vec2::new(0.0, 4.0), // v3: manual Fixed
+                    Vec2::new(-1.0, 2.0), // v4: manual Fixed
+                ],
+            },
+        );
+        mixed.area_lock = true;
+        mixed.area_target = Some(18.0);
+        mixed.vertex_locks = vec![VertexLock::Fixed; 5];
+        mixed.vertex_locks_manual = vec![true, false, false, true, true];
+        let neighbor = Footprint::new(
+            "FlexRoom",
+            ShapeGeometry::Rect {
+                x: 4.0,
+                y: 0.0,
+                w: 3.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let mid = mixed.id.clone();
+        let nid = neighbor.id.clone();
+        proj.floors[0].rooms.extend([
+            Presence::new(&mid, PresenceRole::Occupied),
+            Presence::new(&nid, PresenceRole::Occupied),
+        ]);
+        proj.footprints.extend([mixed, neighbor]);
+        let mut edm = EditorState::open(proj);
+        edm.glue_walls(
+            WallRef { fp_id: mid.clone(), edge_index: 1 },
+            WallRef { fp_id: nid.clone(), edge_index: 3 },
+        )
+        .unwrap();
+
+        // Target 22.0 m² -> moves ONLY auto-locked edge 1 right from x=4 to x=5, pushing FlexRoom!
+        edm.set_area_target(&mid, 22.0).unwrap();
+        let m_after = edm.project.footprint(&mid).unwrap();
+        assert!((m_after.geometry.area() - 22.0).abs() < AREA_EPS);
+        if let ShapeGeometry::Poly { pts } = &m_after.geometry {
+            assert!(pts[0].dist(Vec2::new(0.0, 0.0)) < 1e-6, "Manual Fixed v0 must NOT move");
+            assert!(pts[3].dist(Vec2::new(0.0, 4.0)) < 1e-6, "Manual Fixed v3 must NOT move");
+            assert!(pts[4].dist(Vec2::new(-1.0, 2.0)) < 1e-6, "Manual Fixed v4 must NOT move");
+            assert!((pts[1].x - 5.0).abs() < 1e-6 && pts[1].y.abs() < 1e-6);
+            assert!((pts[2].x - 5.0).abs() < 1e-6 && (pts[2].y - 4.0).abs() < 1e-6);
+        }
+        // Manual lock flags remain 100% preserved!
+        assert!(m_after.is_vertex_lock_manual(0));
+        assert!(m_after.is_vertex_lock_manual(3));
+        assert!(m_after.is_vertex_lock_manual(4));
+        if let ShapeGeometry::Rect { x, w, .. } = edm.project.footprint(&nid).unwrap().geometry {
+            assert!((x - 5.0).abs() < 1e-6 && (w - 2.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn rotation_snapping_works_for_both_rotate_handle_and_three_click_rotate_tool() {
+        use crate::model::SnapOptions;
+        use crate::snap::SnapKind;
+
+        let mut proj = Project::new_empty("RotationSnapE2E");
+        let ang35 = 35.0_f64.to_radians();
+        let wing = Footprint::new(
+            "35° Wing",
+            ShapeGeometry::Rect {
+                x: 10.0,
+                y: 0.0,
+                w: 6.0,
+                h: 2.0,
+                rotation: ang35,
+            },
+        );
+        // Crossing pair forming an exact visible intersection at (5.0, 1.0)
+        let cross_h = Footprint::new(
+            "CrossH",
+            ShapeGeometry::Rect {
+                x: 2.0,
+                y: 1.0,
+                w: 6.0,
+                h: 0.6,
+                rotation: 0.0,
+            },
+        );
+        let cross_v = Footprint::new(
+            "CrossV",
+            ShapeGeometry::Rect {
+                x: 5.0,
+                y: -1.0,
+                w: 0.6,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let studio = Footprint::new(
+            "Studio",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 6.0,
+                w: 4.0,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        let studio_id = studio.id.clone();
+        let pr_studio = Presence::new(&studio_id, PresenceRole::Occupied);
+        let pr_studio_id = pr_studio.id.clone();
+        proj.floors[0].rooms.extend([
+            Presence::new(&wing.id, PresenceRole::Occupied),
+            Presence::new(&cross_h.id, PresenceRole::Occupied),
+            Presence::new(&cross_v.id, PresenceRole::Occupied),
+            pr_studio,
+        ]);
+        proj.footprints.extend([wing, cross_h, cross_v, studio]);
+
+        let settings = AppSettings {
+            snap: true,
+            grid: true,
+            grid_step_m: 0.5,
+            snap_options: SnapOptions::all(),
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.canvas_size = Some((1200.0, 800.0));
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 140.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // --- PART A: Rotate Handle (`DragGesture::Rotate`) ---
+        ed.select_presence(&pr_studio_id, false);
+        let h_rot = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Rotate)
+            .unwrap();
+        let pivot = ed.project.footprint(&studio_id).unwrap().geometry.rotation_pivot(); // (2.0, 7.0)
+        let (hx, hy) = ed.viewport().w2s(h_rot.pos);
+        ed.pointer_down(f64::from(hx), f64::from(hy), false, false, &settings);
+
+        // 1. Drag near 35° (33.5°): snaps Parallel (`//`) to 35° Wing and highlights its edge!
+        let near_35 = -std::f64::consts::FRAC_PI_2 + 33.5_f64.to_radians();
+        let p_35 = Vec2::new(pivot.x + near_35.cos() * 3.2, pivot.y + near_35.sin() * 3.2);
+        let (tx, ty) = ed.viewport().w2s(p_35);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        let rot_after_35 = ed.project.footprint(&studio_id).unwrap().geometry.rotation();
+        assert!(
+            (rot_after_35 - ang35).abs() < 1e-4,
+            "Rotate handle should snap Parallel to 35° Wing, got {}°",
+            rot_after_35.to_degrees()
+        );
+        let hit_35 = ed.active_snaps.first().expect("Expected Parallel snap hit");
+        assert!(
+            matches!(hit_35.kind, SnapKind::Parallel | SnapKind::Perpendicular)
+                && hit_35.highlight_edge.is_some()
+        );
+
+        // 2. Drag pointer directly onto the Intersection (5.0, 1.0) (with 0.04m offset):
+        //    pointer OSNAP steers the rotation handle ray directly through (5.0, 1.0)!
+        let expected_int_ang = (1.0 - pivot.y).atan2(5.0 - pivot.x) - (-std::f64::consts::FRAC_PI_2);
+        let (ix, iy) = ed.viewport().w2s(Vec2::new(5.04, 1.03));
+        ed.pointer_move(f64::from(ix), f64::from(iy), &settings);
+        let hit_int = ed.active_snaps.first().expect("Expected Intersection pointer snap during Rotate Handle");
+        assert_eq!(hit_int.kind, SnapKind::Intersection);
+        let rot_int = ed.project.footprint(&studio_id).unwrap().geometry.rotation();
+        assert!(
+            ((rot_int - expected_int_ang).rem_euclid(std::f64::consts::TAU)).min(
+                (expected_int_ang - rot_int).rem_euclid(std::f64::consts::TAU)
+            ) < 1e-4,
+            "Rotate handle should aim ray directly through Intersection (5,1)"
+        );
+
+        // 3. Holding Shift forces hard 45° even if global Snap is OFF!
+        ed.shift_held = true;
+        let settings_nosnap = AppSettings {
+            snap: false,
+            ..settings.clone()
+        };
+        let near_38 = -std::f64::consts::FRAC_PI_2 + 38.0_f64.to_radians();
+        let p_38 = Vec2::new(pivot.x + near_38.cos() * 3.2, pivot.y + near_38.sin() * 3.2);
+        let (sx38, sy38) = ed.viewport().w2s(p_38);
+        ed.pointer_move(f64::from(sx38), f64::from(sy38), &settings_nosnap);
+        assert!(
+            (ed.project.footprint(&studio_id).unwrap().geometry.rotation() - 45.0_f64.to_radians()).abs() < 1e-4,
+            "Shift must hard-snap 45° even with Snap OFF"
+        );
+        ed.shift_held = false;
+
+        // 4. Holding Alt bypasses all rotation snapping cleanly!
+        ed.alt_held = true;
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(ed.active_snaps.is_empty());
+        assert!(
+            (ed.project.footprint(&studio_id).unwrap().geometry.rotation() - 33.5_f64.to_radians()).abs() < 1e-3,
+            "Alt must bypass rotation snapping"
+        );
+        ed.alt_held = false;
+        ed.cancel_gesture();
+
+        // --- PART B: Revit 3-Click Rotate Tool (`Tool::Rotate`) ---
+        ed.select_presence(&pr_studio_id, false);
+        ed.set_tool(Tool::Rotate);
+        // Click 1: pivot = Studio top-left (0, 6)
+        let (p1x, p1y) = ed.viewport().w2s(Vec2::new(0.0, 6.0));
+        ed.pointer_down(f64::from(p1x), f64::from(p1y), false, false, &settings);
+        ed.pointer_up();
+        // Click 2: ref ray = Studio top-right (4, 6) (ref_angle = 0°)
+        let (p2x, p2y) = ed.viewport().w2s(Vec2::new(4.0, 6.0));
+        ed.pointer_down(f64::from(p2x), f64::from(p2y), false, false, &settings);
+        ed.pointer_up();
+
+        // Move near 36.2° -> snaps Parallel (`//`) to 35° Wing and highlights reference edge!
+        let near_36 = 36.2_f64.to_radians();
+        let p_t36 = Vec2::new(near_36.cos() * 4.5, 6.0 + near_36.sin() * 4.5);
+        let (m36x, m36y) = ed.viewport().w2s(p_t36);
+        ed.pointer_move(f64::from(m36x), f64::from(m36y), &settings);
+        assert!(
+            (ed.project.footprint(&studio_id).unwrap().geometry.rotation() - ang35).abs() < 1e-4,
+            "3-click Rotate tool should snap Parallel to 35° Wing"
+        );
+        assert!(ed.active_snaps.first().is_some_and(|h| h.highlight_edge.is_some()));
+
+        // Move pointer near CrossH corner (2.0, 1.0) -> pointer snaps directly onto Vertex (2.0, 1.0)!
+        let (vx, vy) = ed.viewport().w2s(Vec2::new(2.03, 1.03));
+        ed.pointer_move(f64::from(vx), f64::from(vy), &settings);
+        let hit_v = ed.active_snaps.first().expect("3-click Rotate should snap ray to Vertex (2,1)");
+        assert_eq!(hit_v.kind, SnapKind::Vertex);
+        assert!(hit_v.point.dist(Vec2::new(2.0, 1.0)) < 1e-6);
+
+        // Confirm Click 3 -> commits cleanly!
+        ed.pointer_down(f64::from(vx), f64::from(vy), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.rotate_draft.is_none());
+        assert_eq!(ed.tool, Tool::Select);
+        let got_v_ang = ed.project.footprint(&studio_id).unwrap().geometry.rotation();
+        let expected_v_ang = (1.0_f64 - 6.0).atan2(2.0 - 0.0);
+        let ang_err = (got_v_ang - expected_v_ang)
+            .rem_euclid(std::f64::consts::TAU)
+            .min((expected_v_ang - got_v_ang).rem_euclid(std::f64::consts::TAU));
+        assert!(
+            ang_err < 1e-4,
+            "3-click Rotate commit angle mismatch: got {}° expected {}°",
+            got_v_ang.to_degrees(),
+            expected_v_ang.to_degrees()
+        );
+
+        // --- PART C: Swept corner snap onto a visible target vertex ---
+        // Undo back to Studio at 0° (x=0..4, y=6..8, pivot=(0,6), top-right corner radius r=4.0).
+        // Add a small marker room whose vertex sits at (0 + 4*cos(22°), 6 + 4*sin(22°)).
+        ed.undo();
+        let target_rad = 22.0_f64.to_radians();
+        let swept_target = Vec2::new(4.0 * target_rad.cos(), 6.0 + 4.0 * target_rad.sin());
+        let marker = Footprint::new(
+            "SweptMarker",
+            ShapeGeometry::Rect {
+                x: swept_target.x,
+                y: swept_target.y,
+                w: 1.5,
+                h: 1.5,
+                rotation: 0.0,
+            },
+        );
+        let m_id = marker.id.clone();
+        ed.project.floors[0]
+            .rooms
+            .push(Presence::new(&m_id, PresenceRole::Occupied));
+        ed.project.footprints.push(marker);
+        // Disable Parallel/Perpendicular temporarily so swept-corner snap is isolated cleanly!
+        let mut corner_opts = SnapOptions::none();
+        corner_opts.vertex = true;
+        let settings_corner = AppSettings {
+            snap: true,
+            grid: false,
+            snap_options: corner_opts,
+            ..AppSettings::default()
+        };
+        ed.select_presence(&pr_studio_id, false);
+        ed.set_tool(Tool::Rotate);
+        ed.pointer_down(f64::from(p1x), f64::from(p1y), false, false, &settings_corner);
+        ed.pointer_up();
+        ed.pointer_down(f64::from(p2x), f64::from(p2y), false, false, &settings_corner);
+        ed.pointer_up();
+        // Put cursor far from swept_target (r = 7.5m along 22.5°) so pointer itself does NOT snap to vertex,
+        // while Studio's top-right corner (at r = 4.0m) sweeps right onto `swept_target`!
+        let near_22 = 22.5_f64.to_radians();
+        let far_ptr = Vec2::new(7.5 * near_22.cos(), 6.0 + 7.5 * near_22.sin());
+        let (fpx, fpy) = ed.viewport().w2s(far_ptr);
+        ed.pointer_move(f64::from(fpx), f64::from(fpy), &settings_corner);
+        let got_swept = ed.project.footprint(&studio_id).unwrap().geometry.rotation();
+        assert!(
+            (got_swept - target_rad).abs() < 1e-4,
+            "Swept corner should lock onto target vertex at 22.0°, got {}°",
+            got_swept.to_degrees()
+        );
+        let hit_sw = ed.active_snaps.first().expect("Expected swept corner Vertex snap hit");
+        assert_eq!(hit_sw.kind, SnapKind::Vertex);
+        assert!(hit_sw.point.dist(swept_target) < 1e-6);
+        ed.cancel_rotate_tool();
+    }
+
+    #[test]
+    fn intersection_osnap_detects_crossings_t_junctions_and_extension_intersections() {
+        use crate::geometry::SnapProvider;
+        use crate::model::{SnapOptionKind, SnapOptions};
+        use crate::snap::{SnapContext, SnapKind};
+
+        let mut proj = Project::new_empty("IntersectionOsnapTest");
+        // Room A (horizontal bar: x=0..6, y=2..3) & Room B (vertical bar: x=2..3, y=0..6)
+        // Cross cleanly at 4 physical intersections: (2,2), (3,2), (2,3), (3,3)!
+        let room_a = Footprint::new(
+            "BarH",
+            ShapeGeometry::Rect { x: 0.0, y: 2.0, w: 6.0, h: 1.0, rotation: 0.0 },
+        );
+        let room_b = Footprint::new(
+            "BarV",
+            ShapeGeometry::Rect { x: 2.0, y: 0.0, w: 1.0, h: 6.0, rotation: 0.0 },
+        );
+        // Room C (separated at x=8..10, y=5..7) shoots extension lines crossing Room A's North line (y=2) at (8,2) & (10,2)!
+        let room_c = Footprint::new(
+            "ExtRoom",
+            ShapeGeometry::Rect { x: 8.0, y: 5.0, w: 2.0, h: 2.0, rotation: 0.0 },
+        );
+        proj.floors[0].rooms.extend([
+            Presence::new(&room_a.id, PresenceRole::Occupied),
+            Presence::new(&room_b.id, PresenceRole::Occupied),
+            Presence::new(&room_c.id, PresenceRole::Occupied),
+        ]);
+        proj.footprints.extend([room_a, room_b, room_c]);
+        let fl_id = proj.floors[0].id.clone();
+
+        // 1. Physical wall crossing at (2.0, 2.0) with Intersection ON -> snaps to exact (2.0, 2.0) with SnapKind::Intersection!
+        let mut opts_int_only = SnapOptions::none();
+        opts_int_only.intersection = true;
+        let mut ctx = SnapContext::build_full(
+            &proj,
+            &fl_id,
+            &[],
+            true,
+            false,
+            0.5,
+            40.0,
+            true,
+            None,
+            opts_int_only,
+        );
+        let p_cross = ctx.snap_point(Vec2::new(2.05, 2.04));
+        assert!(p_cross.dist(Vec2::new(2.0, 2.0)) < 1e-6);
+        assert_eq!(ctx.take_hits().first().unwrap().kind, SnapKind::Intersection);
+
+        // 2. Two-extension-line intersection at (8.0, 2.0) (Room C West x=8 × Room A North y=2)
+        //    requires BOTH Extension + Intersection ON -> snaps to exact (8.0, 2.0) with SnapKind::Intersection!
+        let mut opts_ext_int = SnapOptions::none();
+        opts_ext_int.extension = true;
+        opts_ext_int.intersection = true;
+        let mut ctx2 = SnapContext::build_full(
+            &proj,
+            &fl_id,
+            &[],
+            true,
+            false,
+            0.5,
+            40.0,
+            true,
+            None,
+            opts_ext_int,
+        );
+        let p_ext = ctx2.snap_point(Vec2::new(8.05, 2.05));
+        assert!(p_ext.dist(Vec2::new(8.0, 2.0)) < 1e-6);
+        let ext_hit = ctx2.take_hits().into_iter().next().unwrap();
+        assert_eq!(ext_hit.kind, SnapKind::Intersection);
+        assert_eq!(ext_hit.guides.len(), 2);
+
+        // 3. Turn Intersection OFF (keep Extension ON) -> physical crossing (2,2) does NOT emit Intersection
+        //    and extension crossing (8,2) only snaps along a single extension line (NOT locked to both)!
+        let mut opts_no_int = SnapOptions::all();
+        opts_no_int.intersection = false;
+        opts_no_int.grid = false;
+        let mut ctx3 = SnapContext::build_full(
+            &proj,
+            &fl_id,
+            &[],
+            true,
+            false,
+            0.5,
+            40.0,
+            true,
+            None,
+            opts_no_int,
+        );
+        let _ = ctx3.snap_point(Vec2::new(2.05, 2.04));
+        assert!(
+            ctx3.take_hits().iter().all(|h| h.kind != SnapKind::Intersection),
+            "Intersection OFF must never emit SnapKind::Intersection"
+        );
+        let p_single_ext = ctx3.snap_point(Vec2::new(8.05, 2.04));
+        assert!(
+            p_single_ext.dist(Vec2::new(8.0, 2.0)) > 1e-3,
+            "Without Intersection OSNAP, two extension lines must not lock simultaneously to (8,2)"
+        );
+
+        // 4. SnapOptions toggle & JSON persistence round-trip (including legacy settings.json without `intersection`)!
+        let mut o = SnapOptions::all();
+        assert!(o.get(SnapOptionKind::Intersection));
+        o.toggle(SnapOptionKind::Intersection);
+        assert!(!o.get(SnapOptionKind::Intersection));
+        let s = AppSettings {
+            snap_options: o,
+            ..AppSettings::default()
+        };
+        let rt: AppSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(!rt.snap_options.intersection);
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"snap":true,"snap_options":{"vertex":true,"midpoint":false}}"#).unwrap();
+        assert!(legacy.snap_options.intersection, "Legacy settings should default intersection=true");
+        assert!(!legacy.snap_options.midpoint);
+    }
+
+    #[test]
+    #[ignore]
+    fn write_edge_case_showcase_projects_to_local_store() {
+        use crate::model::edge_case_showcase_projects;
+        let store = LocalStore::default_location();
+        for proj in edge_case_showcase_projects() {
+            proj.validate().unwrap();
+            store.save_project(&proj).unwrap();
         }
     }
 }

@@ -1289,14 +1289,15 @@ fn draw_preview_annotation(
 
     match &an.kind {
         AnnotationKind::Line {
-            start,
-            end,
+            pts,
             start_arrow,
             end_arrow,
             dashed,
         } => {
-            let p0 = w2p(*start);
-            let p1 = w2p(*end);
+            if pts.len() < 2 {
+                return;
+            }
+            let screen_pts: Vec<Point> = pts.iter().map(|p| w2p(*p)).collect();
             let d1 = ((if is_pdf_style { 5.0 } else { 7.0 }) * scale).max(2.5) as f32;
             let d2 = ((if is_pdf_style { 3.5 } else { 4.5 }) * scale).max(2.0) as f32;
             let dash = [d1, d2];
@@ -1304,6 +1305,7 @@ fn draw_preview_annotation(
                 width: sw,
                 style: canvas::Style::Solid(base_col),
                 line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
                 ..Stroke::default()
             };
             if *dashed {
@@ -1312,9 +1314,30 @@ fn draw_preview_annotation(
                     offset: 0,
                 };
             }
-            frame.stroke(&Path::line(p0, p1), stroke);
-            draw_preview_arrow_end(frame, p0, p1, *start_arrow, base_col, sw);
-            draw_preview_arrow_end(frame, p1, p0, *end_arrow, base_col, sw);
+            let path = Path::new(|b| {
+                b.move_to(screen_pts[0]);
+                for &pt in &screen_pts[1..] {
+                    b.line_to(pt);
+                }
+            });
+            frame.stroke(&path, stroke);
+            let n = screen_pts.len();
+            draw_preview_arrow_end(
+                frame,
+                screen_pts[0],
+                screen_pts[1],
+                *start_arrow,
+                base_col,
+                sw,
+            );
+            draw_preview_arrow_end(
+                frame,
+                screen_pts[n - 1],
+                screen_pts[n - 2],
+                *end_arrow,
+                base_col,
+                sw,
+            );
         }
         AnnotationKind::Text {
             pos,
@@ -1330,8 +1353,7 @@ fn draw_preview_annotation(
             let eff_sheet_fs = (*font_size * factor * text_scale).clamp(4.0, 120.0);
             let sz = (eff_sheet_fs * scale) as f32;
             let p = w2p(*pos);
-            let (text_hw, text_hh, line_h, attach_dy) =
-                multiline_text_metrics(content, f64::from(sz), 0.58, *leader_text_attach);
+            let m = multiline_text_metrics(content, f64::from(sz), *bold, *leader_text_attach);
             if *has_leader
                 && let Some(tip_w) = an.resolved_leader_tip(project, floor_id)
             {
@@ -1340,9 +1362,9 @@ fn draw_preview_annotation(
                 let gap = leader_gap.clamp(0.0, 200.0) * factor * scale;
                 let (p0, elbow, p_tip) = compute_leader_elbow_box(
                     (f64::from(p.x), f64::from(p.y)),
-                    text_hw,
-                    text_hh,
-                    attach_dy,
+                    m.attach_half_w,
+                    m.half_h,
+                    m.attach_dy,
                     (f64::from(tip_p.x), f64::from(tip_p.y)),
                     shoulder,
                     gap,
@@ -1381,14 +1403,14 @@ fn draw_preview_annotation(
                     Font::DEFAULT
                 };
                 let lines = text_lines(content);
-                let start_y = p.y - text_hh as f32 + (line_h * 0.5) as f32;
+                let start_y = p.y + m.first_line_dy as f32;
                 for (idx, line) in lines.into_iter().enumerate() {
                     if line.is_empty() {
                         continue;
                     }
                     frame.fill_text(Text {
                         content: line.to_string(),
-                        position: Point::new(p.x, start_y + idx as f32 * line_h as f32),
+                        position: Point::new(p.x, start_y + idx as f32 * m.line_h as f32),
                         color: base_col,
                         size: iced::Pixels(sz),
                         font,

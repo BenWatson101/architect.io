@@ -552,7 +552,7 @@ fn view_floor_inspector<'a>(
                 .style(theme::hairline_divider),
         );
         summary_col = summary_col.push(row![
-            text("Project occupied sum").size(10).color(theme::TEXT_MUTED),
+            text("Gross floor area").size(10).color(theme::TEXT_MUTED),
             space::horizontal(),
             text(format_area(proj_stats.total_occupied_area, settings.unit))
                 .size(11)
@@ -1512,29 +1512,6 @@ fn view_area_lock_section<'a>(
     fp: &'a Footprint,
 ) -> Element<'a, Message> {
     let area_str = format_area(fp.geometry.area(), settings.unit);
-    if !fp.geometry.supports_area_lock() {
-        return column![
-            section_heading("FOOTPRINT"),
-            container(
-                column![
-                    text(area_str)
-                        .size(14)
-                        .font(Font::MONOSPACE)
-                        .color(theme::TEXT_PRIMARY),
-                    text("Footprint area lock is not available for free-draw rooms.")
-                        .size(10)
-                        .color(theme::TEXT_MUTED),
-                ]
-                .spacing(5),
-            )
-            .padding(10)
-            .width(Length::Fill)
-            .style(theme::sub_surface),
-        ]
-        .spacing(5)
-        .into();
-    }
-
     let eff_lock = ui.pending_area_lock.unwrap_or(fp.area_lock);
     let drifted = editor.is_footprint_drifted(fp);
 
@@ -1612,6 +1589,52 @@ fn view_area_lock_section<'a>(
             .spacing(6)
             .align_y(alignment::Vertical::Center),
         );
+
+        // Quick vertex-lock access & summary for Free-Draw (`Poly`) and Triangle (`Tri`) rooms
+        if matches!(fp.geometry, ShapeGeometry::Poly { .. }) {
+            let editing = editor.is_editing_poly(&fp.id);
+            let n = fp.vertex_count();
+            let locked_cnt = (0..n).filter(|&i| fp.vertex_lock(i).is_locked()).count();
+            box_col = box_col.push(
+                text(format!(
+                    "{locked_cnt} of {n} vertices constrained · click vertex lock icons in edit mode"
+                ))
+                .size(10)
+                .color(theme::TEXT_MUTED),
+            );
+            box_col = box_col.push(
+                button(
+                    text(if editing {
+                        "Done editing vertices & locks (Esc)"
+                    } else {
+                        "Edit vertices & locks"
+                    })
+                    .size(11),
+                )
+                .padding([5, 9])
+                .width(Length::Fill)
+                .style(if editing {
+                    theme::btn_primary
+                } else {
+                    theme::btn_secondary
+                })
+                .on_press(if editing {
+                    Message::ExitPolyVertexEdit
+                } else {
+                    Message::EnterPolyVertexEdit
+                }),
+            );
+        } else if matches!(fp.geometry, ShapeGeometry::Tri { .. }) {
+            let summary = (0..3)
+                .map(|i| format!("V{}: {}", i + 1, fp.vertex_lock(i).label()))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            box_col = box_col.push(
+                text(format!("{summary}\nClick any vertex lock badge on canvas to configure."))
+                    .size(10)
+                    .color(theme::TEXT_MUTED),
+            );
+        }
 
         if drifted
             && let Some(target) = fp.area_target {

@@ -29,10 +29,10 @@ use architect_core::storage::LocalStore;
 use architect_core::units::{format_length_input, parse_area, parse_length};
 use canvas_view::DraftingCanvas;
 use chrome_views::{
-    view_empty_floor_card, view_export_modal, view_header, view_help_modal,
-    view_inline_annot_text, view_inline_canvas_rename, view_poly_context_menu,
-    view_poly_edit_banner, view_status_bar, view_toast, view_tool_rail, ExportUiState,
-    HeaderUiState, PolyContextAction, SavePillState,
+    view_custom_axis_banner, view_empty_floor_card, view_export_modal, view_header,
+    view_help_modal, view_inline_annot_text, view_inline_canvas_rename, view_poly_context_menu,
+    view_poly_edit_banner, view_snap_menu_dropup, view_status_bar, view_toast, view_tool_rail,
+    ExportUiState, HeaderUiState, PolyContextAction, SavePillState,
 };
 use export_preview::{view_export_preview_modal, ExportPreviewState};
 use iced::keyboard::{self, key::Named, Key};
@@ -113,6 +113,7 @@ struct ArchitectApp {
     inline_rename: Option<InlineCanvasRename>,
     inline_annot_text: Option<InlineAnnotText>,
     poly_context_menu: Option<PolyContextMenu>,
+    snap_menu_open: bool,
     help_open: bool,
     export_open: bool,
     export_busy: bool,
@@ -156,6 +157,7 @@ impl ArchitectApp {
                 inline_rename: None,
                 inline_annot_text: None,
                 poly_context_menu: None,
+                snap_menu_open: false,
                 help_open: false,
                 export_open: false,
                 export_busy: false,
@@ -460,6 +462,7 @@ impl ArchitectApp {
                 self.inline_rename = None;
                 self.inline_annot_text = None;
                 self.poly_context_menu = None;
+                self.snap_menu_open = false;
                 self.help_open = false;
                 self.export_open = false;
                 self.screen = Screen::Register;
@@ -1031,6 +1034,29 @@ impl ArchitectApp {
                 }
                 Task::none()
             }
+            Message::ToggleSnapMenu => {
+                self.snap_menu_open = !self.snap_menu_open;
+                Task::none()
+            }
+            Message::CloseSnapMenu => {
+                self.snap_menu_open = false;
+                Task::none()
+            }
+            Message::ToggleSnapOption(kind) => {
+                self.settings.snap_options.toggle(kind);
+                self.save_settings();
+                Task::none()
+            }
+            Message::SetAllSnapOptions(on) => {
+                self.settings.snap_options = if on {
+                    architect_core::model::SnapOptions::all()
+                } else {
+                    architect_core::model::SnapOptions::none()
+                };
+                self.save_settings();
+                Task::none()
+            }
+            Message::NoOp => Task::none(),
             Message::ToggleGrid(on) => {
                 self.settings.grid = on;
                 if !on {
@@ -1186,22 +1212,46 @@ impl ArchitectApp {
                 self.poly_context_menu = None;
                 self.inspector_ui.close_transient_popovers();
                 let mut open_text_at: Option<Vec2> = None;
+                let mut open_lock_menu: Option<PolyContextAction> = None;
                 let toast = if let Screen::Editor(ed) = &mut self.screen {
                     ed.set_canvas_size(self.canvas_size.0, self.canvas_size.1);
-                    let t = ed.pointer_down(
-                        f64::from(x),
-                        f64::from(y),
-                        ctrl || self.ctrl_held,
-                        middle,
-                        &self.settings,
-                    );
-                    open_text_at = ed.pending_text_placement.take();
-                    t
+                    if !middle && !ed.space_held && ed.pending_custom_axis_lock.is_some() {
+                        ed.handle_custom_axis_pick_click(f64::from(x), f64::from(y))
+                    } else if !middle
+                        && !ed.space_held
+                        && let Some(badge) =
+                            ed.hit_test_vertex_lock_badge(f64::from(x), f64::from(y))
+                    {
+                        open_lock_menu = Some(PolyContextAction::VertexLockMenu {
+                            fp_id: badge.fp_id,
+                            vertex_idx: badge.vertex_idx,
+                            current_lock: badge.lock,
+                            can_remove_vertex: None,
+                        });
+                        None
+                    } else {
+                        let t = ed.pointer_down(
+                            f64::from(x),
+                            f64::from(y),
+                            ctrl || self.ctrl_held,
+                            middle,
+                            &self.settings,
+                        );
+                        open_text_at = ed.pending_text_placement.take();
+                        t
+                    }
                 } else {
                     None
                 };
                 self.maybe_toast(toast);
                 self.sync_editor_after_mutation(true);
+                if let Some(action) = open_lock_menu {
+                    self.poly_context_menu = Some(PolyContextMenu {
+                        screen_x: x,
+                        screen_y: y,
+                        action,
+                    });
+                }
                 if let Some(world) = open_text_at {
                     self.inline_annot_text = Some(InlineAnnotText {
                         target_id: None,
@@ -1249,6 +1299,9 @@ impl ArchitectApp {
                 self.canvas_size = (f64::from(canvas_w), f64::from(canvas_h));
                 self.poly_context_menu = None;
                 if let Screen::Editor(ed) = &mut self.screen {
+                    if ed.tool != Tool::Select {
+                        return Task::none();
+                    }
                     ed.set_canvas_size(self.canvas_size.0, self.canvas_size.1);
                     let world = ed.viewport().s2w(f64::from(x), f64::from(y));
 
@@ -1311,17 +1364,24 @@ impl ArchitectApp {
                     && let Some(fp_id) = ed.editing_poly_fp_id.clone()
                 {
                     if let Some(vi) = ed.hit_test_poly_vertex(f64::from(x), f64::from(y)) {
-                        let can_remove = ed
+                        let (can_remove, current_lock) = ed
                             .project
                             .footprint(&fp_id)
-                            .is_some_and(|fp| matches!(&fp.geometry, ShapeGeometry::Poly { pts } if pts.len() > 3));
+                            .map(|fp| {
+                                (
+                                    matches!(&fp.geometry, ShapeGeometry::Poly { pts } if pts.len() > 3),
+                                    fp.vertex_lock(vi),
+                                )
+                            })
+                            .unwrap_or((false, architect_core::model::VertexLock::Unlocked));
                         self.poly_context_menu = Some(PolyContextMenu {
                             screen_x: x,
                             screen_y: y,
-                            action: PolyContextAction::RemoveVertex {
+                            action: PolyContextAction::VertexLockMenu {
                                 fp_id,
                                 vertex_idx: vi,
-                                can_remove,
+                                current_lock,
+                                can_remove_vertex: Some(can_remove),
                             },
                         });
                     } else if let Some((edge_i, proj_world)) =
@@ -1332,6 +1392,49 @@ impl ArchitectApp {
                             screen_y: y,
                             action: PolyContextAction::InsertOnEdge {
                                 fp_id,
+                                after_idx: edge_i,
+                                world_x: proj_world.x,
+                                world_y: proj_world.y,
+                            },
+                        });
+                    }
+                } else if let Screen::Editor(ed) = &self.screen {
+                    if let Some((fp_id, vi)) = ed.hit_test_tri_vertex(f64::from(x), f64::from(y)) {
+                        let current_lock = ed
+                            .project
+                            .footprint(&fp_id)
+                            .map(|fp| fp.vertex_lock(vi))
+                            .unwrap_or_default();
+                        self.poly_context_menu = Some(PolyContextMenu {
+                            screen_x: x,
+                            screen_y: y,
+                            action: PolyContextAction::VertexLockMenu {
+                                fp_id,
+                                vertex_idx: vi,
+                                current_lock,
+                                can_remove_vertex: None,
+                            },
+                        });
+                    } else if let Some((annot_id, vi, can_remove)) =
+                        ed.hit_test_selected_line_vertex(f64::from(x), f64::from(y))
+                    {
+                        self.poly_context_menu = Some(PolyContextMenu {
+                            screen_x: x,
+                            screen_y: y,
+                            action: PolyContextAction::RemoveLineVertex {
+                                annot_id,
+                                vertex_idx: vi,
+                                can_remove,
+                            },
+                        });
+                    } else if let Some((annot_id, edge_i, proj_world)) =
+                        ed.hit_test_selected_line_edge(f64::from(x), f64::from(y))
+                    {
+                        self.poly_context_menu = Some(PolyContextMenu {
+                            screen_x: x,
+                            screen_y: y,
+                            action: PolyContextAction::InsertOnLineEdge {
+                                annot_id,
                                 after_idx: edge_i,
                                 world_x: proj_world.x,
                                 world_y: proj_world.y,
@@ -1498,6 +1601,85 @@ impl ArchitectApp {
                 self.poly_context_menu = None;
                 let res = if let Screen::Editor(ed) = &mut self.screen {
                     Some(ed.remove_poly_vertex(&fp_id, vertex_idx))
+                } else {
+                    None
+                };
+                if let Some(r) = res {
+                    match r {
+                        Ok(t) => {
+                            self.show_toast(t);
+                            self.sync_editor_after_mutation(true);
+                        }
+                        Err(e) => self.show_toast(Toast::error(e)),
+                    }
+                }
+                Task::none()
+            }
+            Message::SetVertexLock {
+                fp_id,
+                vertex_idx,
+                lock,
+            } => {
+                self.poly_context_menu = None;
+                let toast = if let Screen::Editor(ed) = &mut self.screen {
+                    ed.set_vertex_lock(&fp_id, vertex_idx, lock)
+                } else {
+                    None
+                };
+                self.maybe_toast(toast);
+                self.sync_editor_after_mutation(true);
+                Task::none()
+            }
+            Message::StartCustomAxisPick { fp_id, vertex_idx } => {
+                self.poly_context_menu = None;
+                if let Screen::Editor(ed) = &mut self.screen {
+                    let t = ed.start_custom_axis_pick(&fp_id, vertex_idx);
+                    self.show_toast(t);
+                }
+                Task::none()
+            }
+            Message::CancelCustomAxisPick => {
+                if let Screen::Editor(ed) = &mut self.screen
+                    && ed.cancel_custom_axis_pick()
+                {
+                    self.show_toast(Toast::info("Custom axis selection cancelled"));
+                }
+                Task::none()
+            }
+            Message::LineMenuInsertVertex {
+                annot_id,
+                after_idx,
+                world_x,
+                world_y,
+            } => {
+                self.poly_context_menu = None;
+                let res = if let Screen::Editor(ed) = &mut self.screen {
+                    Some(ed.insert_annot_line_vertex(
+                        &annot_id,
+                        after_idx,
+                        Vec2::new(world_x, world_y),
+                    ))
+                } else {
+                    None
+                };
+                if let Some(r) = res {
+                    match r {
+                        Ok(t) => {
+                            self.show_toast(t);
+                            self.sync_editor_after_mutation(true);
+                        }
+                        Err(e) => self.show_toast(Toast::error(e)),
+                    }
+                }
+                Task::none()
+            }
+            Message::LineMenuRemoveVertex {
+                annot_id,
+                vertex_idx,
+            } => {
+                self.poly_context_menu = None;
+                let res = if let Screen::Editor(ed) = &mut self.screen {
+                    Some(ed.remove_annot_line_vertex(&annot_id, vertex_idx))
                 } else {
                     None
                 };
@@ -2578,27 +2760,55 @@ impl ArchitectApp {
                 self.ctrl_held = mods.control() || mods.logo();
                 self.shift_held = mods.shift();
                 if let Screen::Editor(ed) = &mut self.screen {
+                    let changed = ed.alt_held != mods.alt() || ed.shift_held != mods.shift();
                     ed.alt_held = mods.alt();
                     ed.shift_held = mods.shift();
+                    if changed && (ed.gesture.is_some() || ed.rotate_draft.is_some()) {
+                        ed.refresh_active_gesture(&self.settings);
+                    }
                 }
                 return Task::none();
             }
-            keyboard::Event::KeyReleased { key, .. } => {
-                if matches!(key, Key::Named(Named::Space))
-                    && let Screen::Editor(ed) = &mut self.screen {
+            keyboard::Event::KeyReleased { key, modifiers, .. } => {
+                if let Screen::Editor(ed) = &mut self.screen {
+                    if matches!(key, Key::Named(Named::Space)) {
                         ed.space_held = false;
                     }
+                    let next_shift = if matches!(key, Key::Named(Named::Shift)) {
+                        false
+                    } else {
+                        modifiers.shift()
+                    };
+                    let next_alt = if matches!(key, Key::Named(Named::Alt)) {
+                        false
+                    } else {
+                        modifiers.alt()
+                    };
+                    let changed = ed.alt_held != next_alt || ed.shift_held != next_shift;
+                    self.shift_held = next_shift;
+                    ed.alt_held = next_alt;
+                    ed.shift_held = next_shift;
+                    if changed && (ed.gesture.is_some() || ed.rotate_draft.is_some()) {
+                        ed.refresh_active_gesture(&self.settings);
+                    }
+                }
                 return Task::none();
             }
             keyboard::Event::KeyPressed {
                 key, modifiers, ..
             } => {
                 let ctrl = modifiers.control() || modifiers.logo();
+                let next_shift = modifiers.shift() || matches!(key, Key::Named(Named::Shift));
+                let next_alt = modifiers.alt() || matches!(key, Key::Named(Named::Alt));
                 self.ctrl_held = ctrl;
-                self.shift_held = modifiers.shift();
+                self.shift_held = next_shift;
                 if let Screen::Editor(ed) = &mut self.screen {
-                    ed.alt_held = modifiers.alt();
-                    ed.shift_held = modifiers.shift();
+                    let changed = ed.alt_held != next_alt || ed.shift_held != next_shift;
+                    ed.alt_held = next_alt;
+                    ed.shift_held = next_shift;
+                    if changed && (ed.gesture.is_some() || ed.rotate_draft.is_some()) {
+                        ed.refresh_active_gesture(&self.settings);
+                    }
                 }
 
                 // Escape ALWAYS cancels the innermost active interaction cleanly.
@@ -2725,6 +2935,7 @@ impl ArchitectApp {
                         "l" => return self.update(Message::SelectTool(Tool::L)),
                         "p" => return self.update(Message::SelectTool(Tool::FreeDraw)),
                         "g" => return self.update(Message::SelectTool(Tool::Glue)),
+                        "o" => return self.update(Message::SelectTool(Tool::Rotate)),
                         "a" => return self.update(Message::SelectTool(Tool::AnnotLine)),
                         "x" => return self.update(Message::SelectTool(Tool::AnnotText)),
                         "b" => return self.update(Message::SelectTool(Tool::AnnotScribble)),
@@ -2775,6 +2986,10 @@ impl ArchitectApp {
             self.poly_context_menu = None;
             return Task::none();
         }
+        if self.snap_menu_open {
+            self.snap_menu_open = false;
+            return Task::none();
+        }
         if self.header_ui.renaming_project {
             self.header_ui.renaming_project = false;
             return Task::none();
@@ -2798,9 +3013,21 @@ impl ArchitectApp {
         }
 
         if let Screen::Editor(ed) = &mut self.screen {
-            // 0. Cancel active Revit-style paste outline preview on Esc.
+            // 0. Cancel custom-axis reference wall picking cleanly on Esc.
+            if ed.cancel_custom_axis_pick() {
+                self.show_toast(Toast::info("Custom axis selection cancelled"));
+                return Task::none();
+            }
+            // 0a. Cancel active Revit-style paste outline preview on Esc.
             if ed.cancel_paste() {
                 self.show_toast(Toast::info("Paste cancelled"));
+                return Task::none();
+            }
+            // 0b. Finish N-click detail line right where the user last clicked on Esc!
+            if ed.annot_line_draft.is_some() {
+                let toast = ed.finish_annot_line();
+                self.maybe_toast(toast);
+                self.sync_editor_after_mutation(true);
                 return Task::none();
             }
             // 1. Delete unclosed Free-Draw boundary sketch cleanly on Esc.
@@ -2808,7 +3035,11 @@ impl ArchitectApp {
                 self.show_toast(Toast::info("Unclosed sketch discarded"));
                 return Task::none();
             }
-            // 1b. Cancel pending two-click wall glue selection on Esc.
+            // 1b. Cancel pending two-click wall glue selection or Revit 3-click Rotate tool on Esc.
+            if ed.cancel_rotate_tool() {
+                self.show_toast(Toast::info("Rotation cancelled"));
+                return Task::none();
+            }
             if ed.pending_glue_wall.take().is_some() {
                 self.show_toast(Toast::info("Glue selection cancelled"));
                 return Task::none();
@@ -2886,7 +3117,9 @@ impl ArchitectApp {
                     && ed.tool == Tool::Select
                     && !ed.is_dragging()
                     && ed.free_draw_draft.is_none()
+                    && ed.annot_line_draft.is_none()
                     && ed.paste_preview.is_none()
+                    && ed.rotate_draft.is_none()
                 {
                     canvas_layers.push(
                         container(view_empty_floor_card())
@@ -2898,8 +3131,10 @@ impl ArchitectApp {
                     );
                 }
 
-                // Polygon vertex-edit banner
-                if ed.editing_poly_fp_id.is_some() {
+                // Custom-axis wall picker banner takes precedence over normal vertex-edit banner
+                if let Some((_, vi)) = &ed.pending_custom_axis_lock {
+                    canvas_layers.push(view_custom_axis_banner(*vi));
+                } else if ed.editing_poly_fp_id.is_some() {
                     canvas_layers.push(view_poly_edit_banner());
                 }
 
@@ -2957,7 +3192,7 @@ impl ArchitectApp {
                         .height(Length::Fixed(1.0))
                         .width(Length::Fill)
                         .style(theme::hairline_divider),
-                    view_status_bar(ed, &self.settings, &self.header_ui),
+                    view_status_bar(ed, &self.settings, &self.header_ui, self.snap_menu_open),
                 ]
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -2966,6 +3201,9 @@ impl ArchitectApp {
         };
 
         let mut layers = vec![base];
+        if self.snap_menu_open && matches!(self.screen, Screen::Editor(_)) {
+            layers.push(view_snap_menu_dropup(&self.settings));
+        }
         if let Some((toast, _)) = &self.toast {
             layers.push(view_toast(toast));
         }

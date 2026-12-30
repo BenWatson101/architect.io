@@ -2120,14 +2120,20 @@ fn write_svg_annotation(
     let sw = an.stroke_width;
     match &an.kind {
         AnnotationKind::Line {
-            start,
-            end,
+            pts,
             start_arrow,
             end_arrow,
             dashed,
         } => {
-            let p0 = vp.w2s(*start);
-            let p1 = vp.w2s(*end);
+            if pts.len() < 2 {
+                return;
+            }
+            let screen_pts: Vec<(f64, f64)> = pts.iter().map(|p| vp.w2s(*p)).collect();
+            let points_str: String = screen_pts
+                .iter()
+                .map(|(x, y)| format!("{x:.2},{y:.2}"))
+                .collect::<Vec<_>>()
+                .join(" ");
             let dash = if *dashed {
                 r#" stroke-dasharray="7,4.5""#
             } else {
@@ -2135,11 +2141,11 @@ fn write_svg_annotation(
             };
             let _ = writeln!(
                 out,
-                r#"      <line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{col}" stroke-width="{sw:.2}" stroke-linecap="round"{dash} />"#,
-                p0.0, p0.1, p1.0, p1.1
+                r#"      <polyline points="{points_str}" fill="none" stroke="{col}" stroke-width="{sw:.2}" stroke-linecap="round" stroke-linejoin="round"{dash} />"#,
             );
-            write_svg_arrow_end(out, p0, p1, *start_arrow, col, sw);
-            write_svg_arrow_end(out, p1, p0, *end_arrow, col, sw);
+            let n = screen_pts.len();
+            write_svg_arrow_end(out, screen_pts[0], screen_pts[1], *start_arrow, col, sw);
+            write_svg_arrow_end(out, screen_pts[n - 1], screen_pts[n - 2], *end_arrow, col, sw);
         }
         AnnotationKind::Text {
             pos,
@@ -2154,17 +2160,16 @@ fn write_svg_annotation(
         } => {
             let (sx, sy) = vp.w2s(*pos);
             let eff_fs = (*font_size * text_scale).clamp(5.0, 144.0);
-            let (text_hw, text_hh, line_h, attach_dy) =
-                multiline_text_metrics(content, eff_fs, 0.58, *leader_text_attach);
+            let m = multiline_text_metrics(content, eff_fs, *bold, *leader_text_attach);
             if *has_leader
                 && let Some(tip_w) = an.resolved_leader_tip(project, floor_id)
             {
                 let tip_s = vp.w2s(tip_w);
                 let (p0, elbow, p_tip) = compute_leader_elbow_box(
                     (sx, sy),
-                    text_hw,
-                    text_hh,
-                    attach_dy,
+                    m.attach_half_w,
+                    m.half_h,
+                    m.attach_dy,
                     tip_s,
                     14.0,
                     leader_gap.clamp(0.0, 200.0),
@@ -2188,12 +2193,12 @@ fn write_svg_annotation(
             }
             let weight = if *bold { "700" } else { "500" };
             let lines = text_lines(content);
-            let start_y = sy - text_hh + line_h * 0.5;
+            let start_y = sy + m.first_line_dy;
             for (idx, line) in lines.into_iter().enumerate() {
                 if line.is_empty() {
                     continue;
                 }
-                let ly = start_y + idx as f64 * line_h;
+                let ly = start_y + idx as f64 * m.line_h;
                 let _ = writeln!(
                     out,
                     r#"      <text x="{sx:.2}" y="{ly:.2}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI, Arial, sans-serif" font-size="{eff_fs:.1}" font-weight="{weight}" fill="{col}">{}</text>"#,
@@ -2979,26 +2984,39 @@ fn write_pdf_annotation(
     );
     match &an.kind {
         AnnotationKind::Line {
-            start,
-            end,
+            pts,
             start_arrow,
             end_arrow,
             dashed,
         } => {
-            let p0 = vp.w2s(*start);
-            let p1 = vp.w2s(*end);
+            if pts.len() < 2 {
+                buf.extend_from_slice(b"Q\n");
+                return;
+            }
+            let screen_pts: Vec<(f64, f64)> = pts.iter().map(|p| vp.w2s(*p)).collect();
             if *dashed {
                 buf.extend_from_slice(b"[5 3.5] 0 d\n");
             }
             buf.extend_from_slice(
-                format!("{:.2} {:.2} m {:.2} {:.2} l S\n", p0.0, py(p0.1), p1.0, py(p1.1))
-                    .as_bytes(),
+                format!("{:.2} {:.2} m\n", screen_pts[0].0, py(screen_pts[0].1)).as_bytes(),
             );
+            for &(sx, sy) in &screen_pts[1..] {
+                buf.extend_from_slice(format!("{sx:.2} {:.2} l\n", py(sy)).as_bytes());
+            }
+            buf.extend_from_slice(b"S\n");
             if *dashed {
                 buf.extend_from_slice(b"[] 0 d\n");
             }
-            write_pdf_arrow_end(buf, p0, p1, page_h, *start_arrow, sw);
-            write_pdf_arrow_end(buf, p1, p0, page_h, *end_arrow, sw);
+            let n = screen_pts.len();
+            write_pdf_arrow_end(buf, screen_pts[0], screen_pts[1], page_h, *start_arrow, sw);
+            write_pdf_arrow_end(
+                buf,
+                screen_pts[n - 1],
+                screen_pts[n - 2],
+                page_h,
+                *end_arrow,
+                sw,
+            );
         }
         AnnotationKind::Text {
             pos,
@@ -3015,22 +3033,16 @@ fn write_pdf_annotation(
             let sz = (*font_size * 0.72 * text_scale).clamp(4.0, 96.0);
             let font = if *bold { "F2" } else { "F1" };
             let lines = text_lines(content);
-            let (_, text_hh, line_h, attach_dy) =
-                multiline_text_metrics(content, sz, 0.56, *leader_text_attach);
-            let max_line_w = lines
-                .iter()
-                .map(|l| estimate_text_width(l, font, sz))
-                .fold(sz, f64::max);
-            let text_hw = max_line_w * 0.5;
+            let m = multiline_text_metrics(content, sz, *bold, *leader_text_attach);
             if *has_leader
                 && let Some(tip_w) = an.resolved_leader_tip(project, floor_id)
             {
                 let tip_s = vp.w2s(tip_w);
                 let (p0, elbow, p_tip) = compute_leader_elbow_box(
                     (sx, sy),
-                    text_hw,
-                    text_hh,
-                    attach_dy,
+                    m.attach_half_w,
+                    m.half_h,
+                    m.attach_dy,
                     tip_s,
                     10.0,
                     leader_gap.clamp(0.0, 200.0) * 0.72,
@@ -3065,12 +3077,12 @@ fn write_pdf_annotation(
                     write_pdf_arrow_end(buf, p_tip, p0, page_h, *leader_arrow, leader_sw);
                 }
             }
-            let start_y = sy - text_hh + line_h * 0.5;
+            let start_y = sy + m.first_line_dy;
             for (idx, line) in lines.into_iter().enumerate() {
                 if line.is_empty() {
                     continue;
                 }
-                let ly = start_y + idx as f64 * line_h;
+                let ly = start_y + idx as f64 * m.line_h;
                 write_pdf_text_centered(buf, font, sz, sx, py(ly) - sz * 0.32, line);
             }
         }

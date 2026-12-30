@@ -110,6 +110,76 @@ pub fn glue<'a>(size: f32, color: Color) -> svg::Svg<'a> {
     icon_widget(SVG, size, color)
 }
 
+pub fn rotate_tool<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v4.8h-4.8"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn snap_toggle<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="1.5"/><rect x="2" y="2" width="5" height="5" fill="currentColor"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn chevron_up<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn chevron_down<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn check<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12.5l5 5 10-11"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn osnap_vertex<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17L17 7"/><rect x="14.5" y="4" width="5.5" height="5.5"/><rect x="4" y="14.5" width="5.5" height="5.5"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn osnap_midpoint<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20L20 4"/><path d="M12 7.5l4.2 7.2H7.8z"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn osnap_center<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="7.5" stroke-dasharray="3 2.5"/><path d="M12 8.5v7M8.5 12h7"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn osnap_intersection<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 5l14 14M19 5L5 19"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn osnap_edge<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 18L20 6"/><path d="M12 7.5L16.5 12 12 16.5 7.5 12z"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn osnap_extension<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12h18" stroke-dasharray="4 3"/><circle cx="7" cy="12" r="2" fill="currentColor"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn osnap_perpendicular<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 18.5h17"/><path d="M12 18.5V5.5"/><path d="M12 13h5.5v5.5"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn osnap_parallel<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 19L15 5"/><path d="M10 19L20 5"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
+pub fn osnap_grid<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 9h16M4 15h16M9 4v16M15 4v16"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
 pub fn annot_line<'a>(size: f32, color: Color) -> svg::Svg<'a> {
     const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19L19 5"/><path d="M12 5h7v7"/></svg>"#;
     icon_widget(SVG, size, color)

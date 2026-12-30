@@ -391,12 +391,11 @@ fn default_leader_gap() -> f64 {
     DEFAULT_LEADER_GAP_PX
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AnnotationKind {
     Line {
-        start: Vec2,
-        end: Vec2,
+        pts: Vec<Vec2>,
         #[serde(default)]
         start_arrow: ArrowEnd,
         #[serde(default)]
@@ -442,6 +441,139 @@ pub enum AnnotationKind {
         #[serde(default)]
         filled: bool,
     },
+}
+
+/// Backwards-compatible deserializer for `AnnotationKind`: accepts both the new multi-vertex
+/// `Line { pts }` schema and legacy two-point `Line { start, end }` project files.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnnotationKindDe {
+    Line {
+        #[serde(default)]
+        pts: Vec<Vec2>,
+        #[serde(default)]
+        start: Option<Vec2>,
+        #[serde(default)]
+        end: Option<Vec2>,
+        #[serde(default)]
+        start_arrow: ArrowEnd,
+        #[serde(default)]
+        end_arrow: ArrowEnd,
+        #[serde(default)]
+        dashed: bool,
+    },
+    Text {
+        pos: Vec2,
+        content: String,
+        #[serde(default = "default_annot_font_size")]
+        font_size: f64,
+        #[serde(default)]
+        bold: bool,
+        #[serde(default)]
+        has_leader: bool,
+        #[serde(default)]
+        leader_tip: Option<Vec2>,
+        #[serde(default = "default_leader_arrow")]
+        leader_arrow: ArrowEnd,
+        #[serde(default)]
+        leader_attach: Option<LeaderAttachment>,
+        #[serde(default = "default_leader_gap")]
+        leader_gap: f64,
+        #[serde(default)]
+        leader_text_attach: LeaderTextAttachment,
+    },
+    Scribble {
+        pts: Vec<Vec2>,
+        #[serde(default)]
+        highlighter: bool,
+    },
+    Symbol {
+        symbol: SymbolKind,
+        cx: f64,
+        cy: f64,
+        w: f64,
+        h: f64,
+        #[serde(default)]
+        rotation: f64,
+        #[serde(default)]
+        filled: bool,
+    },
+}
+
+impl<'de> Deserialize<'de> for AnnotationKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = AnnotationKindDe::deserialize(deserializer)?;
+        Ok(match raw {
+            AnnotationKindDe::Line {
+                pts,
+                start,
+                end,
+                start_arrow,
+                end_arrow,
+                dashed,
+            } => {
+                let resolved_pts = if pts.len() >= 2 {
+                    pts
+                } else if let (Some(a), Some(b)) = (start, end) {
+                    vec![a, b]
+                } else {
+                    pts
+                };
+                AnnotationKind::Line {
+                    pts: resolved_pts,
+                    start_arrow,
+                    end_arrow,
+                    dashed,
+                }
+            }
+            AnnotationKindDe::Text {
+                pos,
+                content,
+                font_size,
+                bold,
+                has_leader,
+                leader_tip,
+                leader_arrow,
+                leader_attach,
+                leader_gap,
+                leader_text_attach,
+            } => AnnotationKind::Text {
+                pos,
+                content,
+                font_size,
+                bold,
+                has_leader,
+                leader_tip,
+                leader_arrow,
+                leader_attach,
+                leader_gap,
+                leader_text_attach,
+            },
+            AnnotationKindDe::Scribble { pts, highlighter } => {
+                AnnotationKind::Scribble { pts, highlighter }
+            }
+            AnnotationKindDe::Symbol {
+                symbol,
+                cx,
+                cy,
+                w,
+                h,
+                rotation,
+                filled,
+            } => AnnotationKind::Symbol {
+                symbol,
+                cx,
+                cy,
+                w,
+                h,
+                rotation,
+                filled,
+            },
+        })
+    }
 }
 
 fn default_annot_font_size() -> f64 {
@@ -492,7 +624,9 @@ impl Annotation {
             return false;
         }
         match &self.kind {
-            AnnotationKind::Line { start, end, .. } => start.is_finite() && end.is_finite(),
+            AnnotationKind::Line { pts, .. } => {
+                pts.len() >= 2 && pts.iter().all(|p| p.is_finite())
+            }
             AnnotationKind::Text {
                 pos,
                 font_size,
@@ -552,7 +686,28 @@ impl Annotation {
 
     pub fn bbox(&self) -> BBox {
         match &self.kind {
-            AnnotationKind::Line { start, end, .. } => BBox::from_points(*start, *end),
+            AnnotationKind::Line { pts, .. } => {
+                if let Some(&first) = pts.first() {
+                    let mut x0 = first.x;
+                    let mut x1 = first.x;
+                    let mut y0 = first.y;
+                    let mut y1 = first.y;
+                    for p in &pts[1..] {
+                        x0 = x0.min(p.x);
+                        x1 = x1.max(p.x);
+                        y0 = y0.min(p.y);
+                        y1 = y1.max(p.y);
+                    }
+                    BBox {
+                        x: x0,
+                        y: y0,
+                        w: (x1 - x0).max(0.05),
+                        h: (y1 - y0).max(0.05),
+                    }
+                } else {
+                    BBox { x: 0.0, y: 0.0, w: 0.1, h: 0.1 }
+                }
+            }
             AnnotationKind::Text {
                 pos,
                 has_leader,
@@ -644,11 +799,11 @@ impl Annotation {
 
     pub fn translate(&mut self, dx: f64, dy: f64) {
         match &mut self.kind {
-            AnnotationKind::Line { start, end, .. } => {
-                start.x += dx;
-                start.y += dy;
-                end.x += dx;
-                end.y += dy;
+            AnnotationKind::Line { pts, .. } => {
+                for p in pts {
+                    p.x += dx;
+                    p.y += dy;
+                }
             }
             AnnotationKind::Text {
                 pos,
@@ -697,20 +852,21 @@ impl Annotation {
                 pos,
                 content,
                 font_size,
+                bold,
                 has_leader,
                 leader_gap,
                 leader_text_attach,
                 ..
             } => {
                 let eff_fs = (*font_size * text_scale).clamp(6.0, 144.0);
-                let (hw_px, hh_px, _, attach_dy_px) = crate::geometry::multiline_text_metrics(
+                let m = crate::geometry::multiline_text_metrics(
                     content,
                     eff_fs,
-                    0.62,
+                    *bold,
                     *leader_text_attach,
                 );
-                let half_w = (hw_px / z).max(tol_world * 2.0);
-                let half_h = (hh_px / z).max(tol_world * 1.4);
+                let half_w = (m.block_half_w / z).max(tol_world * 2.0);
+                let half_h = (m.half_h / z).max(tol_world * 1.4);
                 if (pt.x - pos.x).abs() <= half_w + tol_world
                     && (pt.y - pos.y).abs() <= half_h + tol_world
                 {
@@ -721,9 +877,9 @@ impl Annotation {
                 {
                     let (start, elbow, end) = crate::geometry::compute_leader_elbow_box(
                         (pos.x, pos.y),
-                        half_w,
-                        half_h,
-                        attach_dy_px / z,
+                        m.attach_half_w / z,
+                        m.half_h / z,
+                        m.attach_dy / z,
                         (tip.x, tip.y),
                         14.0 / z,
                         leader_gap.clamp(0.0, 200.0) / z,
@@ -750,24 +906,33 @@ impl Annotation {
         let z = zoom_px_per_m.max(1e-3);
         let sw_world = (self.stroke_width * 0.5) / z;
         match &self.kind {
-            AnnotationKind::Line { start, end, .. } => {
-                crate::geometry::dist_to_segment(pt, *start, *end) <= tol_world + sw_world
+            AnnotationKind::Line { pts, .. } => {
+                if pts.len() == 1 {
+                    return pt.dist(pts[0]) <= tol_world + sw_world;
+                }
+                for w in pts.windows(2) {
+                    if crate::geometry::dist_to_segment(pt, w[0], w[1]) <= tol_world + sw_world {
+                        return true;
+                    }
+                }
+                false
             }
             AnnotationKind::Text {
                 pos,
                 content,
                 font_size,
+                bold,
                 leader_text_attach,
                 ..
             } => {
-                let (hw_px, hh_px, _, _) = crate::geometry::multiline_text_metrics(
+                let m = crate::geometry::multiline_text_metrics(
                     content,
                     *font_size,
-                    0.62,
+                    *bold,
                     *leader_text_attach,
                 );
-                let half_w = (hw_px / z).max(tol_world * 2.0);
-                let half_h = (hh_px / z).max(tol_world * 1.4);
+                let half_w = (m.block_half_w / z).max(tol_world * 2.0);
+                let half_h = (m.half_h / z).max(tol_world * 1.4);
                 (pt.x - pos.x).abs() <= half_w + tol_world
                     && (pt.y - pos.y).abs() <= half_h + tol_world
             }
@@ -859,6 +1024,113 @@ impl Category {
     }
 }
 
+/// Solver constraint on an individual vertex of a Free-Draw (`Poly`) or Triangle (`Tri`) room
+/// when Area Lock is enabled. Restricts ONLY automatic displacement by the area-lock solver —
+/// never prevents moving the whole room or directly dragging a vertex.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum VertexLock {
+    /// Solver may displace this vertex freely in any 2D direction (`d_i = g_i`).
+    #[default]
+    Unlocked,
+    /// "Free lock": solver cannot displace this vertex (`d_i = (0, 0)`).
+    Fixed,
+    /// Axis lock along horizontal X-axis (`u = (1, 0)`).
+    AxisX,
+    /// Axis lock along vertical Y-axis (`u = (0, 1)`).
+    AxisY,
+    /// Axis lock along a snapshotted unit direction angle (radians, in `[0, PI)`).
+    AxisCustom { angle_rad: f64 },
+}
+
+impl VertexLock {
+    pub fn is_valid(self) -> bool {
+        match self {
+            VertexLock::AxisCustom { angle_rad } => angle_rad.is_finite(),
+            _ => true,
+        }
+    }
+
+    pub fn is_locked(self) -> bool {
+        !matches!(self, VertexLock::Unlocked)
+    }
+
+    /// Unit axis direction vector for axis-locked vertices (`None` for `Unlocked` or `Fixed`).
+    pub fn axis_unit(self) -> Option<Vec2> {
+        match self {
+            VertexLock::AxisX => Some(Vec2::new(1.0, 0.0)),
+            VertexLock::AxisY => Some(Vec2::new(0.0, 1.0)),
+            VertexLock::AxisCustom { angle_rad } => Some(Vec2::new(angle_rad.cos(), angle_rad.sin())),
+            VertexLock::Unlocked | VertexLock::Fixed => None,
+        }
+    }
+
+    /// Orthogonal projection `P_i g_i` onto this vertex's permitted solver displacement space
+    /// (Section 3 of `Polygon-Area-Lock-Derivation.md`).
+    pub fn project_gradient(self, g: Vec2) -> Vec2 {
+        match self {
+            VertexLock::Unlocked => g,
+            VertexLock::Fixed => Vec2::ZERO,
+            VertexLock::AxisX => Vec2::new(g.x, 0.0),
+            VertexLock::AxisY => Vec2::new(0.0, g.y),
+            VertexLock::AxisCustom { angle_rad } => {
+                let u = Vec2::new(angle_rad.cos(), angle_rad.sin());
+                let dot = u.x * g.x + u.y * g.y;
+                Vec2::new(u.x * dot, u.y * dot)
+            }
+        }
+    }
+
+    /// Build a canonical axis lock from a straight edge `(a, b)`:
+    /// snaps exact horizontal edges to `AxisX`, exact vertical edges to `AxisY`,
+    /// and arbitrary sloped edges to `AxisCustom { angle_rad }` normalized into `[0, PI)`.
+    pub fn from_edge_auto(a: Vec2, b: Vec2) -> Option<Self> {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy);
+        if len <= 1e-6 {
+            return None;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        if uy.abs() <= 1e-4 {
+            return Some(VertexLock::AxisX);
+        }
+        if ux.abs() <= 1e-4 {
+            return Some(VertexLock::AxisY);
+        }
+        Self::custom_from_edge(a, b)
+    }
+
+    /// Build an explicit `AxisCustom` snapshot from a straight reference wall `(a, b)`,
+    /// normalized into `[0, PI)` so reversed edges give the identical projection.
+    pub fn custom_from_edge(a: Vec2, b: Vec2) -> Option<Self> {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        if dx.hypot(dy) <= 1e-6 {
+            return None;
+        }
+        let mut ang = dy.atan2(dx).rem_euclid(std::f64::consts::PI);
+        if (std::f64::consts::PI - ang).abs() < 1e-9 {
+            ang = 0.0;
+        }
+        Some(VertexLock::AxisCustom { angle_rad: ang })
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            VertexLock::Unlocked => "Unlocked".into(),
+            VertexLock::Fixed => "Free lock".into(),
+            VertexLock::AxisX => "X-axis".into(),
+            VertexLock::AxisY => "Y-axis".into(),
+            VertexLock::AxisCustom { angle_rad } => {
+                let deg = angle_rad.to_degrees().rem_euclid(180.0);
+                format!("Custom ({deg:.0}°)")
+            }
+        }
+    }
+}
+
 /// Canonical single room footprint shared across every floor that hosts a Presence of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Footprint {
@@ -877,6 +1149,14 @@ pub struct Footprint {
     /// coordinates relative to `geometry.center()` (`None` = automatic placement).
     #[serde(default)]
     pub label_offset: Option<Vec2>,
+    /// Per-vertex area-lock solver constraints for `Poly` (Free-Draw) and `Tri` (Triangle) rooms.
+    /// Missing entries default to `VertexLock::Unlocked`.
+    #[serde(default)]
+    pub vertex_locks: Vec<VertexLock>,
+    /// Tracks which per-vertex locks were explicitly set by the user (`true` = manual, NEVER
+    /// overwritten when moving/nudging/rotating/pasting the room; `false` = auto-inferred).
+    #[serde(default)]
+    pub vertex_locks_manual: Vec<bool>,
 }
 
 impl Footprint {
@@ -893,6 +1173,55 @@ impl Footprint {
             show_dims: true,
             show_area: true,
             label_offset: None,
+            vertex_locks: Vec::new(),
+            vertex_locks_manual: Vec::new(),
+        }
+    }
+
+    /// Number of editable vertices for vertex-locked polygon shapes (`Tri` = 3, `Poly` = `pts.len()`).
+    pub fn vertex_count(&self) -> usize {
+        match &self.geometry {
+            ShapeGeometry::Tri { .. } => 3,
+            ShapeGeometry::Poly { pts } => pts.len(),
+            _ => 0,
+        }
+    }
+
+    pub fn vertex_lock(&self, idx: usize) -> VertexLock {
+        self.vertex_locks.get(idx).copied().unwrap_or(VertexLock::Unlocked)
+    }
+
+    pub fn is_vertex_lock_manual(&self, idx: usize) -> bool {
+        self.vertex_locks_manual.get(idx).copied().unwrap_or(false)
+    }
+
+    pub fn ensure_vertex_locks_len(&mut self) {
+        let n = self.vertex_count();
+        self.vertex_locks.resize(n, VertexLock::Unlocked);
+        self.vertex_locks_manual.resize(n, false);
+    }
+
+    /// Explicitly set a vertex lock on behalf of the user (marks it as manual so auto-inference
+    /// will never overwrite it when the room is moved).
+    pub fn set_vertex_lock(&mut self, idx: usize, lock: VertexLock) {
+        let n = self.vertex_count();
+        if idx >= n {
+            return;
+        }
+        self.ensure_vertex_locks_len();
+        self.vertex_locks[idx] = lock;
+        self.vertex_locks_manual[idx] = true;
+    }
+
+    /// Apply an auto-inferred vertex lock ONLY if this vertex has not been manually set by the user.
+    pub fn set_vertex_lock_auto(&mut self, idx: usize, lock: VertexLock) {
+        let n = self.vertex_count();
+        if idx >= n {
+            return;
+        }
+        self.ensure_vertex_locks_len();
+        if !self.vertex_locks_manual[idx] {
+            self.vertex_locks[idx] = lock;
         }
     }
 
@@ -1235,6 +1564,9 @@ impl Project {
                 && !cat_ids.contains(cid.as_str()) {
                     return Err(format!("Dangling category id '{cid}' on footprint '{}'", fp.label));
                 }
+            if fp.vertex_locks.iter().any(|l| !l.is_valid()) {
+                return Err(format!("Invalid vertex lock angle on footprint '{}'", fp.label));
+            }
         }
 
         let mut floor_ids = HashSet::new();
@@ -1325,12 +1657,142 @@ fn default_text_size_step() -> u8 {
     DEFAULT_TEXT_SIZE_STEP
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SnapOptionKind {
+    Vertex,
+    Midpoint,
+    Center,
+    Intersection,
+    Edge,
+    Extension,
+    Perpendicular,
+    Parallel,
+    Grid,
+}
+
+impl SnapOptionKind {
+    pub const ALL: &'static [SnapOptionKind] = &[
+        SnapOptionKind::Vertex,
+        SnapOptionKind::Midpoint,
+        SnapOptionKind::Center,
+        SnapOptionKind::Intersection,
+        SnapOptionKind::Edge,
+        SnapOptionKind::Extension,
+        SnapOptionKind::Perpendicular,
+        SnapOptionKind::Parallel,
+        SnapOptionKind::Grid,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SnapOptionKind::Vertex => "Vertex",
+            SnapOptionKind::Midpoint => "Midpoint",
+            SnapOptionKind::Center => "Center",
+            SnapOptionKind::Intersection => "Intersection",
+            SnapOptionKind::Edge => "Nearest Edge",
+            SnapOptionKind::Extension => "Extension",
+            SnapOptionKind::Perpendicular => "Perpendicular",
+            SnapOptionKind::Parallel => "Parallel",
+            SnapOptionKind::Grid => "Grid",
+        }
+    }
+}
+
+/// AutoCAD-style individual OSNAP toggles persisted in `AppSettings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapOptions {
+    #[serde(default = "default_true")]
+    pub vertex: bool,
+    #[serde(default = "default_true")]
+    pub midpoint: bool,
+    #[serde(default = "default_true")]
+    pub center: bool,
+    #[serde(default = "default_true")]
+    pub intersection: bool,
+    #[serde(default = "default_true")]
+    pub edge: bool,
+    #[serde(default = "default_true")]
+    pub extension: bool,
+    #[serde(default = "default_true")]
+    pub perpendicular: bool,
+    #[serde(default = "default_true")]
+    pub parallel: bool,
+    #[serde(default = "default_true")]
+    pub grid: bool,
+}
+
+impl Default for SnapOptions {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl SnapOptions {
+    pub const fn all() -> Self {
+        Self {
+            vertex: true,
+            midpoint: true,
+            center: true,
+            intersection: true,
+            edge: true,
+            extension: true,
+            perpendicular: true,
+            parallel: true,
+            grid: true,
+        }
+    }
+
+    pub const fn none() -> Self {
+        Self {
+            vertex: false,
+            midpoint: false,
+            center: false,
+            intersection: false,
+            edge: false,
+            extension: false,
+            perpendicular: false,
+            parallel: false,
+            grid: false,
+        }
+    }
+
+    pub fn get(self, kind: SnapOptionKind) -> bool {
+        match kind {
+            SnapOptionKind::Vertex => self.vertex,
+            SnapOptionKind::Midpoint => self.midpoint,
+            SnapOptionKind::Center => self.center,
+            SnapOptionKind::Intersection => self.intersection,
+            SnapOptionKind::Edge => self.edge,
+            SnapOptionKind::Extension => self.extension,
+            SnapOptionKind::Perpendicular => self.perpendicular,
+            SnapOptionKind::Parallel => self.parallel,
+            SnapOptionKind::Grid => self.grid,
+        }
+    }
+
+    pub fn toggle(&mut self, kind: SnapOptionKind) {
+        match kind {
+            SnapOptionKind::Vertex => self.vertex = !self.vertex,
+            SnapOptionKind::Midpoint => self.midpoint = !self.midpoint,
+            SnapOptionKind::Center => self.center = !self.center,
+            SnapOptionKind::Intersection => self.intersection = !self.intersection,
+            SnapOptionKind::Edge => self.edge = !self.edge,
+            SnapOptionKind::Extension => self.extension = !self.extension,
+            SnapOptionKind::Perpendicular => self.perpendicular = !self.perpendicular,
+            SnapOptionKind::Parallel => self.parallel = !self.parallel,
+            SnapOptionKind::Grid => self.grid = !self.grid,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub unit: UnitSystem,
     #[serde(default = "default_true")]
     pub snap: bool,
+    #[serde(default)]
+    pub snap_options: SnapOptions,
     #[serde(default = "default_true")]
     pub grid: bool,
     #[serde(default = "default_grid_step")]
@@ -1360,6 +1822,7 @@ impl Default for AppSettings {
         Self {
             unit: UnitSystem::Meters,
             snap: true,
+            snap_options: SnapOptions::default(),
             grid: true,
             grid_step_m: 0.5,
             show_labels: true,
@@ -1656,4 +2119,697 @@ pub fn demo_projects() -> Vec<Project> {
     };
 
     vec![hillside, annex, boathouse]
+}
+
+/// Interactive showcase projects illustrating the 3 geometric edge-case design decisions
+/// plus a hands-on playground for Single-Vertex Fallback, Manual vs Auto Vertex Locks,
+/// Revit 3-click Rotate, and AutoCAD Perpendicular/Parallel OSNAPs.
+pub fn edge_case_showcase_projects() -> Vec<Project> {
+    let now = now_ms();
+
+    let note = |pos: Vec2, content: &str, color: &str, bold: bool, tip: Option<(Vec2, Option<LeaderAttachment>)>| {
+        let (has_leader, leader_tip, leader_attach) = match tip {
+            Some((t, att)) => (true, Some(t), att),
+            None => (false, None, None),
+        };
+        Annotation::new(
+            color,
+            2.0,
+            AnnotationKind::Text {
+                pos,
+                content: content.into(),
+                font_size: 12.0,
+                bold,
+                has_leader,
+                leader_tip,
+                leader_arrow: ArrowEnd::FilledArrow,
+                leader_attach,
+                leader_gap: 4.0,
+                leader_text_attach: LeaderTextAttachment::Middle,
+            },
+        )
+    };
+
+    // =========================================================================
+    // Project 1: Edge Case 1 — Removing a Vertex from an Area-Locked Free-Draw Room
+    // =========================================================================
+    let mut atrium = Footprint::new(
+        "Pentagon Atrium",
+        ShapeGeometry::Poly {
+            pts: vec![
+                Vec2::new(0.0, 4.0),  // v0 bottom-left (manual Fixed)
+                Vec2::new(6.0, 4.0),  // v1 bottom-right (manual Fixed)
+                Vec2::new(6.0, 1.0),  // v2 right eave (manual AxisY)
+                Vec2::new(3.0, -1.0), // v3 top peak (Unlocked -> remove this!)
+                Vec2::new(0.0, 1.0),  // v4 left eave (manual AxisY)
+            ],
+        },
+    );
+    atrium.fill = Some("#C9D6BF".into());
+    atrium.area_lock = true;
+    atrium.area_target = Some(24.0);
+    atrium.vertex_locks = vec![
+        VertexLock::Fixed,
+        VertexLock::Fixed,
+        VertexLock::AxisY,
+        VertexLock::Unlocked,
+        VertexLock::AxisY,
+    ];
+    atrium.vertex_locks_manual = vec![true, true, true, false, true];
+    let atrium_id = atrium.id.clone();
+
+    // Side-by-side miniature visual previews of Option A vs Option C!
+    let mut opt_a = Footprint::new(
+        "Option A Preview\n(Auto-Solved)",
+        ShapeGeometry::Poly {
+            pts: vec![
+                Vec2::new(11.0, 4.0),
+                Vec2::new(17.0, 4.0),
+                Vec2::new(17.0, 0.0),
+                Vec2::new(11.0, 0.0),
+            ],
+        },
+    );
+    opt_a.fill = Some("#D1FAE5".into());
+    opt_a.area_lock = true;
+    opt_a.area_target = Some(24.0);
+
+    let mut opt_c = Footprint::new(
+        "Option C Preview\n(New Target)",
+        ShapeGeometry::Poly {
+            pts: vec![
+                Vec2::new(19.0, 4.0),
+                Vec2::new(25.0, 4.0),
+                Vec2::new(25.0, 1.0),
+                Vec2::new(19.0, 1.0),
+            ],
+        },
+    );
+    opt_c.fill = Some("#FEF3C7".into());
+    opt_c.area_lock = true;
+    opt_c.area_target = Some(18.0);
+
+    let fl1_ec1 = Floor {
+        id: new_id("fl"),
+        name: "1. Locked Poly Vertex Removal".into(),
+        rooms: vec![
+            Presence::new(&atrium_id, PresenceRole::Occupied),
+            Presence::new(&opt_a.id, PresenceRole::Occupied),
+            Presence::new(&opt_c.id, PresenceRole::Occupied),
+        ],
+        annotations: vec![
+            note(
+                Vec2::new(3.0, -3.5),
+                "TRY THIS (OPTION A IMPLEMENTED):\n1. Double-click 'Pentagon Atrium'\n2. Right-click this peak vertex -> Remove Vertex\n3. Eaves auto-rise to keep exact 24.00m² (Ctrl+Z restores)!",
+                "#16A34A",
+                true,
+                Some((
+                    Vec2::new(3.0, -1.0),
+                    Some(LeaderAttachment {
+                        fp_id: atrium_id.clone(),
+                        mode: LeaderAnchorMode::Vertex { index: 3 },
+                    }),
+                )),
+            ),
+            note(
+                Vec2::new(3.0, 6.2),
+                "ACTIVE RULE (OPTION A):\nRemoving a vertex from an area-locked polygon auto-solves the remaining vertices\nto preserve exact 24.00m² (rejecting removal if remaining locks forbid a solution).",
+                "#1B2530",
+                false,
+                None,
+            ),
+            note(
+                Vec2::new(14.0, -1.6),
+                "OPTION A:\nEaves rise to keep 24.00m²",
+                "#16A34A",
+                true,
+                None,
+            ),
+            note(
+                Vec2::new(22.0, -1.6),
+                "OPTION C:\nShape stays cut, target -> 18.00m²",
+                "#D97706",
+                true,
+                None,
+            ),
+        ],
+    };
+
+    let ec1 = Project {
+        id: "edge_case_1_poly_vertex_removal".into(),
+        name: "Edge Case 1 — Locked Poly Vertex Removal".into(),
+        created_at_ms: now.saturating_sub(30_000),
+        updated_at_ms: now.saturating_sub(3_000),
+        categories: default_categories(),
+        palette: Vec::new(),
+        recents: Vec::new(),
+        footprints: vec![atrium, opt_a, opt_c],
+        floors: vec![fl1_ec1],
+        glues: Vec::new(),
+    };
+
+    // =========================================================================
+    // Project 2: Edge Case 2 — Pushing a Glued Wall into a 1-Ortho-Glued Locked Rect
+    // =========================================================================
+    let mut living_w = Footprint::new(
+        "Living West",
+        ShapeGeometry::Rect {
+            x: 0.0,
+            y: 3.0,
+            w: 5.0,
+            h: 3.0,
+            rotation: 0.0,
+        },
+    );
+    living_w.fill = Some("#BCCFDD".into());
+
+    let mut kitchen_core = Footprint::new(
+        "Locked Kitchen",
+        ShapeGeometry::Rect {
+            x: 5.0,
+            y: 3.0,
+            w: 5.0,
+            h: 3.0,
+            rotation: 0.0,
+        },
+    );
+    kitchen_core.fill = Some("#C9D6BF".into());
+    kitchen_core.area_lock = true;
+    kitchen_core.area_target = Some(15.0);
+
+    let mut pantry_n = Footprint::new(
+        "Pantry North",
+        ShapeGeometry::Rect {
+            x: 5.0,
+            y: 0.0,
+            w: 5.0,
+            h: 3.0,
+            rotation: 0.0,
+        },
+    );
+    pantry_n.fill = Some("#E6D3A3".into());
+
+    let lw_id = living_w.id.clone();
+    let kc_id = kitchen_core.id.clone();
+    let pn_id = pantry_n.id.clone();
+
+    // Floor 2 comparison: 3 walls glued (West + North + South glued; only East free -> MUST block)
+    let mut living_w2 = Footprint::new(
+        "Living West (3-Glued)",
+        ShapeGeometry::Rect {
+            x: 0.0,
+            y: 3.0,
+            w: 5.0,
+            h: 3.0,
+            rotation: 0.0,
+        },
+    );
+    living_w2.fill = Some("#BCCFDD".into());
+    let mut kitchen2 = Footprint::new(
+        "Boxed Kitchen",
+        ShapeGeometry::Rect {
+            x: 5.0,
+            y: 3.0,
+            w: 5.0,
+            h: 3.0,
+            rotation: 0.0,
+        },
+    );
+    kitchen2.fill = Some("#C9D6BF".into());
+    kitchen2.area_lock = true;
+    kitchen2.area_target = Some(15.0);
+    let mut pantry2 = Footprint::new(
+        "Pantry North (3-Glued)",
+        ShapeGeometry::Rect {
+            x: 5.0,
+            y: 0.0,
+            w: 5.0,
+            h: 3.0,
+            rotation: 0.0,
+        },
+    );
+    pantry2.fill = Some("#E6D3A3".into());
+    let mut patio2 = Footprint::new(
+        "Patio South",
+        ShapeGeometry::Rect {
+            x: 5.0,
+            y: 6.0,
+            w: 5.0,
+            h: 2.5,
+            rotation: 0.0,
+        },
+    );
+    patio2.fill = Some("#E3BFB3".into());
+    let lw2_id = living_w2.id.clone();
+    let k2_id = kitchen2.id.clone();
+    let p2_id = pantry2.id.clone();
+    let pt2_id = patio2.id.clone();
+
+    let fl1_ec2 = Floor {
+        id: new_id("fl"),
+        name: "1. One Ortho Wall Glued".into(),
+        rooms: vec![
+            Presence::new(&lw_id, PresenceRole::Occupied),
+            Presence::new(&kc_id, PresenceRole::Occupied),
+            Presence::new(&pn_id, PresenceRole::Occupied),
+        ],
+        annotations: vec![
+            note(
+                Vec2::new(14.5, 4.5),
+                "STEP 1 (WORKS TODAY):\nSelect 'Locked Kitchen' & drag this FREE East handle.\nSouth moves down to keep 15.00m² while North & West stay glued!",
+                "#16A34A",
+                true,
+                Some((
+                    Vec2::new(10.0, 4.5),
+                    Some(LeaderAttachment {
+                        fp_id: kc_id.clone(),
+                        mode: LeaderAnchorMode::Edge { index: 1, t: 0.5 },
+                    }),
+                )),
+            ),
+            note(
+                Vec2::new(2.2, 8.3),
+                "STEP 2 (SOUTH COMPENSATES!):\nDrag THIS purple West seam (or Living West's East handle).\nFree South wall moves automatically to keep 15.00m² while North stays glued!\n(Switch to Floor 2 to see 3-walls-glued blocking.)",
+                "#16A34A",
+                true,
+                Some((
+                    Vec2::new(5.0, 4.5),
+                    Some(LeaderAttachment {
+                        fp_id: kc_id.clone(),
+                        mode: LeaderAnchorMode::Edge { index: 3, t: 0.5 },
+                    }),
+                )),
+            ),
+        ],
+    };
+
+    let fl2_ec2 = Floor {
+        id: new_id("fl"),
+        name: "2. Three Walls Glued (Control)".into(),
+        rooms: vec![
+            Presence::new(&lw2_id, PresenceRole::Occupied),
+            Presence::new(&k2_id, PresenceRole::Occupied),
+            Presence::new(&p2_id, PresenceRole::Occupied),
+            Presence::new(&pt2_id, PresenceRole::Occupied),
+        ],
+        annotations: vec![note(
+            Vec2::new(7.5, -1.5),
+            "CONTROL CASE: West, North, AND South are all glued.\nHere blocking IS strictly necessary because no free orthogonal wall exists!",
+            "#2563EB",
+            true,
+            None,
+        )],
+    };
+
+    let ec2 = Project {
+        id: "edge_case_2_glued_rect_ortho_push".into(),
+        name: "Edge Case 2 — Glued Locked Rect Push".into(),
+        created_at_ms: now.saturating_sub(20_000),
+        updated_at_ms: now.saturating_sub(2_000),
+        categories: default_categories(),
+        palette: Vec::new(),
+        recents: Vec::new(),
+        footprints: vec![
+            living_w,
+            kitchen_core,
+            pantry_n,
+            living_w2,
+            kitchen2,
+            pantry2,
+            patio2,
+        ],
+        floors: vec![fl1_ec2, fl2_ec2],
+        glues: vec![
+            WallGlue::new(
+                WallRef { fp_id: lw_id.clone(), edge_index: 1 },
+                WallRef { fp_id: kc_id.clone(), edge_index: 3 },
+            ),
+            WallGlue::new(
+                WallRef { fp_id: pn_id.clone(), edge_index: 2 },
+                WallRef { fp_id: kc_id.clone(), edge_index: 0 },
+            ),
+            WallGlue::new(
+                WallRef { fp_id: lw2_id, edge_index: 1 },
+                WallRef { fp_id: k2_id.clone(), edge_index: 3 },
+            ),
+            WallGlue::new(
+                WallRef { fp_id: p2_id, edge_index: 2 },
+                WallRef { fp_id: k2_id.clone(), edge_index: 0 },
+            ),
+            WallGlue::new(
+                WallRef { fp_id: pt2_id, edge_index: 0 },
+                WallRef { fp_id: k2_id, edge_index: 2 },
+            ),
+        ],
+    };
+
+    // =========================================================================
+    // Project 3: Edge Case 3 — Poly/Tri Target-Area Fallback + New Features Playground!
+    // =========================================================================
+    // Floor 1 Left Bay: 6-wall fully glued L-room where Pass 2 pushes East Flexible!
+    let mut gal_l = Footprint::new(
+        "Locked Gallery (L)",
+        ShapeGeometry::L {
+            x: 2.0,
+            y: 2.0,
+            w: 6.0,
+            h: 4.0,
+            leg_w: 2.0,
+            leg_h: 2.0,
+            rotation: 0.0,
+        },
+    );
+    gal_l.fill = Some("#C9D6BF".into());
+    gal_l.area_lock = true;
+    gal_l.area_target = Some(16.0);
+
+    let mut north_cap = Footprint::new(
+        "North Studio",
+        ShapeGeometry::Rect { x: 2.0, y: 0.0, w: 2.0, h: 2.0, rotation: 0.0 },
+    );
+    north_cap.fill = Some("#E6D3A3".into());
+    north_cap.area_lock = true;
+    north_cap.area_target = Some(4.0);
+
+    let mut notch_cap = Footprint::new(
+        "Notch Court",
+        ShapeGeometry::Rect { x: 4.0, y: 2.0, w: 4.0, h: 2.0, rotation: 0.0 },
+    );
+    notch_cap.fill = Some("#CFC0D9".into());
+    notch_cap.area_lock = true;
+    notch_cap.area_target = Some(8.0);
+
+    let mut south_cap = Footprint::new(
+        "South Hall",
+        ShapeGeometry::Rect { x: 2.0, y: 6.0, w: 6.0, h: 2.0, rotation: 0.0 },
+    );
+    south_cap.fill = Some("#BCCFDD".into());
+    south_cap.area_lock = true;
+    south_cap.area_target = Some(12.0);
+
+    let mut west_cap = Footprint::new(
+        "West Alcove",
+        ShapeGeometry::Rect { x: 0.0, y: 2.0, w: 2.0, h: 4.0, rotation: 0.0 },
+    );
+    west_cap.fill = Some("#E3BFB3".into());
+    west_cap.area_lock = true;
+    west_cap.area_target = Some(8.0);
+
+    let mut east_flex = Footprint::new(
+        "East Flexible",
+        ShapeGeometry::Rect { x: 8.0, y: 4.0, w: 3.0, h: 2.0, rotation: 0.0 },
+    );
+    east_flex.fill = Some("#D1FAE5".into());
+
+    // Floor 1 Right Bay: Glued Poly & Glued Tri with Fixed vertices touching unlocked neighbor rooms!
+    let mut vault_poly = Footprint::new(
+        "Locked Vault (Poly)",
+        ShapeGeometry::Poly {
+            pts: vec![
+                Vec2::new(15.0, 2.0),
+                Vec2::new(19.0, 2.0),
+                Vec2::new(19.0, 6.0),
+                Vec2::new(15.0, 6.0),
+                Vec2::new(14.0, 4.0),
+            ],
+        },
+    );
+    vault_poly.fill = Some("#C9D6BF".into());
+    vault_poly.area_lock = true;
+    vault_poly.area_target = Some(18.0);
+    vault_poly.vertex_locks = vec![VertexLock::Fixed; 5];
+    vault_poly.vertex_locks_manual = vec![true; 5];
+
+    let mut flex_buf = Footprint::new(
+        "Flexible Buffer",
+        ShapeGeometry::Rect { x: 19.0, y: 2.0, w: 3.0, h: 4.0, rotation: 0.0 },
+    );
+    flex_buf.fill = Some("#D1FAE5".into());
+
+    let mut sun_tri = Footprint::new(
+        "Sunroom (Tri · Auto Locks)",
+        ShapeGeometry::Tri {
+            v: [
+                Vec2::new(15.0, 10.0),
+                Vec2::new(19.0, 10.0),
+                Vec2::new(17.0, 7.0),
+            ],
+        },
+    );
+    sun_tri.fill = Some("#E6D3A3".into());
+    sun_tri.area_lock = true;
+    sun_tri.area_target = Some(6.0);
+    // Auto-inferred locks (`manual = false`): Pass 2 may overwrite these to push Terrace!
+    sun_tri.vertex_locks = vec![VertexLock::Fixed; 3];
+    sun_tri.vertex_locks_manual = vec![false; 3];
+
+    let mut terrace = Footprint::new(
+        "Terrace",
+        ShapeGeometry::Rect { x: 15.0, y: 10.0, w: 4.0, h: 2.5, rotation: 0.0 },
+    );
+    terrace.fill = Some("#BCCFDD".into());
+
+    let gal_id = gal_l.id.clone();
+    let nc_id = north_cap.id.clone();
+    let notch_id = notch_cap.id.clone();
+    let sc_id = south_cap.id.clone();
+    let wc_id = west_cap.id.clone();
+    let ef_id = east_flex.id.clone();
+    let vp_id = vault_poly.id.clone();
+    let fb_id = flex_buf.id.clone();
+    let st_id = sun_tri.id.clone();
+    let ter_id = terrace.id.clone();
+
+    // Floor 2: Hands-On Playground for TODAY'S New Features!
+    // 1) Exact Single-Vertex-Area-Fallback.md L-polygon (Case 1: drag A=(0,0) -> (0,1), C=AxisY, D=AxisX!)
+    let mut svf_poly = Footprint::new(
+        "Fallback Demo (34m²)",
+        ShapeGeometry::Poly {
+            pts: vec![
+                Vec2::new(0.0, 0.0), // A: Unlocked (drag down to (0,1)!)
+                Vec2::new(8.0, 0.0), // B: manual Fixed
+                Vec2::new(8.0, 3.0), // C: manual AxisY
+                Vec2::new(5.0, 3.0), // D: manual AxisX
+                Vec2::new(5.0, 5.0), // E: manual Fixed
+                Vec2::new(0.0, 5.0), // F: manual Fixed
+            ],
+        },
+    );
+    svf_poly.fill = Some("#C9D6BF".into());
+    svf_poly.area_lock = true;
+    svf_poly.area_target = Some(34.0);
+    svf_poly.vertex_locks = vec![
+        VertexLock::Unlocked,
+        VertexLock::Fixed,
+        VertexLock::AxisY,
+        VertexLock::AxisX,
+        VertexLock::Fixed,
+        VertexLock::Fixed,
+    ];
+    svf_poly.vertex_locks_manual = vec![false, true, true, true, true, true];
+    let svf_id = svf_poly.id.clone();
+
+    // 2) 35°-rotated architectural wing for testing Perpendicular (⊥), Parallel (//), and 3-click Rotate!
+    let mut guide_wing = Footprint::new(
+        "35° Guide Wing",
+        ShapeGeometry::Rect {
+            x: 13.0,
+            y: 1.0,
+            w: 6.0,
+            h: 2.5,
+            rotation: 35.0_f64.to_radians(),
+        },
+    );
+    guide_wing.fill = Some("#BCCFDD".into());
+    let gw_id = guide_wing.id.clone();
+
+    // 3) Movable studio beside the 35° wing for dragging parallel/perpendicular & 3-click Rotate!
+    let mut movable_studio = Footprint::new(
+        "Rotate / Snap Studio",
+        ShapeGeometry::Rect {
+            x: 12.0,
+            y: 6.5,
+            w: 4.0,
+            h: 2.5,
+            rotation: 0.0,
+        },
+    );
+    movable_studio.fill = Some("#E6D3A3".into());
+    let ms_id = movable_studio.id.clone();
+
+    // 4) Manual vs Auto vertex lock triangle: v0 manually Fixed, v1/v2 auto!
+    let mut lock_tri = Footprint::new(
+        "Manual Lock Tri",
+        ShapeGeometry::Tri {
+            v: [
+                Vec2::new(2.0, 9.0),
+                Vec2::new(6.0, 9.0),
+                Vec2::new(4.0, 6.5),
+            ],
+        },
+    );
+    lock_tri.fill = Some("#CFC0D9".into());
+    lock_tri.vertex_locks = vec![VertexLock::Fixed, VertexLock::Unlocked, VertexLock::Unlocked];
+    lock_tri.vertex_locks_manual = vec![true, false, false];
+    let lt_id = lock_tri.id.clone();
+
+    let fl1_ec3 = Floor {
+        id: new_id("fl"),
+        name: "1. L vs Poly/Tri Fallback".into(),
+        rooms: vec![
+            Presence::new(&gal_id, PresenceRole::Occupied),
+            Presence::new(&nc_id, PresenceRole::Occupied),
+            Presence::new(&notch_id, PresenceRole::Occupied),
+            Presence::new(&sc_id, PresenceRole::Occupied),
+            Presence::new(&wc_id, PresenceRole::Occupied),
+            Presence::new(&ef_id, PresenceRole::Occupied),
+            Presence::new(&vp_id, PresenceRole::Occupied),
+            Presence::new(&fb_id, PresenceRole::Occupied),
+            Presence::new(&st_id, PresenceRole::Occupied),
+            Presence::new(&ter_id, PresenceRole::Occupied),
+        ],
+        annotations: vec![
+            note(
+                Vec2::new(5.5, -2.0),
+                "LEFT BAY — L-ROOM PASS 2 (WORKS):\nSelect 'Locked Gallery (L)' -> set Target Area = 18 m².\nAll 6 walls are glued, so Pass 2 pushes UNLOCKED 'East Flexible'!",
+                "#16A34A",
+                true,
+                Some((
+                    Vec2::new(4.0, 4.0),
+                    Some(LeaderAttachment {
+                        fp_id: gal_id.clone(),
+                        mode: LeaderAnchorMode::Center,
+                    }),
+                )),
+            ),
+            note(
+                Vec2::new(18.0, -1.6),
+                "RIGHT BAY — MANUAL vs AUTO LOCKS ON POLY & TRI:\n• 'Locked Vault (Poly)' has MANUAL Fixed locks -> target 22m² is 100% BLOCKED!\n• 'Sunroom (Tri)' has AUTO locks -> target 9m² overwrites auto locks & pushes Terrace!",
+                "#2563EB",
+                true,
+                Some((
+                    Vec2::new(19.0, 4.0),
+                    Some(LeaderAttachment {
+                        fp_id: vp_id.clone(),
+                        mode: LeaderAnchorMode::Edge { index: 1, t: 0.5 },
+                    }),
+                )),
+            ),
+        ],
+    };
+
+    let fl2_ec3 = Floor {
+        id: new_id("fl"),
+        name: "2. New Features Playground".into(),
+        rooms: vec![
+            Presence::new(&svf_id, PresenceRole::Occupied),
+            Presence::new(&gw_id, PresenceRole::Occupied),
+            Presence::new(&ms_id, PresenceRole::Occupied),
+            Presence::new(&lt_id, PresenceRole::Occupied),
+        ],
+        annotations: vec![
+            note(
+                Vec2::new(4.0, -2.2),
+                "1. SINGLE-VERTEX FALLBACK (from spec):\nDouble-click 'Fallback Demo' -> drag top-left corner A down to (0,1).\nSimultaneous quadratic has negative discriminant (-1.44),\nso fallback smoothly moves C up to (8, 5.67) keeping exact 34.00m²!",
+                "#16A34A",
+                true,
+                Some((
+                    Vec2::new(0.0, 0.0),
+                    Some(LeaderAttachment {
+                        fp_id: svf_id.clone(),
+                        mode: LeaderAnchorMode::Vertex { index: 0 },
+                    }),
+                )),
+            ),
+            note(
+                Vec2::new(16.0, -2.2),
+                "2. PERPENDICULAR (⊥), PARALLEL (//), INTERSECTION (×) & ROTATION SNAP:\n• Click ▲ beside 'Snap' at bottom to toggle Intersection (×) & every OSNAP\n• Drag or Rotate 'Rotate / Snap Studio' (handle OR press O) near this 35° wing:\n  walls snap Parallel/Perp to the 35° wing, and cursor snaps to vertices & intersections!",
+                "#2563EB",
+                true,
+                Some((
+                    Vec2::new(16.0, 2.25),
+                    Some(LeaderAttachment {
+                        fp_id: gw_id.clone(),
+                        mode: LeaderAnchorMode::Center,
+                    }),
+                )),
+            ),
+            note(
+                Vec2::new(4.0, 11.0),
+                "3. MANUAL VS AUTO LOCKS:\nVertex 1 (left) is MANUALLY locked (Fixed).\nMove this triangle anywhere -> V1 stays Fixed forever, while auto locks update!",
+                "#7C3AED",
+                true,
+                Some((
+                    Vec2::new(2.0, 9.0),
+                    Some(LeaderAttachment {
+                        fp_id: lt_id.clone(),
+                        mode: LeaderAnchorMode::Vertex { index: 0 },
+                    }),
+                )),
+            ),
+        ],
+    };
+
+    let ec3 = Project {
+        id: "edge_case_3_poly_tri_fallback_and_lab".into(),
+        name: "Edge Case 3 — Poly/Tri Fallback & New Tools Lab".into(),
+        created_at_ms: now.saturating_sub(10_000),
+        updated_at_ms: now.saturating_sub(1_000),
+        categories: default_categories(),
+        palette: Vec::new(),
+        recents: Vec::new(),
+        footprints: vec![
+            gal_l,
+            north_cap,
+            notch_cap,
+            south_cap,
+            west_cap,
+            east_flex,
+            vault_poly,
+            flex_buf,
+            sun_tri,
+            terrace,
+            svf_poly,
+            guide_wing,
+            movable_studio,
+            lock_tri,
+        ],
+        floors: vec![fl1_ec3, fl2_ec3],
+        glues: vec![
+            WallGlue::new(
+                WallRef { fp_id: gal_id.clone(), edge_index: 0 },
+                WallRef { fp_id: nc_id, edge_index: 2 },
+            ),
+            WallGlue::new(
+                WallRef { fp_id: gal_id.clone(), edge_index: 1 },
+                WallRef { fp_id: notch_id.clone(), edge_index: 3 },
+            ),
+            WallGlue::new(
+                WallRef { fp_id: gal_id.clone(), edge_index: 2 },
+                WallRef { fp_id: notch_id, edge_index: 2 },
+            ),
+            WallGlue::new(
+                WallRef { fp_id: gal_id.clone(), edge_index: 3 },
+                WallRef { fp_id: ef_id, edge_index: 3 },
+            ),
+            WallGlue::new(
+                WallRef { fp_id: gal_id.clone(), edge_index: 4 },
+                WallRef { fp_id: sc_id, edge_index: 0 },
+            ),
+            WallGlue::new(
+                WallRef { fp_id: gal_id, edge_index: 5 },
+                WallRef { fp_id: wc_id, edge_index: 1 },
+            ),
+            WallGlue::new(
+                WallRef { fp_id: vp_id, edge_index: 1 },
+                WallRef { fp_id: fb_id, edge_index: 3 },
+            ),
+            WallGlue::new(
+                WallRef { fp_id: st_id, edge_index: 0 },
+                WallRef { fp_id: ter_id, edge_index: 0 },
+            ),
+        ],
+    };
+
+    vec![ec1, ec2, ec3]
 }

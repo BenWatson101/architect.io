@@ -6,7 +6,7 @@
 use crate::messages::Message;
 use crate::theme::{self, hex_to_color};
 use architect_core::editor::{
-    AnnotHandle, ClipboardContent, DragGesture, EditorState, Tool, Viewport,
+    AnnotHandle, ClipboardContent, DragGesture, EditorState, RotateToolStage, Tool, Viewport,
 };
 use architect_core::geometry::{
     compute_leader_elbow_box, multiline_text_metrics, rotate_pt, symbol_primitives, text_lines,
@@ -14,7 +14,7 @@ use architect_core::geometry::{
 };
 use architect_core::model::{
     Annotation, AnnotationKind, AppSettings, ArrowEnd, BBox, Footprint, PresenceRole,
-    ShapeGeometry, SymbolKind, Vec2,
+    ShapeGeometry, SymbolKind, Vec2, VertexLock,
 };
 use architect_core::snap::{effective_grid_step, SnapKind};
 use architect_core::units::{format_area_compact, format_length_compact};
@@ -300,22 +300,31 @@ impl<'a> canvas::Program<Message> for DraftingCanvas<'a> {
             }
         }
 
-        // 6. Single-room resize / rotation / room-label / polygon-vertex handles.
+        // 6. Single-room resize / rotation / room-label / polygon-vertex handles & vertex lock badges.
         draw_room_handles(&mut frame, self.editor, self.settings, vp);
+        draw_vertex_lock_badges(&mut frame, self.editor, vp);
 
         // 6b. Selected annotation handles (Line endpoints, Symbol resize & rotate, Text leader & move-only).
         if self.settings.show_annotations {
             draw_annotation_handles(&mut frame, self.editor, vp, self.settings.text_size_scale());
         }
 
-        // 7. Free-Draw in-progress boundary sketch preview.
+        // 7. Free-Draw in-progress boundary sketch preview & N-click detail line preview.
         if let Some(draft) = &self.editor.free_draw_draft {
             draw_free_draw_draft(&mut frame, draft, vp);
+        }
+        if let Some(draft) = &self.editor.annot_line_draft {
+            draw_annot_line_draft(&mut frame, self.editor, draft, vp);
         }
 
         // 7b. Ctrl+V Revit-style ghost outline preview following cursor (bottom-left bbox anchor).
         if let Some(preview) = self.editor.paste_preview {
             draw_paste_preview(&mut frame, self.editor, preview.anchor, vp, text_scale);
+        }
+
+        // 7c. Revit-style 3-click Rotate tool pivot, reference ray, live rotated ray, & angle arc!
+        if self.editor.rotate_draft.is_some() {
+            draw_rotate_tool_overlay(&mut frame, self.editor, vp);
         }
 
         // 8. Transient gestures: room draw preview, annotation drafts, & marquee rectangle.
@@ -362,20 +371,6 @@ impl<'a> canvas::Program<Message> for DraftingCanvas<'a> {
                             },
                         );
                     }
-                }
-                DragGesture::AnnotDrawLine { start, current } => {
-                    let preview = Annotation::new(
-                        self.editor.annot_config.color.clone(),
-                        self.editor.annot_config.stroke_width,
-                        AnnotationKind::Line {
-                            start: *start,
-                            end: *current,
-                            start_arrow: self.editor.annot_config.start_arrow,
-                            end_arrow: self.editor.annot_config.end_arrow,
-                            dashed: self.editor.annot_config.line_dashed,
-                        },
-                    );
-                    draw_annotation(&mut frame, self.editor, &preview, false, false, vp, text_scale);
                 }
                 DragGesture::AnnotDrawScribble { pts, highlighter } => {
                     let (col, sw) = if *highlighter {
@@ -435,6 +430,9 @@ impl<'a> canvas::Program<Message> for DraftingCanvas<'a> {
             }
         }
 
+        // 8b. Live constraint rail when Shift-constraining a vertex or gliding along an iso-area rail.
+        draw_active_vertex_constraint_guide(&mut frame, bounds.size(), self.editor, vp);
+
         // 9. CAD Snap overlays: dashed teal guides + distinct markers + kind pill.
         draw_snap_overlays(&mut frame, self.editor, vp);
 
@@ -469,9 +467,29 @@ impl<'a> canvas::Program<Message> for DraftingCanvas<'a> {
                 mouse::Interaction::Grab
             };
         }
+        if self.editor.pending_custom_axis_lock.is_some() {
+            return if self.editor.hovered_custom_axis_edge.is_some() {
+                mouse::Interaction::Pointer
+            } else {
+                mouse::Interaction::Crosshair
+            };
+        }
+        if self.editor.hovered_vertex_lock_idx.is_some() {
+            return mouse::Interaction::Pointer;
+        }
         if self.editor.tool == Tool::Glue {
             return if self.editor.hovered_glue_seam.is_some() {
                 mouse::Interaction::Pointer
+            } else {
+                mouse::Interaction::Crosshair
+            };
+        }
+        if self.editor.tool == Tool::Rotate {
+            return if matches!(
+                self.editor.rotate_draft.as_ref().map(|d| &d.stage),
+                Some(RotateToolStage::Rotating { .. })
+            ) {
+                mouse::Interaction::Grabbing
             } else {
                 mouse::Interaction::Crosshair
             };
@@ -616,6 +634,173 @@ fn draw_move_badge(frame: &mut Frame, hx: f32, hy: f32, hovered: bool) {
         b.line_to(Point::new(hx + arrow, hy + arm - arrow));
     });
     frame.stroke(&tips, icon_stroke);
+}
+
+fn draw_vertex_lock_badges(frame: &mut Frame, editor: &EditorState, vp: Viewport) {
+    // 1. If actively picking a custom axis reference wall, highlight the hovered wall in bright teal!
+    if let Some((a, b)) = editor.hovered_custom_axis_edge {
+        let (x0, y0) = vp.w2s(a);
+        let (x1, y1) = vp.w2s(b);
+        frame.stroke(
+            &Path::line(Point::new(x0, y0), Point::new(x1, y1)),
+            Stroke {
+                width: 4.2,
+                style: canvas::Style::Solid(theme::SNAP_TEAL),
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            },
+        );
+    }
+
+    let badges = editor.active_vertex_lock_badges();
+    if badges.is_empty() {
+        return;
+    }
+
+    let axis_dash = [4.5_f32, 3.0_f32];
+    for b in badges {
+        let (vx, vy) = vp.w2s(b.vertex_pos);
+        let (bx, by) = vp.w2s(b.badge_pos);
+        let hovered = editor.hovered_vertex_lock_idx == Some(b.vertex_idx);
+        let picking_this = editor
+            .pending_custom_axis_lock
+            .as_ref()
+            .is_some_and(|(id, idx)| id == &b.fp_id && *idx == b.vertex_idx);
+
+        // Subtle dashed slide-axis rail through axis-locked vertices so constraints are unmistakable
+        if let Some(u) = b.lock.axis_unit() {
+            let half_len = if hovered || picking_this { 42.0_f32 } else { 22.0_f32 };
+            let ux = u.x as f32;
+            let uy = u.y as f32;
+            let col = if hovered {
+                theme::SNAP_TEAL
+            } else {
+                Color::from_rgba(0.051, 0.580, 0.533, 0.58)
+            };
+            frame.stroke(
+                &Path::line(
+                    Point::new(vx - ux * half_len, vy - uy * half_len),
+                    Point::new(vx + ux * half_len, vy + uy * half_len),
+                ),
+                Stroke {
+                    width: if hovered { 1.7 } else { 1.2 },
+                    style: canvas::Style::Solid(col),
+                    line_dash: LineDash {
+                        segments: &axis_dash,
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                },
+            );
+        }
+
+        // Hairline tether from vertex corner to floating lock badge
+        frame.stroke(
+            &Path::line(Point::new(vx, vy), Point::new(bx, by)),
+            Stroke::default()
+                .with_color(Color::from_rgba(0.243, 0.435, 0.659, 0.42))
+                .with_width(1.0),
+        );
+
+        let r = if hovered || picking_this { 9.2_f32 } else { 8.0_f32 };
+        let circle = Path::circle(Point::new(bx, by), r);
+        match b.lock {
+            VertexLock::Unlocked => {
+                frame.fill(&circle, Color::from_rgba(1.0, 1.0, 1.0, 0.94));
+                frame.stroke(
+                    &circle,
+                    Stroke::default()
+                        .with_color(if hovered || picking_this {
+                            theme::ACCENT
+                        } else {
+                            Color::from_rgb8(0x94, 0xA3, 0xB8)
+                        })
+                        .with_width(1.4),
+                );
+                let fg = if hovered || picking_this {
+                    theme::ACCENT
+                } else {
+                    Color::from_rgb8(0x64, 0x74, 0x8B)
+                };
+                // Open padlock body + lifted shackle (Revit unlocked icon)
+                let body = Path::rectangle(Point::new(bx - 3.3, by - 0.5), Size::new(6.6, 4.6));
+                frame.stroke(&body, Stroke::default().with_color(fg).with_width(1.2));
+                let shackle = Path::new(|p| {
+                    p.move_to(Point::new(bx - 2.1, by - 0.5));
+                    p.line_to(Point::new(bx - 2.1, by - 3.3));
+                    p.line_to(Point::new(bx + 2.1, by - 3.3));
+                    p.line_to(Point::new(bx + 2.1, by - 2.2));
+                });
+                frame.stroke(&shackle, Stroke::default().with_color(fg).with_width(1.2));
+            }
+            VertexLock::Fixed => {
+                // Classic Revit closed blue padlock (Free lock — fixed for solver)
+                frame.fill(
+                    &circle,
+                    if hovered || picking_this {
+                        theme::ACCENT_HOVER
+                    } else {
+                        theme::ACCENT
+                    },
+                );
+                frame.stroke(
+                    &circle,
+                    Stroke::default().with_color(Color::WHITE).with_width(1.4),
+                );
+                let body = Path::rectangle(Point::new(bx - 3.3, by - 0.5), Size::new(6.6, 4.6));
+                frame.fill(&body, Color::WHITE);
+                let shackle = Path::new(|p| {
+                    p.move_to(Point::new(bx - 2.0, by - 0.5));
+                    p.line_to(Point::new(bx - 2.0, by - 3.4));
+                    p.line_to(Point::new(bx + 2.0, by - 3.4));
+                    p.line_to(Point::new(bx + 2.0, by - 0.5));
+                });
+                frame.stroke(
+                    &shackle,
+                    Stroke::default().with_color(Color::WHITE).with_width(1.35),
+                );
+            }
+            VertexLock::AxisX | VertexLock::AxisY | VertexLock::AxisCustom { .. } => {
+                // Teal circle with oriented double-headed slide-axis arrow!
+                let bg = if hovered || picking_this {
+                    Color::from_rgb8(0x0F, 0x76, 0x6E)
+                } else {
+                    theme::SNAP_TEAL
+                };
+                frame.fill(&circle, bg);
+                frame.stroke(
+                    &circle,
+                    Stroke::default().with_color(Color::WHITE).with_width(1.4),
+                );
+                let u = b.lock.axis_unit().unwrap_or(Vec2::new(1.0, 0.0));
+                let ux = u.x as f32;
+                let uy = u.y as f32;
+                let px = -uy;
+                let py = ux;
+                let arm = 4.6_f32;
+                let head = 2.0_f32;
+                let a = Point::new(bx - ux * arm, by - uy * arm);
+                let c = Point::new(bx + ux * arm, by + uy * arm);
+                let arrow_stroke = Stroke {
+                    width: 1.4,
+                    style: canvas::Style::Solid(Color::WHITE),
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                frame.stroke(&Path::line(a, c), arrow_stroke);
+                let tips = Path::new(|p| {
+                    p.move_to(Point::new(a.x + ux * head + px * head, a.y + uy * head + py * head));
+                    p.line_to(a);
+                    p.line_to(Point::new(a.x + ux * head - px * head, a.y + uy * head - py * head));
+                    p.move_to(Point::new(c.x - ux * head + px * head, c.y - uy * head + py * head));
+                    p.line_to(c);
+                    p.line_to(Point::new(c.x - ux * head - px * head, c.y - uy * head - py * head));
+                });
+                frame.stroke(&tips, arrow_stroke);
+            }
+        }
+    }
 }
 
 fn draw_room_handles(
@@ -895,6 +1080,117 @@ fn draw_free_draw_draft(
     }
 }
 
+fn draw_annot_line_draft(
+    frame: &mut Frame,
+    editor: &EditorState,
+    draft: &architect_core::editor::AnnotLineDraft,
+    vp: Viewport,
+) {
+    if draft.pts.is_empty() {
+        return;
+    }
+    let cfg = &editor.annot_config;
+    let base_col = hex_to_color(&cfg.color);
+    let sw = cfg.stroke_width as f32;
+    let dash = [7.0_f32, 4.5_f32];
+    let placed_stroke = Stroke {
+        width: sw,
+        style: canvas::Style::Solid(base_col),
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        line_dash: if cfg.line_dashed {
+            LineDash {
+                segments: &dash,
+                offset: 0,
+            }
+        } else {
+            LineDash::default()
+        },
+    };
+
+    // 1. Committed polyline segments so far
+    let screen_pts: Vec<Point> = draft
+        .pts
+        .iter()
+        .map(|p| {
+            let (sx, sy) = vp.w2s(*p);
+            Point::new(sx, sy)
+        })
+        .collect();
+    if screen_pts.len() >= 2 {
+        let path = Path::new(|b| {
+            b.move_to(screen_pts[0]);
+            for &pt in &screen_pts[1..] {
+                b.line_to(pt);
+            }
+        });
+        frame.stroke(&path, placed_stroke);
+    }
+
+    // 2. Live rubber-band segment from the last placed vertex to the cursor
+    let preview_pt = draft.preview_pt.and_then(|p| {
+        let (sx, sy) = vp.w2s(p);
+        let pt = Point::new(sx, sy);
+        let last = *screen_pts.last()?;
+        ((pt.x - last.x).hypot(pt.y - last.y) >= 2.0).then_some(pt)
+    });
+
+    if let (Some(&last), Some(prev)) = (screen_pts.last(), preview_pt) {
+        let ghost_col = Color::from_rgba(base_col.r, base_col.g, base_col.b, 0.55);
+        let preview_dash = [6.0_f32, 4.0_f32];
+        frame.stroke(
+            &Path::line(last, prev),
+            Stroke {
+                width: sw,
+                style: canvas::Style::Solid(ghost_col),
+                line_cap: LineCap::Round,
+                line_dash: LineDash {
+                    segments: &preview_dash,
+                    offset: 0,
+                },
+                ..Stroke::default()
+            },
+        );
+    }
+
+    // 3. Preview start & end arrows along the active chain
+    let mut full_pts = screen_pts.clone();
+    if let Some(prev) = preview_pt {
+        full_pts.push(prev);
+    }
+    if full_pts.len() >= 2 {
+        let n = full_pts.len();
+        draw_arrow_end_canvas(frame, full_pts[0], full_pts[1], cfg.start_arrow, base_col, sw);
+        let end_col = if preview_pt.is_some() {
+            Color::from_rgba(base_col.r, base_col.g, base_col.b, 0.65)
+        } else {
+            base_col
+        };
+        draw_arrow_end_canvas(
+            frame,
+            full_pts[n - 1],
+            full_pts[n - 2],
+            cfg.end_arrow,
+            end_col,
+            sw,
+        );
+    }
+
+    // 4. Placed vertex dots (matching Free-Draw visual style)
+    for (i, &pt) in screen_pts.iter().enumerate() {
+        let is_last = i + 1 == screen_pts.len();
+        let r = if is_last { 4.4 } else { 3.8 };
+        let dot = Path::circle(pt, r);
+        frame.fill(&dot, Color::WHITE);
+        frame.stroke(
+            &dot,
+            Stroke::default()
+                .with_color(if is_last { theme::ACCENT } else { base_col })
+                .with_width(1.6),
+        );
+    }
+}
+
 fn draw_arrow_end_canvas(
     frame: &mut Frame,
     tip: Point,
@@ -991,18 +1287,19 @@ fn draw_annotation(
                 pos,
                 content,
                 font_size,
+                bold,
                 leader_text_attach,
                 ..
             } => {
                 let eff_fs = (*font_size as f32 * text_scale).clamp(5.0, 144.0);
-                let (hw_px, hh_px, _, _) = multiline_text_metrics(
+                let m = multiline_text_metrics(
                     content,
                     f64::from(eff_fs),
-                    0.62,
+                    *bold,
                     *leader_text_attach,
                 );
-                let hw = (hw_px / vp.zoom.max(1e-3)).max(0.25);
-                let hh = (hh_px / vp.zoom.max(1e-3)).max(0.18);
+                let hw = (m.block_half_w / vp.zoom.max(1e-3)).max(0.25);
+                let hh = (m.half_h / vp.zoom.max(1e-3)).max(0.18);
                 BBox {
                     x: pos.x - hw,
                     y: pos.y - hh,
@@ -1040,21 +1337,27 @@ fn draw_annotation(
 
     match &an.kind {
         AnnotationKind::Line {
-            start,
-            end,
+            pts,
             start_arrow,
             end_arrow,
             dashed,
         } => {
-            let (x0, y0) = vp.w2s(*start);
-            let (x1, y1) = vp.w2s(*end);
-            let p0 = Point::new(x0, y0);
-            let p1 = Point::new(x1, y1);
+            if pts.len() < 2 {
+                return;
+            }
+            let screen_pts: Vec<Point> = pts
+                .iter()
+                .map(|p| {
+                    let (sx, sy) = vp.w2s(*p);
+                    Point::new(sx, sy)
+                })
+                .collect();
             let dash = [7.0_f32, 4.5_f32];
             let stroke = Stroke {
                 width: sw,
                 style: canvas::Style::Solid(base_col),
                 line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
                 line_dash: if *dashed {
                     LineDash {
                         segments: &dash,
@@ -1063,11 +1366,31 @@ fn draw_annotation(
                 } else {
                     LineDash::default()
                 },
-                ..Stroke::default()
             };
-            frame.stroke(&Path::line(p0, p1), stroke);
-            draw_arrow_end_canvas(frame, p0, p1, *start_arrow, base_col, sw);
-            draw_arrow_end_canvas(frame, p1, p0, *end_arrow, base_col, sw);
+            let path = Path::new(|b| {
+                b.move_to(screen_pts[0]);
+                for &pt in &screen_pts[1..] {
+                    b.line_to(pt);
+                }
+            });
+            frame.stroke(&path, stroke);
+            let n = screen_pts.len();
+            draw_arrow_end_canvas(
+                frame,
+                screen_pts[0],
+                screen_pts[1],
+                *start_arrow,
+                base_col,
+                sw,
+            );
+            draw_arrow_end_canvas(
+                frame,
+                screen_pts[n - 1],
+                screen_pts[n - 2],
+                *end_arrow,
+                base_col,
+                sw,
+            );
         }
         AnnotationKind::Text {
             pos,
@@ -1082,17 +1405,16 @@ fn draw_annotation(
         } => {
             let (sx, sy) = vp.w2s(*pos);
             let eff_fs = (*font_size as f32 * text_scale).clamp(5.0, 144.0);
-            let (text_hw, text_hh, line_h, attach_dy) =
-                multiline_text_metrics(content, f64::from(eff_fs), 0.58, *leader_text_attach);
+            let m = multiline_text_metrics(content, f64::from(eff_fs), *bold, *leader_text_attach);
             if *has_leader
                 && let Some(tip_w) = an.resolved_leader_tip(&editor.project, &editor.active_floor_id)
             {
                 let (tx, ty) = vp.w2s(tip_w);
                 let (p0, elbow, p_tip) = compute_leader_elbow_box(
                     (f64::from(sx), f64::from(sy)),
-                    text_hw,
-                    text_hh,
-                    attach_dy,
+                    m.attach_half_w,
+                    m.half_h,
+                    m.attach_dy,
                     (f64::from(tx), f64::from(ty)),
                     14.0,
                     leader_gap.clamp(0.0, 200.0),
@@ -1130,14 +1452,14 @@ fn draw_annotation(
                 Font::DEFAULT
             };
             let lines = text_lines(content);
-            let start_y = sy - text_hh as f32 + (line_h * 0.5) as f32;
+            let start_y = sy + m.first_line_dy as f32;
             for (idx, line) in lines.into_iter().enumerate() {
                 if line.is_empty() {
                     continue;
                 }
                 frame.fill_text(Text {
                     content: line.to_string(),
-                    position: Point::new(sx, start_y + idx as f32 * line_h as f32),
+                    position: Point::new(sx, start_y + idx as f32 * m.line_h as f32),
                     color: base_col,
                     size: iced::Pixels(eff_fs),
                     font,
@@ -1739,23 +2061,343 @@ fn draw_paste_preview(
     frame.stroke(&dot, Stroke::default().with_color(Color::WHITE).with_width(1.4));
 }
 
+fn draw_active_vertex_constraint_guide(
+    frame: &mut Frame,
+    bounds_size: Size,
+    editor: &EditorState,
+    vp: Viewport,
+) {
+    let Some(DragGesture::Resize {
+        fp_id,
+        handle: HandleId::Vertex(vi),
+        g0,
+        moved: true,
+        ..
+    }) = &editor.gesture
+    else {
+        return;
+    };
+    if !matches!(g0, ShapeGeometry::Tri { .. } | ShapeGeometry::Poly { .. }) {
+        return;
+    }
+    let Some(fp) = editor.project.footprint(fp_id) else {
+        return;
+    };
+    let Some(orig_pts) = g0.outline_polygon() else {
+        return;
+    };
+    let n = orig_pts.len();
+    if *vi >= n || n < 3 {
+        return;
+    }
+    let orig_pt = orig_pts[*vi];
+    let (ox, oy) = vp.w2s(orig_pt);
+    let span = bounds_size.width.hypot(bounds_size.height).max(800.0);
+
+    // 1. Subtle green dashed iso-area rail when area is locked and all OTHER vertices are Fixed.
+    let all_others_fixed = (0..n)
+        .filter(|&j| j != *vi)
+        .all(|j| fp.vertex_lock(j) == VertexLock::Fixed);
+    if fp.area_lock && all_others_fixed {
+        let prev = orig_pts[(*vi + n - 1) % n];
+        let next = orig_pts[(*vi + 1) % n];
+        let ex = next.x - prev.x;
+        let ey = next.y - prev.y;
+        let elen = ex.hypot(ey);
+        if elen > 1e-6 {
+            let ux = (ex / elen) as f32;
+            let uy = (ey / elen) as f32;
+            let dash = [6.0_f32, 4.0_f32];
+            frame.stroke(
+                &Path::line(
+                    Point::new(ox - ux * span, oy - uy * span),
+                    Point::new(ox + ux * span, oy + uy * span),
+                ),
+                Stroke {
+                    width: 1.35,
+                    style: canvas::Style::Solid(Color::from_rgba(0.184, 0.420, 0.310, 0.55)),
+                    line_dash: LineDash {
+                        segments: &dash,
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                },
+            );
+        }
+    }
+
+    // 2. Active Shift constraint bind guide through `orig_pt`!
+    if editor.shift_held {
+        let my_lock = fp.vertex_lock(*vi);
+        if let Some(u) = my_lock.axis_unit() {
+            let ux = u.x as f32;
+            let uy = u.y as f32;
+            let dash = [7.0_f32, 4.0_f32];
+            frame.stroke(
+                &Path::line(
+                    Point::new(ox - ux * span, oy - uy * span),
+                    Point::new(ox + ux * span, oy + uy * span),
+                ),
+                Stroke {
+                    width: 1.8,
+                    style: canvas::Style::Solid(theme::SNAP_TEAL),
+                    line_dash: LineDash {
+                        segments: &dash,
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                },
+            );
+            let anchor = Path::circle(Point::new(ox, oy), 4.2);
+            frame.fill(&anchor, Color::WHITE);
+            frame.stroke(
+                &anchor,
+                Stroke::default().with_color(theme::SNAP_TEAL).with_width(1.8),
+            );
+        } else if my_lock == VertexLock::Fixed {
+            let ring = Path::circle(Point::new(ox, oy), 7.5);
+            frame.stroke(
+                &ring,
+                Stroke::default().with_color(theme::ACCENT).with_width(2.0),
+            );
+        }
+    }
+}
+
+fn draw_rotate_tool_overlay(frame: &mut Frame, editor: &EditorState, vp: Viewport) {
+    let Some(draft) = &editor.rotate_draft else {
+        return;
+    };
+    let dash = [6.0_f32, 4.0_f32];
+    let draw_pivot = |frame: &mut Frame, px: f32, py: f32| {
+        let ring = Path::circle(Point::new(px, py), 6.5);
+        frame.fill(&ring, Color::WHITE);
+        frame.stroke(
+            &ring,
+            Stroke::default().with_color(theme::ACCENT).with_width(2.0),
+        );
+        frame.fill(&Path::circle(Point::new(px, py), 2.3), theme::ACCENT);
+        let cross = Stroke::default().with_color(theme::ACCENT).with_width(1.2);
+        frame.stroke(&Path::line(Point::new(px - 11.0, py), Point::new(px + 11.0, py)), cross);
+        frame.stroke(&Path::line(Point::new(px, py - 11.0), Point::new(px, py + 11.0)), cross);
+    };
+
+    match &draft.stage {
+        RotateToolStage::PickingRefRay { pivot, preview_pt } => {
+            let (px, py) = vp.w2s(*pivot);
+            let (rx, ry) = vp.w2s(*preview_pt);
+            frame.stroke(
+                &Path::line(Point::new(px, py), Point::new(rx, ry)),
+                Stroke {
+                    width: 1.8,
+                    style: canvas::Style::Solid(theme::ACCENT),
+                    line_dash: LineDash {
+                        segments: &dash,
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                },
+            );
+            let tip = Path::circle(Point::new(rx, ry), 4.0);
+            frame.fill(&tip, Color::WHITE);
+            frame.stroke(
+                &tip,
+                Stroke::default().with_color(theme::ACCENT).with_width(1.6),
+            );
+            draw_pivot(frame, px, py);
+        }
+        RotateToolStage::Rotating {
+            pivot,
+            ref_pt,
+            ref_angle,
+            current_pt,
+            delta_angle_rad,
+            snapped_45,
+            ..
+        } => {
+            let (px, py) = vp.w2s(*pivot);
+            let (rx, ry) = vp.w2s(*ref_pt);
+            let (cx, cy) = vp.w2s(*current_pt);
+            let active_col = if *snapped_45 || !editor.active_snaps.is_empty() {
+                theme::LOCK_GREEN
+            } else {
+                theme::ACCENT
+            };
+
+            // Original reference ray (dashed muted ink)
+            frame.stroke(
+                &Path::line(Point::new(px, py), Point::new(rx, ry)),
+                Stroke {
+                    width: 1.5,
+                    style: canvas::Style::Solid(Color::from_rgba(0.322, 0.380, 0.427, 0.75)),
+                    line_dash: LineDash {
+                        segments: &dash,
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                },
+            );
+
+            // Active rotated vector ray (solid accent or lock green on 45° snap)
+            frame.stroke(
+                &Path::line(Point::new(px, py), Point::new(cx, cy)),
+                Stroke::default().with_color(active_col).with_width(2.0),
+            );
+
+            // Swept circular angle arc between original ray and active ray!
+            let ray_len_px = (cx - px).hypot(cy - py).max((rx - px).hypot(ry - py));
+            let arc_r = (ray_len_px * 0.45).clamp(28.0, 62.0);
+            if delta_angle_rad.abs() > 1e-4 {
+                let steps = ((delta_angle_rad.abs() * 36.0) as usize).clamp(8, 72);
+                let arc_path = Path::new(|b| {
+                    for s in 0..=steps {
+                        let t = s as f64 / steps as f64;
+                        let a = *ref_angle + delta_angle_rad * t;
+                        let ax = px + (a.cos() as f32) * arc_r;
+                        let ay = py + (a.sin() as f32) * arc_r;
+                        if s == 0 {
+                            b.move_to(Point::new(ax, ay));
+                        } else {
+                            b.line_to(Point::new(ax, ay));
+                        }
+                    }
+                });
+                frame.stroke(
+                    &arc_path,
+                    Stroke::default().with_color(active_col).with_width(1.8),
+                );
+
+                // Live angle pill positioned cleanly at arc midpoint!
+                let mid_a = *ref_angle + delta_angle_rad * 0.5;
+                let lx = px + (mid_a.cos() as f32) * (arc_r + 22.0);
+                let ly = py + (mid_a.sin() as f32) * (arc_r + 22.0);
+                let deg = delta_angle_rad.to_degrees();
+                let lbl = if *snapped_45 {
+                    format!("{deg:.0}°")
+                } else {
+                    format!("{deg:.1}°")
+                };
+                let pw = (lbl.len() as f32 * 6.8 + 12.0).max(36.0);
+                let pill = Path::rectangle(
+                    Point::new(lx - pw * 0.5, ly - 9.0),
+                    Size::new(pw, 18.0),
+                );
+                frame.fill(&pill, active_col);
+                frame.fill_text(Text {
+                    content: lbl,
+                    position: Point::new(lx, ly),
+                    color: Color::WHITE,
+                    size: iced::Pixels(10.5),
+                    font: Font::MONOSPACE,
+                    align_x: text::Alignment::Center,
+                    align_y: alignment::Vertical::Center,
+                    ..Text::default()
+                });
+            }
+
+            let tip = Path::circle(Point::new(cx, cy), 4.0);
+            frame.fill(&tip, Color::WHITE);
+            frame.stroke(
+                &tip,
+                Stroke::default().with_color(active_col).with_width(1.8),
+            );
+            draw_pivot(frame, px, py);
+        }
+    }
+}
+
 fn draw_snap_overlays(frame: &mut Frame, editor: &EditorState, vp: Viewport) {
     if editor.active_snaps.is_empty() {
         return;
     }
     let dash = [5.0_f32, 3.5_f32];
-    let guide_stroke = Stroke {
-        width: 1.4,
-        style: canvas::Style::Solid(theme::SNAP_TEAL),
-        line_dash: LineDash {
-            segments: &dash,
-            offset: 0,
-        },
-        ..Stroke::default()
-    };
-    let marker_stroke = Stroke::default().with_color(theme::SNAP_TEAL).with_width(1.6);
+    let parallel_col = Color::from_rgb8(0xD9, 0x77, 0x06); // vivid CAD amber for Parallel (//)
 
     for hit in &editor.active_snaps {
+        let hit_col = if hit.kind == SnapKind::Parallel {
+            parallel_col
+        } else {
+            theme::SNAP_TEAL
+        };
+        let guide_stroke = Stroke {
+            width: 1.5,
+            style: canvas::Style::Solid(hit_col),
+            line_dash: LineDash {
+                segments: &dash,
+                offset: 0,
+            },
+            ..Stroke::default()
+        };
+        let marker_stroke = Stroke::default().with_color(hit_col).with_width(1.7);
+
+        // Highlight the exact reference edge when snapping Perpendicular (⊥) or Parallel (//)!
+        if let Some((ea, eb)) = hit.highlight_edge {
+            let (ex0, ey0) = vp.w2s(ea);
+            let (ex1, ey1) = vp.w2s(eb);
+            let edge_path = Path::line(Point::new(ex0, ey0), Point::new(ex1, ey1));
+            let halo_col = Color::from_rgba(hit_col.r, hit_col.g, hit_col.b, 0.28);
+            frame.stroke(
+                &edge_path,
+                Stroke {
+                    width: 7.5,
+                    style: canvas::Style::Solid(halo_col),
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                },
+            );
+            frame.stroke(
+                &edge_path,
+                Stroke {
+                    width: 3.0,
+                    style: canvas::Style::Solid(hit_col),
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                },
+            );
+
+            // Crisp CAD glyph badge right at the highlighted reference edge midpoint!
+            let mx = (ex0 + ex1) * 0.5;
+            let my = (ey0 + ey1) * 0.5;
+            let badge = Path::circle(Point::new(mx, my), 8.5);
+            frame.fill(&badge, Color::WHITE);
+            frame.stroke(&badge, Stroke::default().with_color(hit_col).with_width(1.7));
+            let glyph_stroke = Stroke {
+                width: 1.5,
+                style: canvas::Style::Solid(hit_col),
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            };
+            if hit.kind == SnapKind::Perpendicular {
+                // Classic ⊥ symbol inside badge
+                frame.stroke(
+                    &Path::line(Point::new(mx - 4.5, my + 3.5), Point::new(mx + 4.5, my + 3.5)),
+                    glyph_stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(mx, my + 3.5), Point::new(mx, my - 4.5)),
+                    glyph_stroke,
+                );
+                frame.stroke(
+                    &Path::new(|b| {
+                        b.move_to(Point::new(mx, my + 0.5));
+                        b.line_to(Point::new(mx + 3.0, my + 0.5));
+                        b.line_to(Point::new(mx + 3.0, my + 3.5));
+                    }),
+                    Stroke::default().with_color(hit_col).with_width(1.1),
+                );
+            } else if hit.kind == SnapKind::Parallel {
+                // Classic // parallel double-slash symbol inside badge
+                frame.stroke(
+                    &Path::line(Point::new(mx - 3.6, my + 4.0), Point::new(mx + 0.4, my - 4.0)),
+                    glyph_stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(mx - 0.4, my + 4.0), Point::new(mx + 3.6, my - 4.0)),
+                    glyph_stroke,
+                );
+            }
+        }
+
         for g in &hit.guides {
             let (x0, y0) = vp.w2s(g.from);
             let (x1, y1) = vp.w2s(g.to);
@@ -1767,8 +2409,6 @@ fn draw_snap_overlays(frame: &mut Frame, editor: &EditorState, vp: Viewport) {
                 g.kind,
                 SnapKind::AlignX | SnapKind::AlignY | SnapKind::AlignLine
             ) {
-                // Anchor ring on the source edge endpoint (`g.from`) so it's immediately clear
-                // which edge shot out this snapping line.
                 let anchor_dot = Path::circle(Point::new(x0, y0), 3.4);
                 frame.fill(&anchor_dot, Color::WHITE);
                 frame.stroke(&anchor_dot, marker_stroke);
@@ -1803,6 +2443,26 @@ fn draw_snap_overlays(frame: &mut Frame, editor: &EditorState, vp: Viewport) {
                     marker_stroke,
                 );
             }
+            SnapKind::Intersection => {
+                let halo = Stroke {
+                    width: 4.0,
+                    style: canvas::Style::Solid(Color::WHITE),
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                };
+                let cross = Stroke {
+                    width: 2.0,
+                    style: canvas::Style::Solid(hit_col),
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                };
+                let d1 = Path::line(Point::new(sx - 5.2, sy - 5.2), Point::new(sx + 5.2, sy + 5.2));
+                let d2 = Path::line(Point::new(sx + 5.2, sy - 5.2), Point::new(sx - 5.2, sy + 5.2));
+                frame.stroke(&d1, halo);
+                frame.stroke(&d2, halo);
+                frame.stroke(&d1, cross);
+                frame.stroke(&d2, cross);
+            }
             SnapKind::Edge => {
                 let diamond = Path::new(|b| {
                     b.move_to(Point::new(sx, sy - 5.0));
@@ -1813,6 +2473,33 @@ fn draw_snap_overlays(frame: &mut Frame, editor: &EditorState, vp: Viewport) {
                 });
                 frame.fill(&diamond, Color::WHITE);
                 frame.stroke(&diamond, marker_stroke);
+            }
+            SnapKind::Perpendicular => {
+                let sq = Path::rectangle(Point::new(sx - 5.0, sy - 5.0), Size::new(10.0, 10.0));
+                frame.fill(&sq, Color::WHITE);
+                frame.stroke(&sq, marker_stroke);
+                frame.stroke(
+                    &Path::new(|b| {
+                        b.move_to(Point::new(sx - 3.0, sy + 3.0));
+                        b.line_to(Point::new(sx + 3.0, sy + 3.0));
+                        b.move_to(Point::new(sx, sy + 3.0));
+                        b.line_to(Point::new(sx, sy - 3.0));
+                    }),
+                    marker_stroke,
+                );
+            }
+            SnapKind::Parallel => {
+                let badge = Path::circle(Point::new(sx, sy), 5.5);
+                frame.fill(&badge, Color::WHITE);
+                frame.stroke(&badge, marker_stroke);
+                frame.stroke(
+                    &Path::line(Point::new(sx - 2.6, sy + 3.0), Point::new(sx + 0.4, sy - 3.0)),
+                    marker_stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(sx - 0.4, sy + 3.0), Point::new(sx + 2.6, sy - 3.0)),
+                    marker_stroke,
+                );
             }
             SnapKind::Grid | SnapKind::AlignX | SnapKind::AlignY | SnapKind::AlignLine => {
                 frame.stroke(
@@ -1830,11 +2517,16 @@ fn draw_snap_overlays(frame: &mut Frame, editor: &EditorState, vp: Viewport) {
     if let Some(first) = editor.active_snaps.first() {
         let (sx, sy) = vp.w2s(first.point);
         let label = first.kind.label();
+        let pill_col = if first.kind == SnapKind::Parallel {
+            parallel_col
+        } else {
+            theme::SNAP_TEAL
+        };
         let w = (label.len() as f32 * 6.5 + 12.0).max(42.0);
         // Place snap pill below-right of the snap point so it never collides with the
         // live measurement chip rendered above-right of the cursor.
         let pill = Path::rectangle(Point::new(sx + 10.0, sy + 10.0), Size::new(w, 16.0));
-        frame.fill(&pill, theme::SNAP_TEAL);
+        frame.fill(&pill, pill_col);
         frame.fill_text(Text {
             content: label.to_string(),
             position: Point::new(sx + 10.0 + w * 0.5, sy + 18.0),
@@ -1871,10 +2563,10 @@ fn draw_measurement_chip(
         Danger,
     }
 
-    let chip: Option<(String, ChipTone)> = if editor.poly_drag_rejected {
-        Some(("Lines cannot overlap".to_string(), ChipTone::Danger))
-    } else if let Some(warn) = &editor.glue_drag_warning {
+    let chip: Option<(String, ChipTone)> = if let Some(warn) = &editor.glue_drag_warning {
         Some((warn.clone(), ChipTone::Danger))
+    } else if editor.poly_drag_rejected {
+        Some(("Lines cannot overlap".to_string(), ChipTone::Danger))
     } else if editor.paste_preview.is_some()
         && let Some(clip) = &editor.clipboard
     {
@@ -1890,6 +2582,47 @@ fn draw_measurement_chip(
             format!("{prefix}Click to paste {n} {noun} (Esc cancel)"),
             ChipTone::Neutral,
         ))
+    } else if editor.tool == Tool::Rotate {
+        match editor.rotate_draft.as_ref().map(|d| &d.stage) {
+            None => {
+                let msg = if editor.selection.is_empty() {
+                    format!("{alt_prefix}Rotate: Click a room vertex for pivot (1/3)")
+                } else {
+                    format!("{alt_prefix}Rotate: Click pivot point / vertex (1/3)")
+                };
+                Some((msg, ChipTone::Neutral))
+            }
+            Some(RotateToolStage::PickingRefRay { .. }) => Some((
+                format!("{alt_prefix}Rotate: Click 2nd vertex for reference direction (2/3)"),
+                ChipTone::Neutral,
+            )),
+            Some(RotateToolStage::Rotating {
+                delta_angle_rad,
+                snapped_45,
+                ..
+            }) => {
+                let deg = delta_angle_rad.to_degrees();
+                if let Some(hit) = editor.active_snaps.first() {
+                    Some((
+                        format!(
+                            "{alt_prefix}{deg:+.1}° · Snap {} · Click to confirm (3/3)",
+                            hit.kind.label()
+                        ),
+                        ChipTone::LockedExact,
+                    ))
+                } else if *snapped_45 {
+                    Some((
+                        format!("{alt_prefix}{deg:+.0}° · Snap 45° · Click to confirm (3/3)"),
+                        ChipTone::LockedExact,
+                    ))
+                } else {
+                    Some((
+                        format!("{alt_prefix}{deg:+.1}° · Click to confirm (3/3)"),
+                        ChipTone::Neutral,
+                    ))
+                }
+            }
+        }
     } else if editor.tool == Tool::Glue {
         if let Some(pending) = &editor.pending_glue_wall {
             let p_name = editor
@@ -1966,6 +2699,24 @@ fn draw_measurement_chip(
         } else {
             None
         }
+    } else if let Some(draft) = &editor.annot_line_draft {
+        if let (Some(&last), Some(prev)) = (draft.pts.last(), draft.preview_pt) {
+            let seg = last.dist(prev);
+            let hint = if draft.pts.len() >= 2 {
+                format!(
+                    "L {} · Click next · Esc finish · Ctrl+Z undo",
+                    format_length_compact(seg, settings.unit),
+                )
+            } else {
+                format!(
+                    "L {} · Click next point · Esc cancel",
+                    format_length_compact(seg, settings.unit),
+                )
+            };
+            Some((hint, ChipTone::Neutral))
+        } else {
+            None
+        }
     } else if let Some(gesture) = &editor.gesture {
         match gesture {
             DragGesture::Move {
@@ -2002,7 +2753,12 @@ fn draw_measurement_chip(
                 if (deg - 360.0).abs() < 0.05 {
                     deg = 0.0;
                 }
-                if *snapped_45 {
+                if let Some(hit) = editor.active_snaps.first() {
+                    Some((
+                        format!("{alt_prefix}{deg:.1}° · Snap {}", hit.kind.label()),
+                        ChipTone::LockedExact,
+                    ))
+                } else if *snapped_45 {
                     Some((format!("{alt_prefix}{deg:.0}° · Snap 45°"), ChipTone::LockedExact))
                 } else {
                     Some((format!("{alt_prefix}{deg:.1}°"), ChipTone::Neutral))
@@ -2027,7 +2783,12 @@ fn draw_measurement_chip(
                     ChipTone::Neutral,
                 ))
             }
-            DragGesture::Resize { fp_id, moved, .. } if *moved => {
+            DragGesture::Resize {
+                fp_id,
+                handle,
+                moved,
+                ..
+            } if *moved => {
                 editor.project.footprint(fp_id).map(|fp| {
                     let dims = fp.geometry.dims_readout_compact(settings.unit);
                     let area = format_area_compact(fp.geometry.area(), settings.unit);
@@ -2036,6 +2797,21 @@ fn draw_measurement_chip(
                     } else {
                         format!("{dims} · {area}")
                     };
+                    let shift_prefix = if editor.shift_held
+                        && let HandleId::Vertex(vi) = *handle
+                        && matches!(
+                            fp.geometry,
+                            ShapeGeometry::Tri { .. } | ShapeGeometry::Poly { .. }
+                        ) {
+                        let lk = fp.vertex_lock(vi);
+                        if lk.is_locked() {
+                            format!("SHIFT ({}) · ", lk.label())
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
                     if fp.area_lock {
                         let drifted = editor.live_drift.is_some()
                             || fp
@@ -2043,17 +2819,17 @@ fn draw_measurement_chip(
                                 .is_some_and(|t| (fp.geometry.area() - t).abs() > AREA_EPS);
                         if drifted {
                             (
-                                format!("{alt_prefix}{summary} (not exact)"),
+                                format!("{alt_prefix}{shift_prefix}{summary} (not exact)"),
                                 ChipTone::Drift,
                             )
                         } else {
                             (
-                                format!("{alt_prefix}{summary} (locked)"),
+                                format!("{alt_prefix}{shift_prefix}{summary} (locked)"),
                                 ChipTone::LockedExact,
                             )
                         }
                     } else {
-                        (format!("{alt_prefix}{summary}"), ChipTone::Neutral)
+                        (format!("{alt_prefix}{shift_prefix}{summary}"), ChipTone::Neutral)
                     }
                 })
             }
@@ -2127,6 +2903,29 @@ fn draw_measurement_chip(
             }
             _ => None,
         }
+    } else if editor.pending_custom_axis_lock.is_some() {
+        if editor.hovered_custom_axis_edge.is_some() {
+            Some((
+                "Click this wall to set custom axis lock".to_string(),
+                ChipTone::LockedExact,
+            ))
+        } else {
+            Some((
+                "Click any room wall to align custom axis (Esc cancel)".to_string(),
+                ChipTone::Neutral,
+            ))
+        }
+    } else if let Some(vi) = editor.hovered_vertex_lock_idx {
+        editor.anchor_footprint().map(|fp| {
+            (
+                format!(
+                    "Vertex {}: {} (click to edit lock)",
+                    vi + 1,
+                    fp.vertex_lock(vi).label()
+                ),
+                ChipTone::Neutral,
+            )
+        })
     } else if editor.hovered_handle.is_some_and(|h| h.rejected) {
         Some((
             "Circle radius locked (1 DOF — unlock to resize)".to_string(),

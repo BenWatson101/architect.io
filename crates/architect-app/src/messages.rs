@@ -5,7 +5,7 @@ use architect_core::export::{
     ExportFormat, ExportScope, PageOrientation, PageSizePreset, PaperUnit, PngScale,
 };
 use architect_core::model::{
-    ArrowEnd, LeaderTextAttachment, PresenceRole, Project, SymbolKind,
+    ArrowEnd, LeaderTextAttachment, PresenceRole, Project, SnapOptionKind, SymbolKind, VertexLock,
 };
 use architect_core::units::{format_grid_step, UnitSystem};
 use iced::widget::text_editor;
@@ -164,6 +164,11 @@ pub enum Message {
     // --- Tool Rail & Status Bar ---
     SelectTool(Tool),
     ToggleSnap(bool),
+    ToggleSnapMenu,
+    CloseSnapMenu,
+    ToggleSnapOption(SnapOptionKind),
+    SetAllSnapOptions(bool),
+    NoOp,
     ToggleGrid(bool),
     ToggleLabels(bool),
     ToggleDims(bool),
@@ -246,6 +251,26 @@ pub enum Message {
     },
     PolyMenuRemoveVertex {
         fp_id: String,
+        vertex_idx: usize,
+    },
+    SetVertexLock {
+        fp_id: String,
+        vertex_idx: usize,
+        lock: VertexLock,
+    },
+    StartCustomAxisPick {
+        fp_id: String,
+        vertex_idx: usize,
+    },
+    CancelCustomAxisPick,
+    LineMenuInsertVertex {
+        annot_id: String,
+        after_idx: usize,
+        world_x: f64,
+        world_y: f64,
+    },
+    LineMenuRemoveVertex {
+        annot_id: String,
         vertex_idx: usize,
     },
     ClosePolyContextMenu,
