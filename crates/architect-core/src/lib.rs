@@ -2378,29 +2378,39 @@ mod tests {
             assert!((w * h - 8.0).abs() < AREA_EPS, "Expected exact locked area 8.0, got {}", w * h);
         }
 
-        // 5. 90°-rotated Rect snaps E edge directly to world Y grid line!
-        let fp_a = ed.project.footprint_mut(&a_id).unwrap();
-        fp_a.area_lock = false;
-        fp_a.area_target = None;
-        fp_a.geometry = ShapeGeometry::Rect {
-            x: 1.0,
-            y: 2.0,
-            w: 4.0,
-            h: 2.0,
-            rotation: std::f64::consts::FRAC_PI_2,
-        };
-        let e_90 = ed
+        // 5. 90°-rotated Rect in open grid space snaps E edge directly to world Y grid line!
+        let mut grid90_proj = Project::new_empty("Grid90Test");
+        let r90 = Footprint::new(
+            "Rot90",
+            ShapeGeometry::Rect {
+                x: 1.0,
+                y: 2.0,
+                w: 4.0,
+                h: 2.0,
+                rotation: std::f64::consts::FRAC_PI_2,
+            },
+        );
+        let pr90 = Presence::new(&r90.id, PresenceRole::Occupied);
+        let pr90_id = pr90.id.clone();
+        grid90_proj.floors[0].rooms.push(pr90);
+        grid90_proj.footprints.push(r90);
+        let mut g90_ed = EditorState::open(grid90_proj);
+        g90_ed.viewport_mut().pan_x = 0.0;
+        g90_ed.viewport_mut().pan_y = 0.0;
+        g90_ed.viewport_mut().zoom = 40.0;
+        g90_ed.select_presence(&pr90_id, false);
+        let e_90 = g90_ed
             .active_handles()
             .into_iter()
             .find(|h| h.id == HandleId::E)
             .unwrap(); // at (3.0, 5.0)
-        let (e90x, e90y) = ed.viewport().w2s(e_90.pos);
-        // Drag downward toward y = 6.46 -> snaps to world grid line y = 6.50!
-        let (d90x, d90y) = ed.viewport().w2s(Vec2::new(3.0, 6.46));
-        ed.pointer_down(f64::from(e90x), f64::from(e90y), false, false, &settings);
-        ed.pointer_move(f64::from(d90x), f64::from(d90y), &settings);
-        ed.pointer_up();
-        let e_90_after = ed
+        let (e90x, e90y) = g90_ed.viewport().w2s(e_90.pos);
+        // Drag downward toward y = 6.46 -> snaps cleanly to world grid line y = 6.50!
+        let (d90x, d90y) = g90_ed.viewport().w2s(Vec2::new(3.0, 6.46));
+        g90_ed.pointer_down(f64::from(e90x), f64::from(e90y), false, false, &settings);
+        g90_ed.pointer_move(f64::from(d90x), f64::from(d90y), &settings);
+        g90_ed.pointer_up();
+        let e_90_after = g90_ed
             .active_handles()
             .into_iter()
             .find(|h| h.id == HandleId::E)
@@ -2538,7 +2548,10 @@ mod tests {
         ped.pointer_move(f64::from(pdx), f64::from(pdy), &settings);
         assert!(
             ped.active_snaps.iter().any(|h| {
-                matches!(h.kind, SnapKind::AlignX | SnapKind::AlignY) && !h.guides.is_empty()
+                matches!(
+                    h.kind,
+                    SnapKind::AlignX | SnapKind::AlignY | SnapKind::AlignLine
+                ) && !h.guides.is_empty()
             }),
             "Expected collinear parallel-wall Align snap with visible guide line, got {:?}",
             ped.active_snaps
@@ -2546,6 +2559,2158 @@ mod tests {
         ped.pointer_up();
         if let ShapeGeometry::Rect { w, .. } = ped.project.footprint(&ra_id).unwrap().geometry {
             assert!((w - 5.3).abs() < 1e-6, "Expected parallel-wall aligned w=5.30m, got {w}");
+        }
+    }
+
+    #[test]
+    fn revamped_edge_extension_snapping_rotated_rect_triangle_freedraw_toggle_and_midpoints() {
+        use crate::geometry::SnapProvider;
+        use crate::snap::{SnapKind, FREE_DRAW_SHOOT_SNAP_LINES};
+
+        // Sanity: easy off-switch constant exists and defaults to true
+        const { assert!(FREE_DRAW_SHOOT_SNAP_LINES) };
+
+        let mut proj = Project::new_empty("RevampSnapTest");
+        // 1. Right triangle with vertical left edge (x=0), horizontal bottom edge (y=4),
+        //    and 45° sloped hypotenuse from (0,0) -> (4,4) (equation y = x).
+        let tri = Footprint::new(
+            "Right Tri",
+            ShapeGeometry::Tri {
+                v: [
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(4.0, 4.0),
+                    Vec2::new(0.0, 4.0),
+                ],
+            },
+        );
+        // 2. 30°-rotated square centered at (12, 2)
+        let rot30 = 30.0_f64.to_radians();
+        let rot_sq = Footprint::new(
+            "Rot Square",
+            ShapeGeometry::Rect {
+                x: 10.0,
+                y: 0.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: rot30,
+            },
+        );
+        // 3. Free-draw room with a diagonal edge from (20, 0) -> (24, 2) (slope 0.5, line y = 0.5*(x-20))
+        let poly = Footprint::new(
+            "Free Poly",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(20.0, 0.0),
+                    Vec2::new(24.0, 2.0),
+                    Vec2::new(24.0, 6.0),
+                    Vec2::new(20.0, 6.0),
+                ],
+            },
+        );
+        // 4. Circle (out of scope for edge lines — keeps existing behavior)
+        let circ = Footprint::new(
+            "Round",
+            ShapeGeometry::Circle {
+                cx: -6.0,
+                cy: 2.0,
+                r: 2.0,
+            },
+        );
+
+        let fl_id = proj.floors[0].id.clone();
+        for fp in [&tri, &rot_sq, &poly, &circ] {
+            proj.floors[0]
+                .rooms
+                .push(Presence::new(&fp.id, PresenceRole::Occupied));
+        }
+        let rot_sq_edges = rot_sq.geometry.outline_polygon().unwrap();
+        proj.footprints.extend([tri, rot_sq, poly, circ]);
+
+        // A. Right triangle sloped hypotenuse (0,0)->(4,4) shoots out snapping line y = x far out to (7,7)!
+        let mut snap = SnapContext::build(&proj, &fl_id, &[], true, false, 0.5, 40.0);
+        let q_hyp = snap.snap_point(Vec2::new(7.0, 7.08));
+        assert!(
+            (q_hyp.x - q_hyp.y).abs() < 1e-6,
+            "Expected snap onto triangle hypotenuse extension y=x, got {q_hyp:?}"
+        );
+        let hits_hyp = snap.take_hits();
+        assert!(
+            hits_hyp
+                .iter()
+                .any(|h| h.kind == SnapKind::AlignLine && !h.guides.is_empty()),
+            "Expected AlignLine guide from triangle hypotenuse, got {hits_hyp:?}"
+        );
+
+        // B. 30°-rotated square edge shoots out a 30°-rotated snapping line!
+        let e0_a = rot_sq_edges[0];
+        let e0_b = rot_sq_edges[1];
+        let e0_len = e0_a.dist(e0_b);
+        let e0_dir = Vec2::new((e0_b.x - e0_a.x) / e0_len, (e0_b.y - e0_a.y) / e0_len);
+        let e0_perp = Vec2::new(-e0_dir.y, e0_dir.x);
+        // Point 3 m beyond e0_b along the 30° edge, offset 0.06 m perpendicularly
+        let far_on_line = Vec2::new(e0_b.x + e0_dir.x * 3.0, e0_b.y + e0_dir.y * 3.0);
+        let query_rot = Vec2::new(
+            far_on_line.x + e0_perp.x * 0.06,
+            far_on_line.y + e0_perp.y * 0.06,
+        );
+        let q_rot = snap.snap_point(query_rot);
+        let perp_err = ((q_rot.x - e0_a.x) * e0_perp.x + (q_rot.y - e0_a.y) * e0_perp.y).abs();
+        assert!(
+            perp_err < 1e-6,
+            "Expected snap onto 30°-rotated square edge line, perp_err={perp_err}"
+        );
+        let hits_rot = snap.take_hits();
+        assert!(hits_rot.iter().any(|h| h.kind == SnapKind::AlignLine));
+
+        // C. Free-draw room with `free_draw_shoot_lines = true` shoots out diagonal line y = 0.5*(x-20) to (27, 3.5)!
+        let q_poly_on = snap.snap_point(Vec2::new(27.0, 3.57));
+        let expected_err_on = ((q_poly_on.y - 0.5 * (q_poly_on.x - 20.0)).abs()) / (1.25_f64.sqrt());
+        assert!(
+            expected_err_on < 1e-6,
+            "Expected snap onto Free-Draw diagonal extension when enabled, got {q_poly_on:?}"
+        );
+
+        // D. Easy off-switch (`free_draw_shoot_lines = false`):
+        //    1) Far extension (27, 3.57) does NOT snap!
+        //    2) Direct finite edge segment of the Free-Draw room at (21.4, 0.76) STILL snaps (`SnapKind::Edge`)!
+        let mut snap_off =
+            SnapContext::build_with_options(&proj, &fl_id, &[], true, false, 0.5, 40.0, false);
+        let q_far_off = snap_off.snap_point(Vec2::new(27.0, 3.57));
+        assert!(
+            q_far_off.dist(Vec2::new(27.0, 3.57)) < 1e-9,
+            "Free-draw extension line must not fire when off-switch is false, got {q_far_off:?}"
+        );
+        let q_seg_off = snap_off.snap_point(Vec2::new(21.4, 0.76));
+        let seg_hits = snap_off.take_hits();
+        assert!(
+            seg_hits.iter().any(|h| h.kind == SnapKind::Edge),
+            "Free-draw finite edge segment must still snap when off-switch is false, got {seg_hits:?}"
+        );
+        let seg_perp_err =
+            ((q_seg_off.y - 0.5 * (q_seg_off.x - 20.0)).abs()) / (1.25_f64.sqrt());
+        assert!(seg_perp_err < 1e-6);
+
+        // E. Midpoint snapping: triangle hypotenuse midpoint (2.0, 2.0) and free-draw diagonal midpoint (22.0, 1.0)
+        let q_mid_tri = snap.snap_point(Vec2::new(2.05, 1.96));
+        assert!(q_mid_tri.dist(Vec2::new(2.0, 2.0)) < 1e-9);
+        assert!(snap.take_hits().iter().any(|h| h.kind == SnapKind::Midpoint));
+
+        let q_mid_poly = snap_off.snap_point(Vec2::new(22.04, 1.03));
+        assert!(q_mid_poly.dist(Vec2::new(22.0, 1.0)) < 1e-9);
+        assert!(snap_off
+            .take_hits()
+            .iter()
+            .any(|h| h.kind == SnapKind::Midpoint));
+
+        // F. Unrotated Rectangle resizing its East handle ALSO snaps onto the triangle's sloped hypotenuse line!
+        let rect_near = ShapeGeometry::Rect {
+            x: 1.0,
+            y: 6.0,
+            w: 4.0,
+            h: 2.0,
+            rotation: 0.0,
+        };
+        // E handle midpoint is at y = 7.0; triangle hypotenuse line y = x crosses y = 7.0 at x = 7.0!
+        let res_rect = ShapeGeometry::drag_handle(
+            &rect_near,
+            HandleId::E,
+            Vec2::new(6.93, 7.0),
+            Vec2::new(5.0, 7.0),
+            false,
+            8.0,
+            &mut snap,
+        );
+        if let ShapeGeometry::Rect { x, w, .. } = res_rect.geometry {
+            assert!(
+                ((x + w) - 7.0).abs() < 1e-6,
+                "Expected unrotated Rect East edge to snap to triangle hypotenuse line at x=7.0, got {}",
+                x + w
+            );
+        }
+        assert!(snap.take_hits().iter().any(|h| h.kind == SnapKind::AlignLine));
+    }
+
+    #[test]
+    fn concave_free_draw_room_label_avoids_reflex_corner_and_centers_naturally() {
+        use crate::geometry::point_in_polygon;
+
+        // 1. Exact L-shaped free-draw room from user's screenshot wrapping around Room 20
+        //    Left vertical arm: x=0..4.5, y=0..13; Bottom horizontal arm: x=0..23, y=8.5..13.
+        //    Reflex concave corner is at (4.5, 8.5)!
+        let l_poly = ShapeGeometry::Poly {
+            pts: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(4.5, 0.0),
+                Vec2::new(4.5, 8.5),
+                Vec2::new(23.0, 8.5),
+                Vec2::new(23.0, 13.0),
+                Vec2::new(0.0, 13.0),
+            ],
+        };
+        let anchor = l_poly.center();
+        let pts = l_poly.outline_polygon().unwrap();
+        assert!(point_in_polygon(anchor, &pts), "Anchor must lie inside polygon");
+        // Must NOT sit near the concave reflex corner (4.5, 8.5) — must center inside the roomy bottom arm!
+        assert!(
+            anchor.dist(Vec2::new(4.5, 8.5)) > 3.0,
+            "Anchor landed too close to reflex corner (4.5, 8.5): {anchor:?}"
+        );
+        assert!(
+            anchor.y > 9.5 && anchor.y < 12.0 && anchor.x > 8.0 && anchor.x < 15.0,
+            "Expected label centered cleanly in bottom horizontal arm (~11.5, ~10.75), got {anchor:?}"
+        );
+
+        // 2. U-shaped courtyard polygon (area centroid falls outside in the courtyard!)
+        let u_poly = ShapeGeometry::Poly {
+            pts: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(3.0, 0.0),
+                Vec2::new(3.0, 8.0),
+                Vec2::new(13.0, 8.0),
+                Vec2::new(13.0, 0.0),
+                Vec2::new(16.0, 0.0),
+                Vec2::new(16.0, 12.0),
+                Vec2::new(0.0, 12.0),
+            ],
+        };
+        let u_anchor = u_poly.center();
+        assert!(point_in_polygon(u_anchor, &u_poly.outline_polygon().unwrap()));
+        assert!(
+            u_anchor.y > 9.0 && u_anchor.y < 11.0 && (u_anchor.x - 8.0).abs() < 1.5,
+            "Expected U-shape label centered in bottom wing (~8.0, ~10.0), got {u_anchor:?}"
+        );
+
+        // 3. Convex free-draw rectangle -> lands at exact geometric center (5.0, 2.0)
+        let rect_poly = ShapeGeometry::Poly {
+            pts: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(10.0, 0.0),
+                Vec2::new(10.0, 4.0),
+                Vec2::new(0.0, 4.0),
+            ],
+        };
+        let r_anchor = rect_poly.center();
+        assert!(
+            r_anchor.dist(Vec2::new(5.0, 2.0)) < 0.05,
+            "Expected convex rect center ~(5, 2), got {r_anchor:?}"
+        );
+    }
+
+    #[test]
+    fn room_glue_coupled_resize_area_lock_warnings_direct_seam_drag_and_persistence() {
+        use crate::model::WallRef;
+
+        let mut proj = Project::new_empty("GlueTest");
+        // Room A: [0..4] x [0..3] (East wall = edge 1 at x = 4)
+        let room_a = Footprint::new(
+            "Room A",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        // Room B: [4..8] x [0..3] (West wall = edge 3 at x = 4, North wall = edge 0 at y = 0)
+        let room_b = Footprint::new(
+            "Room B",
+            ShapeGeometry::Rect {
+                x: 4.0,
+                y: 0.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        // Room C: [4..8] x [-3..0] (South wall = edge 2 at y = 0, touching Room B's North wall!)
+        let room_c = Footprint::new(
+            "Room C",
+            ShapeGeometry::Rect {
+                x: 4.0,
+                y: -3.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        // Circle (must be rejected by Glue tool!)
+        let circle = Footprint::new(
+            "Round",
+            ShapeGeometry::Circle {
+                cx: 14.0,
+                cy: 2.0,
+                r: 1.5,
+            },
+        );
+
+        let a_id = room_a.id.clone();
+        let b_id = room_b.id.clone();
+        let c_id = room_c.id.clone();
+        let pr_a = Presence::new(&a_id, PresenceRole::Occupied);
+        let pr_b = Presence::new(&b_id, PresenceRole::Occupied);
+        let pr_c = Presence::new(&c_id, PresenceRole::Occupied);
+        let pr_circ = Presence::new(&circle.id, PresenceRole::Occupied);
+        let pr_a_id = pr_a.id.clone();
+        proj.floors[0].rooms.extend([pr_a, pr_b, pr_c, pr_circ]);
+        proj.footprints.extend([room_a, room_b, room_c, circle]);
+
+        let settings = AppSettings {
+            snap: true,
+            grid: true,
+            grid_step_m: 0.5,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 200.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // 1. Glue Room A's East wall <-> Room B's West wall with ONE CLICK in Tool::Glue!
+        ed.set_tool(Tool::Glue);
+        let (sx, sy) = ed.viewport().w2s(Vec2::new(4.0, 1.5));
+        let toast = ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        assert!(toast.is_some());
+        assert_eq!(ed.project.glues.len(), 1);
+        assert!(ed.project.validate().is_ok());
+
+        // Circle cannot be glued!
+        let (cx, cy) = ed.viewport().w2s(Vec2::new(14.0, 2.0));
+        let circ_warn = ed.pointer_down(f64::from(cx), f64::from(cy), false, false, &settings);
+        assert!(circ_warn.is_some());
+        assert_eq!(ed.project.glues.len(), 1);
+
+        // 2. Select Room A and drag its East handle right to x = 5.5 -> Room A grows to 5.5, Room B shrinks to 2.5!
+        ed.set_tool(Tool::Select);
+        ed.select_presence(&pr_a_id, false);
+        let e_h = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (hx, hy) = ed.viewport().w2s(e_h.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(5.5, 1.5));
+        ed.pointer_down(f64::from(hx), f64::from(hy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        ed.pointer_up();
+
+        if let (
+            ShapeGeometry::Rect { x: ax, w: aw, .. },
+            ShapeGeometry::Rect { x: bx, w: bw, .. },
+        ) = (
+            &ed.project.footprint(&a_id).unwrap().geometry,
+            &ed.project.footprint(&b_id).unwrap().geometry,
+        ) {
+            assert!((ax + aw - 5.5).abs() < 1e-6);
+            assert!((*aw - 5.5).abs() < 1e-6);
+            assert!((*bx - 5.5).abs() < 1e-6);
+            assert!((*bw - 2.5).abs() < 1e-6);
+        }
+
+        // 3. Area-lock Room B (current area = 2.5 * 3.0 = 7.5 m²) -> dragging A's East handle to x = 5.0
+        //    grows B.w to 3.0 and automatically compensates B.h = 2.5 (exact 7.5 m²)!
+        ed.toggle_area_lock(&b_id, true);
+        let e_h2 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (h2x, h2y) = ed.viewport().w2s(e_h2.pos);
+        let (t2x, t2y) = ed.viewport().w2s(Vec2::new(5.0, 1.5));
+        ed.pointer_down(f64::from(h2x), f64::from(h2y), false, false, &settings);
+        ed.pointer_move(f64::from(t2x), f64::from(t2y), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        // Now push way past Room B's right wall (x = 7.8 -> B.w = 0.2 < MIN_DIM) -> BLOCKED with mouse warning!
+        let (badx, bady) = ed.viewport().w2s(Vec2::new(7.8, 1.5));
+        ed.pointer_move(f64::from(badx), f64::from(bady), &settings);
+        assert!(
+            ed.glue_drag_warning
+                .as_deref()
+                .is_some_and(|m| m.contains("Locked area") && m.contains("Room B")),
+            "Expected mouse-following locked-area warning for Room B, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+        // Room B remained at its last valid coupled state (w = 3.0, h = 2.5, area = 7.5 exact)!
+        let b_after = ed.project.footprint(&b_id).unwrap().geometry.clone();
+        assert!((b_after.area() - 7.5).abs() < AREA_EPS);
+
+        // 4. Glue Room B's North wall to Room C's South wall -> now Room B is area-locked WITH an orthogonal
+        //    glued wall, so dragging Room A <-> Room B wall MUST block immediately with locked-area warning!
+        ed.glue_walls(
+            WallRef {
+                fp_id: b_id.clone(),
+                edge_index: 0,
+            },
+            WallRef {
+                fp_id: c_id.clone(),
+                edge_index: 2,
+            },
+        )
+        .unwrap();
+        let e_h3 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (h3x, h3y) = ed.viewport().w2s(e_h3.pos);
+        let (t3x, t3y) = ed.viewport().w2s(Vec2::new(4.0, 1.5));
+        ed.pointer_down(f64::from(h3x), f64::from(h3y), false, false, &settings);
+        ed.pointer_move(f64::from(t3x), f64::from(t3y), &settings);
+        assert!(
+            ed.glue_drag_warning
+                .as_deref()
+                .is_some_and(|m| m.contains("Locked area") && m.contains("Room B")),
+            "Expected locked-area warning when orthogonal wall is glued, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+
+        // 5. Unlock Room B, clear selection, and DIRECTLY DRAG the glued seam in Tool::Select!
+        ed.toggle_area_lock(&b_id, false);
+        ed.clear_selection();
+        let seam_pt = Vec2::new(5.0, 1.5);
+        let (dsx, dsy) = ed.viewport().w2s(seam_pt);
+        let (dtx, dty) = ed.viewport().w2s(Vec2::new(3.5, 1.5));
+        ed.pointer_down(f64::from(dsx), f64::from(dsy), false, false, &settings);
+        ed.pointer_move(f64::from(dtx), f64::from(dty), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        ed.pointer_up();
+        if let (
+            ShapeGeometry::Rect { w: aw, .. },
+            ShapeGeometry::Rect { x: bx, w: bw, .. },
+        ) = (
+            &ed.project.footprint(&a_id).unwrap().geometry,
+            &ed.project.footprint(&b_id).unwrap().geometry,
+        ) {
+            assert!((*aw - 3.5).abs() < 1e-6);
+            assert!((*bx - 3.5).abs() < 1e-6);
+            assert!((*bw - 4.5).abs() < 1e-6);
+        }
+
+        // 6. Save & reload persistence round-trip preserves glues cleanly!
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "architect_io_glue_rt_{}",
+            crate::model::now_ms()
+        ));
+        let store = LocalStore::with_root(&tmp_dir);
+        store.save_project(&ed.project).unwrap();
+        let (loaded, _, warnings) = store.load_or_seed();
+        assert!(warnings.is_empty());
+        assert_eq!(loaded[0].glues.len(), 2);
+        assert!(loaded[0].validate().is_ok());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn glued_area_locked_room_cannot_break_glues_on_unglued_handle_or_numeric_edit() {
+        use crate::editor::GeometryNumericEdit;
+        use crate::geometry::walls_collinearity_error;
+        use crate::model::WallRef;
+
+        // Reproduce the exact bug scenario:
+        // Room 18 (left) glued to Room 22 (West), Room 23 (top) glued to Room 22 (North),
+        // and Room 22 is AREA-LOCKED. Dragging Room 22's UNGLUED East or South handle must
+        // NEVER tear Room 22 off Room 23 or Room 18 — it must block and show a mouse warning!
+        let mut proj = Project::new_empty("GlueLockIntegrity");
+        let r18 = Footprint::new(
+            "Room 18",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 6.0,
+                h: 4.5,
+                rotation: 0.0,
+            },
+        );
+        let r22 = Footprint::new(
+            "Room 22",
+            ShapeGeometry::Rect {
+                x: 6.0,
+                y: 1.0,
+                w: 6.0,
+                h: 2.5,
+                rotation: 0.0,
+            },
+        );
+        let r23 = Footprint::new(
+            "Room 23",
+            ShapeGeometry::Rect {
+                x: 6.5,
+                y: -3.0,
+                w: 4.5,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        // Also test a Triangle glued to a Rect where tilting the glued edge by dragging a vertex
+        // must also be blocked rather than breaking the glue!
+        let tri = Footprint::new(
+            "Tri Wing",
+            ShapeGeometry::Tri {
+                v: [
+                    Vec2::new(20.0, 0.0),
+                    Vec2::new(24.0, 0.0),
+                    Vec2::new(22.0, -3.0),
+                ],
+            },
+        );
+        let tri_base = Footprint::new(
+            "Base Rect",
+            ShapeGeometry::Rect {
+                x: 20.0,
+                y: 0.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+
+        let id18 = r18.id.clone();
+        let id22 = r22.id.clone();
+        let id23 = r23.id.clone();
+        let id_tri = tri.id.clone();
+        let id_base = tri_base.id.clone();
+        let pr18 = Presence::new(&id18, PresenceRole::Occupied);
+        let pr22 = Presence::new(&id22, PresenceRole::Occupied);
+        let pr23 = Presence::new(&id23, PresenceRole::Occupied);
+        let pr_tri = Presence::new(&id_tri, PresenceRole::Occupied);
+        let pr_base = Presence::new(&id_base, PresenceRole::Occupied);
+        let pr22_id = pr22.id.clone();
+        let pr_tri_id = pr_tri.id.clone();
+        proj.floors[0]
+            .rooms
+            .extend([pr18, pr22, pr23, pr_tri, pr_base]);
+        proj.footprints.extend([r18, r22, r23, tri, tri_base]);
+
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 220.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // Glue Room 18.East (edge 1) <-> Room 22.West (edge 3)
+        ed.glue_walls(
+            WallRef {
+                fp_id: id18.clone(),
+                edge_index: 1,
+            },
+            WallRef {
+                fp_id: id22.clone(),
+                edge_index: 3,
+            },
+        )
+        .unwrap();
+        // Glue Room 22.North (edge 0) <-> Room 23.South (edge 2)
+        ed.glue_walls(
+            WallRef {
+                fp_id: id22.clone(),
+                edge_index: 0,
+            },
+            WallRef {
+                fp_id: id23.clone(),
+                edge_index: 2,
+            },
+        )
+        .unwrap();
+        // Glue Tri edge 0 (20,0)->(24,0) <-> Base Rect North (edge 0)
+        ed.glue_walls(
+            WallRef {
+                fp_id: id_tri.clone(),
+                edge_index: 0,
+            },
+            WallRef {
+                fp_id: id_base.clone(),
+                edge_index: 0,
+            },
+        )
+        .unwrap();
+
+        // Area-lock Room 22 (15.0 m²)
+        ed.toggle_area_lock(&id22, true);
+        let orig22 = ed.project.footprint(&id22).unwrap().geometry.clone();
+        let orig23 = ed.project.footprint(&id23).unwrap().geometry.clone();
+        let orig18 = ed.project.footprint(&id18).unwrap().geometry.clone();
+
+        // 1. Select Room 22 and drag its UNGLUED East handle outward by +2.0 m!
+        ed.select_presence(&pr22_id, false);
+        let h_e = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::E)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_e.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(h_e.pos.x + 2.0, h_e.pos.y));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Locked area") && w.contains("Room 22")),
+            "Expected locked-area glue conflict warning when dragging East handle, got {:?}",
+            ed.glue_drag_warning
+        );
+        // Geometry MUST NOT have detached from Room 23 or Room 18!
+        assert_eq!(ed.project.footprint(&id22).unwrap().geometry, orig22);
+        assert_eq!(ed.project.footprint(&id23).unwrap().geometry, orig23);
+        assert_eq!(ed.project.footprint(&id18).unwrap().geometry, orig18);
+        ed.pointer_up();
+
+        // 2. Drag Room 22's UNGLUED South handle downward -> MUST also block with warning!
+        let h_s = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::S)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_s.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(h_s.pos.x, h_s.pos.y + 1.5));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Locked area") && w.contains("Room 22")),
+            "Expected locked-area glue conflict warning when dragging South handle, got {:?}",
+            ed.glue_drag_warning
+        );
+        assert_eq!(ed.project.footprint(&id22).unwrap().geometry, orig22);
+        ed.pointer_up();
+
+        // 3. Drag Room 22's glued North and West handles -> MUST also block with warning!
+        for hid in [HandleId::N, HandleId::W] {
+            let h = ed
+                .active_handles()
+                .into_iter()
+                .find(|h| h.id == hid)
+                .unwrap();
+            let (sx, sy) = ed.viewport().w2s(h.pos);
+            let (tx, ty) = ed.viewport().w2s(Vec2::new(h.pos.x - 1.0, h.pos.y - 1.0));
+            ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+            ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+            assert!(
+                ed.glue_drag_warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains("Locked area") && w.contains("Room 22")),
+                "Expected warning dragging {hid:?}, got {:?}",
+                ed.glue_drag_warning
+            );
+            assert_eq!(ed.project.footprint(&id22).unwrap().geometry, orig22);
+            ed.pointer_up();
+        }
+
+        // 4. Inspector numeric edits cannot break glued walls!
+        //    - Room 23 is glued on South (which `scale_to_area` moves) -> MUST reject!
+        //    - Room 22 is glued on West (which `RectX` moves) -> MUST reject!
+        //    - Room 18 is glued on East (which `RectW` moves) -> MUST reject!
+        assert!(ed.set_area_target(&id23, 24.0).is_err());
+        assert!(ed
+            .apply_geometry_numeric(&id22, GeometryNumericEdit::RectX(9.0))
+            .is_err());
+        assert!(ed
+            .apply_geometry_numeric(&id18, GeometryNumericEdit::RectW(9.0))
+            .is_err());
+        assert_eq!(ed.project.footprint(&id22).unwrap().geometry, orig22);
+        assert_eq!(ed.project.footprint(&id23).unwrap().geometry, orig23);
+        assert_eq!(ed.project.footprint(&id18).unwrap().geometry, orig18);
+
+        // 5. Arrow-key nudge on Room 22 moves the ENTIRE glued cluster together, keeping all glues intact!
+        ed.nudge_selection(1.0, 0.5);
+        for g in &ed.project.glues {
+            if g.a.fp_id == id22 || g.b.fp_id == id22 {
+                let ea = ed
+                    .project
+                    .footprint(&g.a.fp_id)
+                    .unwrap()
+                    .geometry
+                    .wall_edge(g.a.edge_index)
+                    .unwrap();
+                let eb = ed
+                    .project
+                    .footprint(&g.b.fp_id)
+                    .unwrap()
+                    .geometry
+                    .wall_edge(g.b.edge_index)
+                    .unwrap();
+                let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+                assert!(cross < 1e-6 && dist < 1e-6, "Glue broke after nudge: cross={cross} dist={dist}");
+            }
+        }
+
+        // 6. Dragging Triangle vertex 0 perpendicular to glued edge 0 projects onto the glued rail
+        //    (so it NEVER tilts or breaks the glue!), and when area-locked it blocks with warning!
+        ed.select_presence(&pr_tri_id, false);
+        let orig_tri = ed.project.footprint(&id_tri).unwrap().geometry.clone();
+        let hv0 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(0))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(hv0.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(hv0.pos.x, hv0.pos.y - 1.2));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        // Pure perpendicular drag has zero component along the glued horizontal rail -> stays glued & unmoved!
+        assert_eq!(ed.project.footprint(&id_tri).unwrap().geometry, orig_tri);
+        ed.pointer_up();
+
+        // Now area-lock Triangle and drag vertex 0 along the rail -> MUST block with locked-area warning!
+        ed.toggle_area_lock(&id_tri, true);
+        let (tx_along, ty_along) = ed.viewport().w2s(Vec2::new(hv0.pos.x - 1.5, hv0.pos.y - 0.8));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx_along), f64::from(ty_along), &settings);
+        assert!(
+            ed.glue_drag_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Locked area") && w.contains("Tri Wing")),
+            "Expected locked-area conflict on glued triangle vertex, got {:?}",
+            ed.glue_drag_warning
+        );
+        assert_eq!(ed.project.footprint(&id_tri).unwrap().geometry, orig_tri);
+        ed.pointer_up();
+    }
+
+    #[test]
+    fn viewport_only_snapping_ignores_offscreen_rooms_and_edges() {
+        use crate::geometry::SnapProvider;
+        use crate::snap::{SnapKind, FREE_DRAW_SHOOT_SNAP_LINES};
+
+        let mut proj = Project::new_empty("ViewportSnapTest");
+        let fl_id = proj.floors[0].id.clone();
+
+        // Viewport will cover world x = [0..20], y = [0..15] (800x600 px at zoom 40, pan 0,0).
+        // 1. On-screen Rect: [1..5] x [1..4] (North wall y = 1 is fully on-screen!)
+        let on_screen = Footprint::new(
+            "Visible Room",
+            ShapeGeometry::Rect {
+                x: 1.0,
+                y: 1.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        // 2. Completely off-screen Rect: [40..44] x [2.5..5.5] (North wall y = 2.5 would shoot right through [0..20]!)
+        let off_rect = Footprint::new(
+            "Offscreen Room",
+            ShapeGeometry::Rect {
+                x: 40.0,
+                y: 2.5,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        // 3. Completely off-screen 45° Triangle: (30,30)->(34,34)->(30,34) (hypotenuse y = x passes through [0..20]!)
+        let off_tri = Footprint::new(
+            "Offscreen Tri",
+            ShapeGeometry::Tri {
+                v: [
+                    Vec2::new(30.0, 30.0),
+                    Vec2::new(34.0, 34.0),
+                    Vec2::new(30.0, 34.0),
+                ],
+            },
+        );
+        // 4. Partially visible Rect: [14..26] x [6..12]
+        //    - West wall x = 14 IS visible inside [0..20]
+        //    - East wall x = 26 is OFF-screen!
+        let partial = Footprint::new(
+            "Half Room",
+            ShapeGeometry::Rect {
+                x: 14.0,
+                y: 6.0,
+                w: 12.0,
+                h: 6.0,
+                rotation: 0.0,
+            },
+        );
+        // 5. Movable room on screen: [8..10] x [8..10]
+        let mover = Footprint::new(
+            "Mover",
+            ShapeGeometry::Rect {
+                x: 8.0,
+                y: 8.0,
+                w: 2.0,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+
+        let mover_id = mover.id.clone();
+        let pr_mover = Presence::new(&mover_id, PresenceRole::Occupied);
+        let pr_mover_id = pr_mover.id.clone();
+        for fp in [&on_screen, &off_rect, &off_tri, &partial] {
+            proj.floors[0]
+                .rooms
+                .push(Presence::new(&fp.id, PresenceRole::Occupied));
+        }
+        proj.floors[0].rooms.push(pr_mover);
+        proj.footprints
+            .extend([on_screen, off_rect, off_tri, partial, mover]);
+
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 0.0;
+        ed.viewport_mut().pan_y = 0.0;
+        ed.viewport_mut().zoom = 40.0;
+        ed.set_canvas_size(800.0, 600.0);
+
+        let vis = ed.visible_world_rect().unwrap();
+        assert!((vis.x - 0.0).abs() < 1e-9 && (vis.max_x() - 20.0).abs() < 1e-9);
+        assert!((vis.y - 0.0).abs() < 1e-9 && (vis.max_y() - 15.0).abs() < 1e-9);
+
+        let mut snap = SnapContext::build_with_viewport(
+            &ed.project,
+            &fl_id,
+            std::slice::from_ref(&mover_id),
+            true,
+            false, // grid off to isolate geometry snap
+            0.5,
+            40.0,
+            FREE_DRAW_SHOOT_SNAP_LINES,
+            Some(vis),
+        );
+
+        // A. Off-screen Rect's y = 2.5 line MUST NOT snap inside the visible viewport!
+        let q_off_y = snap.snap_point(Vec2::new(8.0, 2.54));
+        assert!(
+            q_off_y.dist(Vec2::new(8.0, 2.54)) < 1e-9,
+            "Off-screen rect edge y=2.5 must NOT snap, got {q_off_y:?}"
+        );
+        assert!(snap.take_hits().is_empty());
+
+        // B. Off-screen Triangle's 45° hypotenuse y = x MUST NOT snap inside the visible viewport!
+        let q_off_tri = snap.snap_point(Vec2::new(7.0, 7.05));
+        assert!(
+            q_off_tri.dist(Vec2::new(7.0, 7.05)) < 1e-9,
+            "Off-screen triangle hypotenuse y=x must NOT snap, got {q_off_tri:?}"
+        );
+        assert!(snap.take_hits().is_empty());
+
+        // C. On-screen Rect's y = 1 North wall line DOES snap!
+        let q_on_y = snap.snap_point(Vec2::new(8.0, 1.04));
+        assert!(
+            (q_on_y.y - 1.0).abs() < 1e-6,
+            "On-screen rect edge y=1 must snap, got {q_on_y:?}"
+        );
+        assert!(!snap.take_hits().is_empty());
+
+        // D. Half-visible room: visible West wall x = 14 DOES shoot a snap line,
+        //    while its off-screen East wall x = 26 does NOT!
+        let q_vis_west = snap.snap_point(Vec2::new(14.04, 13.5));
+        assert!(
+            (q_vis_west.x - 14.0).abs() < 1e-6,
+            "Visible West wall x=14 of partially visible room must snap, got {q_vis_west:?}"
+        );
+        let _ = snap.take_hits();
+
+        let q_off_east = snap.snap_point(Vec2::new(26.04, 13.5));
+        assert!(
+            q_off_east.dist(Vec2::new(26.04, 13.5)) < 1e-9,
+            "Off-screen East wall x=26 of partially visible room must NOT snap, got {q_off_east:?}"
+        );
+
+        // E. Pan viewport so Off-Screen Triangle (30..34, 30..34) IS on screen -> hypotenuse snaps immediately!
+        ed.viewport_mut().pan_x = -20.0 * 40.0; // world x in [20..40]
+        ed.viewport_mut().pan_y = -20.0 * 40.0; // world y in [20..35]
+        let vis2 = ed.visible_world_rect().unwrap();
+        let mut snap2 = SnapContext::build_with_viewport(
+            &ed.project,
+            &fl_id,
+            std::slice::from_ref(&mover_id),
+            true,
+            false,
+            0.5,
+            40.0,
+            FREE_DRAW_SHOOT_SNAP_LINES,
+            Some(vis2),
+        );
+        let q_now_vis = snap2.snap_point(Vec2::new(26.0, 26.05));
+        assert!(
+            (q_now_vis.x - q_now_vis.y).abs() < 1e-6,
+            "Once panned onto screen, triangle hypotenuse y=x MUST snap, got {q_now_vis:?}"
+        );
+        assert!(snap2
+            .take_hits()
+            .iter()
+            .any(|h| h.kind == SnapKind::AlignLine));
+
+        // F. End-to-end EditorState drag test: pan back to [0..20, 0..15] and drag Mover near y = 2.54
+        //    (off-screen room's y=2.5 line, bottom at 4.54 clear of on-screen y=4.0!) -> does NOT snap;
+        //    drag near y = 1.04 (on-screen room's y=1.0 line) -> DOES snap!
+        ed.viewport_mut().pan_x = 0.0;
+        ed.viewport_mut().pan_y = 0.0;
+        let settings = AppSettings {
+            snap: true,
+            grid: false,
+            ..AppSettings::default()
+        };
+        ed.select_presence(&pr_mover_id, false);
+        let (mx0, my0) = ed.viewport().w2s(Vec2::new(9.0, 9.0));
+        // Move Mover top edge (orig y=8) to y = 2.54 -> delta_y = -5.46 (pointer at y = 3.54)
+        let (mx1, my1) = ed.viewport().w2s(Vec2::new(9.0, 3.54));
+        ed.pointer_down(f64::from(mx0), f64::from(my0), false, false, &settings);
+        ed.pointer_move(f64::from(mx1), f64::from(my1), &settings);
+        assert!(
+            ed.active_snaps.is_empty(),
+            "Mover should NOT snap to off-screen room's y=2.5 line, got {:?}",
+            ed.active_snaps
+        );
+        // Now move Mover top edge to y = 1.04 (on-screen room's y=1 line!) -> delta_y = -6.96
+        let (mx2, my2) = ed.viewport().w2s(Vec2::new(9.0, 2.04));
+        ed.pointer_move(f64::from(mx2), f64::from(my2), &settings);
+        assert!(
+            !ed.active_snaps.is_empty(),
+            "Mover SHOULD snap to on-screen room's y=1 line"
+        );
+        ed.pointer_up();
+        if let ShapeGeometry::Rect { y, .. } = ed.project.footprint(&mover_id).unwrap().geometry {
+            assert!((y - 1.0).abs() < 1e-6, "Expected Mover snapped to y=1.0, got {y}");
+        }
+    }
+
+    #[test]
+    fn glued_vertex_glides_smoothly_when_mouse_moves_parallel_on_triangle_and_freedraw() {
+        use crate::geometry::walls_collinearity_error;
+        use crate::model::WallRef;
+
+        let mut proj = Project::new_empty("GluedVertexSlide");
+        // Reproduce screenshot #1: 45°-sloped Triangle glued to a 45°-rotated Rectangle!
+        // Triangle edge 0 runs along y = -x + 8 (from (2, 6) -> (8, 0)), direction (1/√2, -1/√2).
+        let tri = Footprint::new(
+            "Room 26",
+            ShapeGeometry::Tri {
+                v: [
+                    Vec2::new(2.0, 6.0),
+                    Vec2::new(8.0, 0.0),
+                    Vec2::new(2.0, 3.0),
+                ],
+            },
+        );
+        // Free-Draw polygon glued on its horizontal bottom edge y = 10 to a Rect below it,
+        // and also test a second glue on its vertical right edge x = 14 to test 2-wall pinning!
+        let poly = Footprint::new(
+            "Free Poly",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(10.0, 6.0),
+                    Vec2::new(14.0, 6.0),
+                    Vec2::new(14.0, 10.0),
+                    Vec2::new(10.0, 10.0),
+                ],
+            },
+        );
+        let base_rect = Footprint::new(
+            "Poly Base",
+            ShapeGeometry::Rect {
+                x: 10.0,
+                y: 10.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        let right_rect = Footprint::new(
+            "Poly Right",
+            ShapeGeometry::Rect {
+                x: 14.0,
+                y: 6.0,
+                w: 3.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        // Partner 45°-rotated Rect touching Triangle edge 0 along y = -x + 8 (center at (5 + √2, 3 + √2))
+        let s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let rect_w = 2.0 * std::f64::consts::SQRT_2; // edge along seam = 2√2 (from (4,4) to (6,2))
+        let rect_h = 2.0 * std::f64::consts::SQRT_2;
+        let rect_cx = 5.0 + rect_h * 0.5 * s2;
+        let rect_cy = 3.0 + rect_h * 0.5 * s2;
+        let rot_rect = Footprint::new(
+            "Room 27",
+            ShapeGeometry::Rect {
+                x: rect_cx - rect_w * 0.5,
+                y: rect_cy - rect_h * 0.5,
+                w: rect_w,
+                h: rect_h,
+                rotation: -std::f64::consts::FRAC_PI_4,
+            },
+        );
+
+        let tri_id = tri.id.clone();
+        let rect_id = rot_rect.id.clone();
+        let poly_id = poly.id.clone();
+        let base_id = base_rect.id.clone();
+        let right_id = right_rect.id.clone();
+        let pr_tri = Presence::new(&tri_id, PresenceRole::Occupied);
+        let pr_tri_id = pr_tri.id.clone();
+        let pr_poly = Presence::new(&poly_id, PresenceRole::Occupied);
+        let pr_poly_id = pr_poly.id.clone();
+        proj.floors[0].rooms.extend([
+            pr_tri,
+            Presence::new(&rect_id, PresenceRole::Occupied),
+            pr_poly,
+            Presence::new(&base_id, PresenceRole::Occupied),
+            Presence::new(&right_id, PresenceRole::Occupied),
+        ]);
+        proj.footprints
+            .extend([tri, rot_rect, poly, base_rect, right_rect]);
+
+        let settings = AppSettings {
+            snap: true,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 100.0;
+        ed.viewport_mut().pan_y = 100.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // Glue Room 26 edge 0 (2,6)->(8,0) <-> Room 27 North wall (edge 0, collinear along y = -x + 8)
+        ed.glue_walls(
+            WallRef {
+                fp_id: tri_id.clone(),
+                edge_index: 0,
+            },
+            WallRef {
+                fp_id: rect_id.clone(),
+                edge_index: 0,
+            },
+        )
+        .unwrap();
+
+        // 1. Grab Room 26's top-right vertex (8, 0) and drag mouse PARALLEL to the 45° glued wall
+        //    while offset 3.0 m perpendicularly to the right! Vertex MUST slide smoothly along y = -x + 8!
+        ed.select_presence(&pr_tri_id, false);
+        let hv1 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(1))
+            .unwrap();
+        // Target on rail: (7.0, 1.0); offset mouse 3.0m perpendicularly (+3*s2, +3*s2) away from rail!
+        let offset_mouse = Vec2::new(7.0 + 3.0 * s2, 1.0 + 3.0 * s2);
+        let (sx, sy) = ed.viewport().w2s(hv1.pos);
+        let (tx, ty) = ed.viewport().w2s(offset_mouse);
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "Parallel drag along glued triangle wall must NOT warn, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+        if let ShapeGeometry::Tri { v } = ed.project.footprint(&tri_id).unwrap().geometry {
+            assert!(
+                v[1].dist(Vec2::new(7.0, 1.0)) < 1e-6,
+                "Expected vertex to glide to (7.0, 1.0) on glued 45° rail, got {:?}",
+                v[1]
+            );
+        }
+        // Verify glue stayed 100% collinear!
+        let ea = ed.project.footprint(&tri_id).unwrap().geometry.wall_edge(0).unwrap();
+        let eb = ed.project.footprint(&rect_id).unwrap().geometry.wall_edge(0).unwrap();
+        let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+        assert!(cross < 1e-6 && dist < 1e-6);
+
+        // 2. Dragging close to Room 27's top corner (6, 2) while offset perpendicularly SNAPS to (6, 2)!
+        let hv1_b = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(1))
+            .unwrap();
+        let near_corner_offset = Vec2::new(6.04 + 2.5 * s2, 1.96 + 2.5 * s2);
+        let (sx, sy) = ed.viewport().w2s(hv1_b.pos);
+        let (tx, ty) = ed.viewport().w2s(near_corner_offset);
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        ed.pointer_up();
+        if let ShapeGeometry::Tri { v } = ed.project.footprint(&tri_id).unwrap().geometry {
+            assert!(
+                v[1].dist(Vec2::new(6.0, 2.0)) < 1e-6,
+                "Expected sliding vertex to snap directly onto glued partner's corner (6, 2), got {:?}",
+                v[1]
+            );
+        }
+
+        // 3. Free-Draw polygon: glue bottom edge (edge 2: (14,10)->(10,10)) to Poly Base North wall (edge 0).
+        //    Enter vertex-edit mode and drag vertex 3 (10, 10) with mouse offset 2m ABOVE the wall -> glides to (8, 10)!
+        ed.glue_walls(
+            WallRef {
+                fp_id: poly_id.clone(),
+                edge_index: 2,
+            },
+            WallRef {
+                fp_id: base_id.clone(),
+                edge_index: 0,
+            },
+        )
+        .unwrap();
+        ed.select_presence(&pr_poly_id, false);
+        assert!(ed.enter_poly_vertex_edit(&poly_id));
+        let pv3 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(3))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(pv3.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(8.0, 8.0)); // 2m above y=10 rail!
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        ed.pointer_up();
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&poly_id).unwrap().geometry {
+            assert!(
+                pts[3].dist(Vec2::new(8.0, 10.0)) < 1e-6,
+                "Expected Free-Draw vertex 3 to glide along y=10 to (8, 10), got {:?}",
+                pts[3]
+            );
+        }
+
+        // 4. Glue Free-Draw polygon's right edge (edge 1: (14,6)->(14,10)) to Poly Right West wall (edge 3).
+        //    Now vertex 2 (14, 10) lies at the corner of TWO orthogonal glued walls -> pinned with warning!
+        ed.glue_walls(
+            WallRef {
+                fp_id: poly_id.clone(),
+                edge_index: 1,
+            },
+            WallRef {
+                fp_id: right_id.clone(),
+                edge_index: 3,
+            },
+        )
+        .unwrap();
+        let pv2 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::Vertex(2))
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(pv2.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(15.5, 11.5));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("pinned")),
+            "Expected pinned warning for vertex on two orthogonal glued walls, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+    }
+
+    #[test]
+    fn l_room_twelve_vertex_midpoint_handles_and_double_glued_lower_wall_drag() {
+        use crate::geometry::walls_collinearity_error;
+        use crate::model::WallRef;
+
+        // Reproduce screenshot #2: L-room (`Room 28`) glued TWICE (Inner vertical + Inner horizontal)
+        // to Rectangle (`Room 29`) nested inside its notch. Dragging the lower (South) wall MUST
+        // resize smoothly without breaking either inner glue!
+        let mut proj = Project::new_empty("LRoomHandlesAndDoubleGlue");
+        let l_room = Footprint::new(
+            "Room 28",
+            ShapeGeometry::L {
+                x: 0.0,
+                y: 0.0,
+                w: 5.0,
+                h: 5.0,
+                leg_w: 2.0,
+                leg_h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        // Inner vertical wall: x = 2.0 (y = 0..3). Inner horizontal wall: y = 3.0 (x = 2..5).
+        let notch_rect = Footprint::new(
+            "Room 29",
+            ShapeGeometry::Rect {
+                x: 2.0,
+                y: 0.0,
+                w: 3.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+
+        let l_id = l_room.id.clone();
+        let r_id = notch_rect.id.clone();
+        let pr_l = Presence::new(&l_id, PresenceRole::Occupied);
+        let pr_l_id = pr_l.id.clone();
+        proj.floors[0]
+            .rooms
+            .extend([pr_l, Presence::new(&r_id, PresenceRole::Occupied)]);
+        proj.footprints.extend([l_room, notch_rect]);
+
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 120.0;
+        ed.viewport_mut().zoom = 40.0;
+        ed.select_presence(&pr_l_id, false);
+
+        // 1. Verify ALL 12 handles (6 vertices + 6 edge midpoints) + Rotate + RoomLabel = 14 handles exist!
+        let handles = ed.active_handles();
+        assert_eq!(
+            handles.len(),
+            14,
+            "L-room must expose 6 vertices + 6 midpoints + Rotate + RoomLabel"
+        );
+        for expected in [
+            HandleId::N,
+            HandleId::LInnerV,
+            HandleId::LInnerH,
+            HandleId::E,
+            HandleId::S,
+            HandleId::W,
+            HandleId::NW,
+            HandleId::LTopRight,
+            HandleId::InnerNotch,
+            HandleId::NE,
+            HandleId::SE,
+            HandleId::SW,
+            HandleId::Rotate,
+            HandleId::RoomLabel,
+        ] {
+            assert!(
+                handles.iter().any(|h| h.id == expected),
+                "Missing L-room handle {expected:?}"
+            );
+        }
+
+        // 2. Glue BOTH inner walls of Room 28 to Room 29!
+        ed.glue_walls(
+            WallRef {
+                fp_id: l_id.clone(),
+                edge_index: 1, // Inner vertical wall (x = 2)
+            },
+            WallRef {
+                fp_id: r_id.clone(),
+                edge_index: 3, // Room 29 West wall (x = 2)
+            },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef {
+                fp_id: l_id.clone(),
+                edge_index: 2, // Inner horizontal wall (y = 3)
+            },
+            WallRef {
+                fp_id: r_id.clone(),
+                edge_index: 2, // Room 29 South wall (y = 3)
+            },
+        )
+        .unwrap();
+
+        // 3. Drag Room 28's LOWER (South) wall downward from y = 5.0 to y = 7.0!
+        //    MUST succeed with ZERO warning, keeping inner horizontal wall at y = 3.0 & inner vertical at x = 2.0!
+        let orig_r29 = ed.project.footprint(&r_id).unwrap().geometry.clone();
+        let h_s = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::S)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_s.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(h_s.pos.x, 7.0));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "Dragging lower wall of double-glued L-room must NOT fail, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+        if let ShapeGeometry::L {
+            y, h, leg_h, leg_w, ..
+        } = ed.project.footprint(&l_id).unwrap().geometry
+        {
+            assert!((y - 0.0).abs() < 1e-6);
+            assert!((h - 7.0).abs() < 1e-6, "Expected South wall at y=7.0, got h={h}");
+            assert!((leg_h - 4.0).abs() < 1e-6, "Expected inner horizontal wall fixed at y=3.0 (leg_h=4.0), got {leg_h}");
+            assert!((leg_w - 2.0).abs() < 1e-6);
+        }
+        assert_eq!(ed.project.footprint(&r_id).unwrap().geometry, orig_r29);
+
+        // 4. Drag Room 28's WEST wall left from x = 0.0 to x = -1.5!
+        //    Keeps inner vertical wall fixed at x = 2.0 (leg_w grows from 2.0 -> 3.5)!
+        let h_w = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::W)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_w.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(-1.5, h_w.pos.y));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        ed.pointer_up();
+        if let ShapeGeometry::L { x, w, leg_w, .. } =
+            ed.project.footprint(&l_id).unwrap().geometry
+        {
+            assert!((x - (-1.5)).abs() < 1e-6);
+            assert!((w - 6.5).abs() < 1e-6);
+            assert!((leg_w - 3.5).abs() < 1e-6, "Inner vertical wall must stay fixed at x=2.0");
+        }
+
+        // 5. Drag Room 28's Inner horizontal midpoint (`LInnerH`) up from y = 3.0 to y = 2.0 ->
+        //    Room 29's glued South wall shrinks cleanly to y = 2.0 with ZERO broken glues!
+        let h_ih = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::LInnerH)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_ih.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(h_ih.pos.x, 2.0));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        ed.pointer_up();
+        if let ShapeGeometry::Rect { y, h, .. } = ed.project.footprint(&r_id).unwrap().geometry {
+            assert!((y + h - 2.0).abs() < 1e-6, "Expected Room 29 South wall coupled to y=2.0, got {}", y + h);
+        }
+
+        // Verify ALL glues remain 100% collinear!
+        for g in &ed.project.glues {
+            let ea = ed.project.footprint(&g.a.fp_id).unwrap().geometry.wall_edge(g.a.edge_index).unwrap();
+            let eb = ed.project.footprint(&g.b.fp_id).unwrap().geometry.wall_edge(g.b.edge_index).unwrap();
+            let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+            assert!(cross < 1e-6 && dist < 1e-6);
+        }
+
+        // 6. Verify ALL 12 handles preserve exact area under area lock at 30° rotation!
+        let rot_l = ShapeGeometry::L {
+            x: 1.0,
+            y: 1.0,
+            w: 6.0,
+            h: 5.0,
+            leg_w: 2.5,
+            leg_h: 2.0,
+            rotation: 30.0_f64.to_radians(),
+        };
+        let target = rot_l.area();
+        let mut no_snap = NoSnap;
+        for h in rot_l.handles(true, 40.0, false) {
+            if h.id == HandleId::Rotate {
+                continue;
+            }
+            let target_pt = Vec2::new(h.pos.x + 0.35, h.pos.y - 0.25);
+            let res = ShapeGeometry::drag_handle(
+                &rot_l,
+                h.id,
+                target_pt,
+                h.pos,
+                true,
+                target,
+                &mut no_snap,
+            );
+            assert!(res.geometry.is_valid(), "Rotated L handle {:?} produced invalid geometry", h.id);
+            assert!(
+                res.drift.is_none() && (res.geometry.area() - target).abs() < AREA_EPS,
+                "Rotated L handle {:?} lost locked area: got {} vs {}",
+                h.id,
+                res.geometry.area(),
+                target
+            );
+        }
+    }
+
+    #[test]
+    fn triangle_initial_placement_responds_intuitively_to_all_four_drag_directions() {
+        // 1. Standard top-left -> bottom-right drag produces upright `◣` (flat bottom at y=3, 90° at (0,3))!
+        let dr = ShapeGeometry::draft_from_drag(
+            ShapeKind::Tri,
+            Vec2::new(0.0, 0.0),
+            Vec2::new(4.0, 3.0),
+        );
+        assert!(dr.is_valid_draft());
+        if let ShapeGeometry::Tri { v } = dr {
+            assert_eq!(v, [Vec2::new(0.0, 3.0), Vec2::new(4.0, 3.0), Vec2::new(0.0, 0.0)]);
+        }
+
+        // 2. Top-right -> bottom-left drag produces upright `◢` (flat bottom at y=3, 90° at (4,3))!
+        let dl = ShapeGeometry::draft_from_drag(
+            ShapeKind::Tri,
+            Vec2::new(4.0, 0.0),
+            Vec2::new(0.0, 3.0),
+        );
+        assert!(dl.is_valid_draft());
+        if let ShapeGeometry::Tri { v } = dl {
+            assert_eq!(v, [Vec2::new(4.0, 3.0), Vec2::new(0.0, 3.0), Vec2::new(4.0, 0.0)]);
+        }
+
+        // 3. Bottom-left -> top-right drag produces `◤` (90° at top-left (0,0))!
+        let ur = ShapeGeometry::draft_from_drag(
+            ShapeKind::Tri,
+            Vec2::new(0.0, 3.0),
+            Vec2::new(4.0, 0.0),
+        );
+        assert!(ur.is_valid_draft());
+        if let ShapeGeometry::Tri { v } = ur {
+            assert_eq!(v, [Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(0.0, 3.0)]);
+        }
+
+        // 4. Bottom-right -> top-left drag produces `◥` (90° at top-right (4,0))!
+        let ul = ShapeGeometry::draft_from_drag(
+            ShapeKind::Tri,
+            Vec2::new(4.0, 3.0),
+            Vec2::new(0.0, 0.0),
+        );
+        assert!(ul.is_valid_draft());
+        if let ShapeGeometry::Tri { v } = ul {
+            assert_eq!(v, [Vec2::new(4.0, 0.0), Vec2::new(0.0, 0.0), Vec2::new(4.0, 3.0)]);
+        }
+    }
+
+    #[test]
+    fn corner_handle_glides_smoothly_along_free_wall_when_other_wall_is_locked_glued() {
+        use crate::geometry::walls_collinearity_error;
+        use crate::model::WallRef;
+
+        // Reproduce the exact screenshot:
+        // Room 28 (L-room, unlocked) double-glued on InnerV + InnerH to Room 29 (area-locked Rect).
+        let mut proj = Project::new_empty("DoubleGluedLCornerSlide");
+        let r28 = Footprint::new(
+            "Room 28",
+            ShapeGeometry::L {
+                x: 0.0,
+                y: 0.0,
+                w: 6.0,
+                h: 6.5,
+                leg_w: 1.5,
+                leg_h: 1.5,
+                rotation: 0.0,
+            },
+        );
+        // Inner vertical wall: x = 1.5, Inner horizontal wall: y = 5.0
+        let r29 = Footprint::new(
+            "Room 29",
+            ShapeGeometry::Rect {
+                x: 1.5,
+                y: 2.8,
+                w: 3.75,
+                h: 2.2,
+                rotation: 0.0,
+            },
+        );
+
+        let id28 = r28.id.clone();
+        let id29 = r29.id.clone();
+        let pr28 = Presence::new(&id28, PresenceRole::Occupied);
+        let pr28_id = pr28.id.clone();
+        proj.floors[0]
+            .rooms
+            .extend([pr28, Presence::new(&id29, PresenceRole::Occupied)]);
+        proj.footprints.extend([r28, r29]);
+
+        let settings = AppSettings {
+            snap: true,
+            grid: true,
+            grid_step_m: 0.5,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 140.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // Double-glue Room 28 <-> Room 29 and area-lock Room 29!
+        ed.glue_walls(
+            WallRef {
+                fp_id: id28.clone(),
+                edge_index: 1,
+            },
+            WallRef {
+                fp_id: id29.clone(),
+                edge_index: 3,
+            },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef {
+                fp_id: id28.clone(),
+                edge_index: 2,
+            },
+            WallRef {
+                fp_id: id29.clone(),
+                edge_index: 2,
+            },
+        )
+        .unwrap();
+        ed.toggle_area_lock(&id29, true);
+        let orig29 = ed.project.footprint(&id29).unwrap().geometry.clone();
+
+        ed.select_presence(&pr28_id, false);
+
+        // 1. Grab Room 28's `LTopRight` corner (1.5, 0.0) and drag UP-RIGHT to (3.5, -1.5)
+        //    (2.0 m to the right of the frozen vertical wall!).
+        //    MUST slide North smoothly to y = -1.5 with ZERO warning and keep InnerV glued at x = 1.5!
+        let h_tr = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::LTopRight)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_tr.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(3.5, -1.5));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "LTopRight parallel slide upward-right must NOT warn, got {:?}",
+            ed.glue_drag_warning
+        );
+        // Wiggling further right while keeping Y = -1.5 must STILL not flicker a warning!
+        let (tx2, ty2) = ed.viewport().w2s(Vec2::new(4.1, -1.5));
+        ed.pointer_move(f64::from(tx2), f64::from(ty2), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        ed.pointer_up();
+        if let ShapeGeometry::L {
+            x, y, h, leg_w, leg_h, ..
+        } = ed.project.footprint(&id28).unwrap().geometry
+        {
+            assert!((y - (-1.5)).abs() < 1e-6, "Expected North wall slid to y=-1.5, got {y}");
+            assert!((x + leg_w - 1.5).abs() < 1e-6, "InnerV must stay strictly glued at x=1.5");
+            assert!((y + h - leg_h - 5.0).abs() < 1e-6, "InnerH must stay strictly glued at y=5.0");
+        }
+        assert_eq!(ed.project.footprint(&id29).unwrap().geometry, orig29);
+
+        // 2. Grab Room 28's `NE` corner (6.0, 5.0) and drag RIGHT-UP to (8.0, 3.0)
+        //    (2.0 m above the frozen horizontal wall!).
+        //    MUST slide East smoothly to x = 8.0 with ZERO warning and keep InnerH glued at y = 5.0!
+        let h_ne = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::NE)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_ne.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(8.0, 3.0));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "NE parallel slide right-up must NOT warn, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+        if let ShapeGeometry::L { x, w, y, h, leg_h, .. } =
+            ed.project.footprint(&id28).unwrap().geometry
+        {
+            assert!((x + w - 8.0).abs() < 1e-6, "Expected East wall slid to x=8.0, got {}", x + w);
+            assert!((y + h - leg_h - 5.0).abs() < 1e-6, "InnerH must stay strictly glued at y=5.0");
+        }
+
+        // 3. Pushing `LTopRight` PURELY horizontally right (no vertical movement!) MUST still show warning!
+        let h_tr2 = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::LTopRight)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_tr2.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(h_tr2.pos.x + 2.0, h_tr2.pos.y));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Locked area") && w.contains("Room 29")),
+            "Pure push into locked glued wall must warn, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+
+        // 4. Dragging `InnerNotch` (BOTH incident walls blocked by locked Room 29!) MUST warn!
+        let h_in = ed
+            .active_handles()
+            .into_iter()
+            .find(|h| h.id == HandleId::InnerNotch)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_in.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(h_in.pos.x + 1.5, h_in.pos.y - 1.5));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        assert!(
+            ed.glue_drag_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Locked area") && w.contains("Room 29")),
+            "InnerNotch with both walls blocked must warn, got {:?}",
+            ed.glue_drag_warning
+        );
+        ed.pointer_up();
+
+        // Verify ALL glues stayed 100% collinear!
+        for g in &ed.project.glues {
+            let ea = ed.project.footprint(&g.a.fp_id).unwrap().geometry.wall_edge(g.a.edge_index).unwrap();
+            let eb = ed.project.footprint(&g.b.fp_id).unwrap().geometry.wall_edge(g.b.edge_index).unwrap();
+            let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+            assert!(cross < 1e-6 && dist < 1e-6);
+        }
+    }
+
+    #[test]
+    fn copy_paste_rooms_and_annotations_revit_outline_and_snapping() {
+        use crate::editor::ClipboardContent;
+        use crate::model::{Annotation, AnnotationKind, ArrowEnd, LeaderTextAttachment, WallRef};
+
+        let mut proj = Project::new_empty("CopyPasteTest");
+        let fp_a = Footprint::new(
+            "Room A",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        let fp_b = Footprint::new(
+            "Room B",
+            ShapeGeometry::Rect {
+                x: 4.0,
+                y: 0.0,
+                w: 3.0,
+                h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        // Target anchor room whose top-left corner sits at (10.0, 8.0)
+        let fp_c = Footprint::new(
+            "Target",
+            ShapeGeometry::Rect {
+                x: 10.0,
+                y: 8.0,
+                w: 5.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let id_a = fp_a.id.clone();
+        let id_b = fp_b.id.clone();
+        let id_c = fp_c.id.clone();
+        let pr_a = Presence::new(&id_a, PresenceRole::Occupied);
+        let pr_b = Presence::new(&id_b, PresenceRole::Occupied);
+        let pr_c = Presence::new(&id_c, PresenceRole::Occupied);
+        let pr_a_id = pr_a.id.clone();
+        let pr_b_id = pr_b.id.clone();
+        proj.floors[0].rooms.extend([pr_a, pr_b, pr_c]);
+        proj.footprints.extend([fp_a, fp_b, fp_c]);
+
+        let settings = AppSettings {
+            snap: true,
+            grid: true,
+            grid_step_m: 0.5,
+            show_annotations: true,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.set_canvas_size(1200.0, 900.0);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 120.0;
+        ed.viewport_mut().zoom = 35.0;
+
+        // Glue Room A East (edge 1) <-> Room B West (edge 3)
+        ed.glue_walls(
+            WallRef {
+                fp_id: id_a.clone(),
+                edge_index: 1,
+            },
+            WallRef {
+                fp_id: id_b.clone(),
+                edge_index: 3,
+            },
+        )
+        .unwrap();
+
+        // 1. Copy multi-selection (Room A + Room B) -> bbox is (0,0)-(7,3), bottom-left = (0,3)
+        ed.select_presence(&pr_a_id, false);
+        ed.select_presence(&pr_b_id, true);
+        let copy_toast = ed.copy_selection();
+        assert!(copy_toast.is_some());
+        match ed.clipboard.as_ref().unwrap() {
+            ClipboardContent::Rooms {
+                items,
+                internal_glues,
+                bbox,
+            } => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(internal_glues.len(), 1);
+                assert!((bbox.x - 0.0).abs() < 1e-6);
+                assert!((bbox.max_y() - 3.0).abs() < 1e-6);
+            }
+            _ => panic!("Expected Rooms in clipboard"),
+        }
+
+        // 2. Begin paste & move cursor near Target corner (10.0, 8.0) -> ONLY bottom-left anchor snaps!
+        assert!(ed.begin_paste(&settings).is_none());
+        assert!(ed.paste_preview.is_some());
+        let (sx, sy) = ed.viewport().w2s(Vec2::new(10.06, 7.95));
+        ed.pointer_move(f64::from(sx), f64::from(sy), &settings);
+        let anchor = ed.paste_preview.as_ref().unwrap().anchor;
+        assert!(
+            anchor.dist(Vec2::new(10.0, 8.0)) < 1e-6,
+            "Paste bottom-left anchor must snap onto (10, 8), got {anchor:?}"
+        );
+
+        // Left-click commits paste!
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        assert!(ed.paste_preview.is_none());
+        assert_eq!(ed.project.footprints.len(), 5);
+        assert_eq!(ed.selection.len(), 2);
+        // Internal glue between pasted Room A & Room B MUST be preserved (total glues = 2)
+        assert_eq!(ed.project.glues.len(), 2);
+
+        // Verify combined bottom-left of pasted rooms sits cleanly at (10.0, 8.0)
+        let pasted_fps = ed.selected_footprint_ids();
+        let mut min_x = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for pid in &pasted_fps {
+            let b = ed.project.footprint(pid).unwrap().geometry.bbox();
+            min_x = min_x.min(b.x);
+            max_y = max_y.max(b.max_y());
+        }
+        assert!((min_x - 10.0).abs() < 1e-6 && (max_y - 8.0).abs() < 1e-6);
+
+        // Single undo reverts the pasted pair + recreated glue cleanly!
+        assert!(ed.undo().is_some());
+        assert_eq!(ed.project.footprints.len(), 3);
+        assert_eq!(ed.project.glues.len(), 1);
+
+        // Cancel paste via Esc leaves project unchanged
+        ed.begin_paste(&settings);
+        assert!(ed.cancel_paste());
+        assert!(ed.paste_preview.is_none());
+        assert_eq!(ed.project.footprints.len(), 3);
+
+        // 3. Cross-floor paste onto a new empty floor
+        ed.add_floor();
+        assert_eq!(ed.active_floor().unwrap().rooms.len(), 0);
+        ed.begin_paste(&settings);
+        let (fx, fy) = ed.viewport().w2s(Vec2::new(2.0, 5.0));
+        ed.pointer_move(f64::from(fx), f64::from(fy), &settings);
+        ed.pointer_down(f64::from(fx), f64::from(fy), false, false, &settings);
+        assert_eq!(ed.active_floor().unwrap().rooms.len(), 2);
+
+        // 4. Annotations: excluded from marquee box-select AND pasted with ZERO snapping!
+        let fl_id = ed.project.floors[0].id.clone();
+        ed.switch_floor(&fl_id);
+        let ann_line = Annotation::new(
+            "#DC2626",
+            2.0,
+            AnnotationKind::Line {
+                start: Vec2::new(1.0, 10.0),
+                end: Vec2::new(3.0, 12.0),
+                start_arrow: ArrowEnd::None,
+                end_arrow: ArrowEnd::FilledArrow,
+                dashed: false,
+            },
+        );
+        let ann_text = Annotation::new(
+            "#DC2626",
+            2.0,
+            AnnotationKind::Text {
+                pos: Vec2::new(2.0, 11.0),
+                content: "Note A".into(),
+                font_size: 14.0,
+                bold: false,
+                has_leader: true,
+                leader_tip: Some(Vec2::new(1.0, 11.5)),
+                leader_arrow: ArrowEnd::FilledArrow,
+                leader_attach: None,
+                leader_gap: 8.0,
+                leader_text_attach: LeaderTextAttachment::Middle,
+            },
+        );
+        let line_id = ann_line.id.clone();
+        let text_id = ann_text.id.clone();
+        ed.project.floors[0].annotations.extend([ann_line, ann_text]);
+
+        // Box-select over (0, 9) -> (5, 13): MUST NOT select annotations!
+        ed.clear_selection();
+        let (m0x, m0y) = ed.viewport().w2s(Vec2::new(0.0, 9.0));
+        let (m1x, m1y) = ed.viewport().w2s(Vec2::new(5.0, 13.0));
+        ed.pointer_down(f64::from(m0x), f64::from(m0y), false, false, &settings);
+        ed.pointer_move(f64::from(m1x), f64::from(m1y), &settings);
+        ed.pointer_up();
+        assert!(
+            ed.selected_annotations.is_empty(),
+            "Box-select must keep annotations out of selection"
+        );
+
+        // Select both annotations -> copy -> paste right beside Target corner (10.0, 8.0) at off-grid (10.07, 7.94)
+        ed.select_annotation(&line_id);
+        ed.selected_annotations.push(text_id.clone());
+        assert_eq!(ed.selected_annotations.len(), 2);
+        ed.copy_selection();
+        assert!(matches!(
+            ed.clipboard,
+            Some(ClipboardContent::Annotations { .. })
+        ));
+        ed.begin_paste(&settings);
+        let off_grid = Vec2::new(10.07, 7.94);
+        let (px, py) = ed.viewport().w2s(off_grid);
+        ed.pointer_move(f64::from(px), f64::from(py), &settings);
+        let annot_anchor = ed.paste_preview.as_ref().unwrap().anchor;
+        assert!(
+            annot_anchor.dist(off_grid) < 1e-4,
+            "Pasting annotations must NEVER snap: expected {off_grid:?}, got {annot_anchor:?}"
+        );
+        assert!(ed.active_snaps.is_empty());
+
+        ed.pointer_down(f64::from(px), f64::from(py), false, false, &settings);
+        assert_eq!(ed.project.floors[0].annotations.len(), 4);
+        assert_eq!(ed.selected_annotations.len(), 2);
+    }
+
+    #[test]
+    fn draggable_room_label_clamped_inside_room_reset_and_exports() {
+        use crate::export::{render_pdf, render_svg, ExportOptions};
+
+        let mut proj = Project::new_empty("LabelDragTest");
+        // L-room with concave notch at top-right: x=0..6, y=0..6, leg_w=2, leg_h=2
+        // Empty notch is x in (2..6), y in (0..4).
+        let l_fp = Footprint::new(
+            "Living",
+            ShapeGeometry::L {
+                x: 0.0,
+                y: 0.0,
+                w: 6.0,
+                h: 6.0,
+                leg_w: 2.0,
+                leg_h: 2.0,
+                rotation: 0.0,
+            },
+        );
+        let r_fp = Footprint::new(
+            "Studio",
+            ShapeGeometry::Rect {
+                x: 10.0,
+                y: 0.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 30.0_f64.to_radians(),
+            },
+        );
+        let c_fp = Footprint::new(
+            "Nook",
+            ShapeGeometry::Circle {
+                cx: 20.0,
+                cy: 2.0,
+                r: 2.0,
+            },
+        );
+        let l_id = l_fp.id.clone();
+        let r_id = r_fp.id.clone();
+        let c_id = c_fp.id.clone();
+        let pr_l = Presence::new(&l_id, PresenceRole::Occupied);
+        let pr_r = Presence::new(&r_id, PresenceRole::Occupied);
+        let pr_c = Presence::new(&c_id, PresenceRole::Occupied);
+        let pr_l_id = pr_l.id.clone();
+        let pr_r_id = pr_r.id.clone();
+        proj.floors[0].rooms.extend([pr_l, pr_r, pr_c]);
+        proj.footprints.extend([l_fp, r_fp, c_fp]);
+
+        // Verify clamp_point_inside directly on Circle & L-room notch
+        let c_clamped = proj
+            .footprint(&c_id)
+            .unwrap()
+            .geometry
+            .clamp_point_inside(Vec2::new(26.0, 2.0));
+        assert!(
+            c_clamped.dist(Vec2::new(20.0, 2.0)) <= 2.0,
+            "Circle label must clamp inside radius, got {c_clamped:?}"
+        );
+        let notch_clamped = proj
+            .footprint(&l_id)
+            .unwrap()
+            .geometry
+            .clamp_point_inside(Vec2::new(4.5, 1.5));
+        assert!(
+            proj.footprint(&l_id)
+                .unwrap()
+                .geometry
+                .hit_test(notch_clamped, 1e-4),
+            "Point pulled into L-room notch must clamp strictly inside L-room, got {notch_clamped:?}"
+        );
+
+        let settings = AppSettings::default();
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 120.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // Drag L-room label handle far outside toward the notch & outer right!
+        ed.select_presence(&pr_l_id, false);
+        let h_lbl = ed
+            .active_handles_scaled(&settings)
+            .into_iter()
+            .find(|h| h.id == HandleId::RoomLabel)
+            .expect("Selected room with visible label must expose RoomLabel handle");
+        let (sx, sy) = ed.viewport().w2s(h_lbl.pos);
+        // Drag +3.5m right, -2.0m up (way into empty notch / outside)
+        let (tx, ty) = ed
+            .viewport()
+            .w2s(Vec2::new(h_lbl.pos.x + 3.5, h_lbl.pos.y - 2.0));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        ed.pointer_up();
+
+        let l_after = ed.project.footprint(&l_id).unwrap();
+        assert!(l_after.label_offset.is_some());
+        let custom_anchor = l_after.label_anchor();
+        assert!(
+            l_after.geometry.hit_test(custom_anchor, 1e-4),
+            "Dragged label anchor {custom_anchor:?} must remain strictly inside L-room"
+        );
+        assert!(
+            custom_anchor.dist(l_after.geometry.center()) > 0.2,
+            "Dragged label should have moved from auto center"
+        );
+
+        // Drag rotated Rect's label slightly inside, then move the Rect -> label follows room!
+        ed.select_presence(&pr_r_id, false);
+        let orig_r_anchor = ed.project.footprint(&r_id).unwrap().label_anchor();
+        let h_r = ed
+            .active_handles_scaled(&settings)
+            .into_iter()
+            .find(|h| h.id == HandleId::RoomLabel)
+            .unwrap();
+        let (sx, sy) = ed.viewport().w2s(h_r.pos);
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(h_r.pos.x + 0.6, h_r.pos.y + 0.3));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        ed.pointer_up();
+        let dragged_r_anchor = ed.project.footprint(&r_id).unwrap().label_anchor();
+        assert!(dragged_r_anchor.dist(orig_r_anchor) > 0.3);
+        ed.nudge_selection(2.0, 1.5);
+        let moved_r_anchor = ed.project.footprint(&r_id).unwrap().label_anchor();
+        assert!(
+            moved_r_anchor.dist(Vec2::new(dragged_r_anchor.x + 2.0, dragged_r_anchor.y + 1.5))
+                < 1e-4,
+            "Custom room label offset must translate with the room"
+        );
+
+        // Exports render without error and reflect custom label position
+        let fl_id = ed.active_floor_id.clone();
+        let opts = ExportOptions::default();
+        let svg_custom = render_svg(&ed.project, &fl_id, &settings, &opts).unwrap();
+        let pdf_bytes = render_pdf(&ed.project, &fl_id, &settings, &opts).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+        // Reset label position restores automatic center & changes SVG output
+        assert!(ed.reset_room_label_position(&l_id));
+        let l_reset = ed.project.footprint(&l_id).unwrap();
+        assert!(l_reset.label_offset.is_none());
+        assert!(l_reset.label_anchor().dist(l_reset.geometry.center()) < 1e-9);
+        let svg_reset = render_svg(&ed.project, &fl_id, &settings, &opts).unwrap();
+        assert_ne!(
+            svg_custom, svg_reset,
+            "SVG export must reflect moved vs reset room label positions"
+        );
+        // Reset is undoable!
+        assert!(ed.undo().is_some());
+        assert!(ed.project.footprint(&l_id).unwrap().label_offset.is_some());
+    }
+
+    #[test]
+    fn multiline_text_leader_spacing_revit_attachment_and_legacy_compat() {
+        use crate::export::{render_pdf, render_svg, ExportOptions};
+        use crate::geometry::{compute_leader_elbow_box, multiline_text_metrics, text_lines};
+        use crate::model::{
+            Annotation, AnnotationKind, LeaderTextAttachment, DEFAULT_LEADER_GAP_PX,
+        };
+
+        let proj = Project::new_empty("MultilineTextTest");
+        let settings = AppSettings::default();
+        let mut ed = EditorState::open(proj);
+        ed.annot_config.text_has_leader = true;
+        ed.annot_config.text_leader_gap = 6.0;
+        ed.annot_config.text_leader_text_attach = LeaderTextAttachment::Middle;
+
+        // Add multiline text (with trailing newline as emitted by Iced text_editor::Content::text())
+        let id = ed
+            .add_text_annotation(Vec2::new(4.0, 4.0), "Line 1\nSecond wider line\nLine 3\n")
+            .expect("Multiline text should be created");
+        if let AnnotationKind::Text {
+            content,
+            leader_gap,
+            leader_text_attach,
+            ..
+        } = &ed.selected_annotation().unwrap().kind
+        {
+            assert_eq!(content, "Line 1\nSecond wider line\nLine 3");
+            assert_eq!(text_lines(content).len(), 3);
+            assert!((*leader_gap - 6.0).abs() < 1e-6);
+            assert_eq!(*leader_text_attach, LeaderTextAttachment::Middle);
+        } else {
+            panic!("Expected Text annotation");
+        }
+
+        // Update leader spacing & Revit vertical attachment
+        ed.set_selected_annotations_text_leader_gap(24.0);
+        ed.set_selected_annotations_text_leader_attach(LeaderTextAttachment::Top);
+        if let AnnotationKind::Text {
+            leader_gap,
+            leader_text_attach,
+            ..
+        } = &ed.selected_annotation().unwrap().kind
+        {
+            assert!((*leader_gap - 24.0).abs() < 1e-6);
+            assert_eq!(*leader_text_attach, LeaderTextAttachment::Top);
+        }
+
+        // Verify compute_leader_elbow_box spacing & Top < Middle < Bottom attachment Y
+        let tip = (20.0, 160.0);
+        let text_center = (240.0, 160.0);
+        let (hw, hh, _, dy_top) = multiline_text_metrics(
+            "Line 1\nSecond wider line\nLine 3",
+            14.0,
+            0.62,
+            LeaderTextAttachment::Top,
+        );
+        let (_, _, _, dy_mid) = multiline_text_metrics(
+            "Line 1\nSecond wider line\nLine 3",
+            14.0,
+            0.62,
+            LeaderTextAttachment::Middle,
+        );
+        let (_, _, _, dy_bot) = multiline_text_metrics(
+            "Line 1\nSecond wider line\nLine 3",
+            14.0,
+            0.62,
+            LeaderTextAttachment::Bottom,
+        );
+        let (start_top_6, el_top_6, _) =
+            compute_leader_elbow_box(text_center, hw, hh, dy_top, tip, 16.0, 6.0);
+        let (start_top_24, el_top_24, _) =
+            compute_leader_elbow_box(text_center, hw, hh, dy_top, tip, 16.0, 24.0);
+        let (start_mid, _, _) =
+            compute_leader_elbow_box(text_center, hw, hh, dy_mid, tip, 16.0, 6.0);
+        let (start_bot, _, _) =
+            compute_leader_elbow_box(text_center, hw, hh, dy_bot, tip, 16.0, 6.0);
+        assert!(
+            start_top_24.0 < start_top_6.0 - 15.0 && el_top_24.unwrap().0 < el_top_6.unwrap().0 - 15.0,
+            "Larger leader spacing (24px vs 6px) must pull start & elbow further away from text box"
+        );
+        assert!(
+            start_top_6.1 < start_mid.1 && start_mid.1 < start_bot.1,
+            "Revit attachment must align Top ({}) < Middle ({}) < Bottom ({})",
+            start_top_6.1,
+            start_mid.1,
+            start_bot.1
+        );
+
+        // Verify multiline hit-testing hits top & bottom lines of the text box
+        let an = ed.selected_annotation().unwrap();
+        let fl_id = ed.active_floor_id.clone();
+        let zoom = 40.0;
+        assert!(an.hit_test_in_project(&ed.project, &fl_id, Vec2::new(4.0, 3.65), 0.1, zoom, 1.0));
+        assert!(an.hit_test_in_project(&ed.project, &fl_id, Vec2::new(4.0, 4.35), 0.1, zoom, 1.0));
+
+        // Verify SVG & PDF exports contain all 3 lines and render cleanly
+        let opts = ExportOptions::default();
+        let svg = render_svg(&ed.project, &fl_id, &settings, &opts).unwrap();
+        assert!(svg.contains("Line 1") && svg.contains("Second wider line") && svg.contains("Line 3"));
+        let pdf = render_pdf(&ed.project, &fl_id, &settings, &opts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+
+        // Verify update_annotation_text keeps newlines and trims trailing newline
+        ed.update_annotation_text(&id, "Alpha\nBeta\n");
+        if let AnnotationKind::Text { content, .. } = &ed.selected_annotation().unwrap().kind {
+            assert_eq!(content, "Alpha\nBeta");
+        }
+
+        // Verify legacy JSON without leader_gap, leader_text_attach, or Footprint.label_offset deserializes cleanly!
+        let legacy_annot_json = r##"{
+            "id": "ann_old",
+            "kind": {
+                "type": "text",
+                "pos": { "x": 1.0, "y": 2.0 },
+                "content": "Legacy",
+                "font_size": 14.0,
+                "bold": false
+            },
+            "color": "#DC2626",
+            "stroke_width": 2.0
+        }"##;
+        let parsed_ann: Annotation = serde_json::from_str(legacy_annot_json).unwrap();
+        match parsed_ann.kind {
+            AnnotationKind::Text {
+                leader_gap,
+                leader_text_attach,
+                ..
+            } => {
+                assert!((leader_gap - DEFAULT_LEADER_GAP_PX).abs() < 1e-6);
+                assert_eq!(leader_text_attach, LeaderTextAttachment::Middle);
+            }
+            _ => panic!("Expected Text"),
+        }
+
+        let legacy_fp_json = r##"{
+            "id": "fp_old",
+            "label": "Old Room",
+            "geometry": { "type": "rect", "x": 0.0, "y": 0.0, "w": 4.0, "h": 3.0 },
+            "category_id": null,
+            "fill": null,
+            "area_lock": false,
+            "area_target": null,
+            "show_label": true,
+            "show_dims": true
+        }"##;
+        let parsed_fp: Footprint = serde_json::from_str(legacy_fp_json).unwrap();
+        assert!(parsed_fp.label_offset.is_none());
+        assert!(parsed_fp.show_area);
+    }
+
+    #[test]
+    fn collapse_history_since_batches_inspector_apply_into_single_undo() {
+        let mut proj = Project::new_empty("BatchApplyTest");
+        let fp = Footprint::new(
+            "Kitchen",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        let fp_id = fp.id.clone();
+        proj.floors[0]
+            .rooms
+            .push(Presence::new(&fp_id, PresenceRole::Occupied));
+        proj.footprints.push(fp);
+
+        let mut ed = EditorState::open(proj);
+        let before = ed.project.clone();
+        let before_fl = ed.active_floor_id.clone();
+        let prev_undo = ed.history.undo_len();
+
+        // Simulate staged Properties panel Apply committing 4 edits in one batch:
+        ed.rename_footprint(&fp_id, "Dining");
+        ed.apply_geometry_numeric(&fp_id, GeometryNumericEdit::RectW(5.5))
+            .unwrap();
+        ed.apply_geometry_numeric(&fp_id, GeometryNumericEdit::RectH(4.2))
+            .unwrap();
+        ed.set_footprint_annotations(&fp_id, Some(true), Some(false), Some(true));
+        ed.collapse_history_since(before, before_fl, prev_undo);
+
+        assert_eq!(ed.history.undo_len(), prev_undo + 1);
+        let mutated = ed.project.footprint(&fp_id).unwrap();
+        assert_eq!(mutated.label, "Dining");
+        assert!(!mutated.show_dims);
+
+        // One single Undo must restore ALL 4 properties atomically!
+        assert!(ed.undo().is_some());
+        let restored = ed.project.footprint(&fp_id).unwrap();
+        assert_eq!(restored.label, "Kitchen");
+        assert!(restored.show_dims);
+        if let ShapeGeometry::Rect { w, h, .. } = restored.geometry {
+            assert!((w - 4.0).abs() < 1e-6 && (h - 3.0).abs() < 1e-6);
         }
     }
 }

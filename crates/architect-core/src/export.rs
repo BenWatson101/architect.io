@@ -5,7 +5,10 @@
 //! (SVG/PNG at a unified true scale), and batch per-floor file export to a folder.
 
 use crate::color::hex_to_rgb;
-use crate::geometry::{compute_leader_elbow, symbol_primitives, SymbolPrimitive, AREA_EPS};
+use crate::geometry::{
+    compute_leader_elbow_box, multiline_text_metrics, symbol_primitives, text_lines,
+    SymbolPrimitive, AREA_EPS,
+};
 use crate::model::{
     Annotation, AnnotationKind, AppSettings, ArrowEnd, BBox, Floor, Footprint, PresenceRole,
     Project, ShapeGeometry, Vec2,
@@ -1910,7 +1913,7 @@ fn write_svg_floor_viewport(
         for pr in &below.rooms {
             if let Some(fp) = project.footprint(&pr.fp_id) {
                 write_svg_shape(out, &fp.geometry, vp, "none", "#1B2530", 1.1, Some("4,4"));
-                let (cx, cy) = vp.w2s(fp.geometry.center());
+                let (cx, cy) = vp.w2s(fp.label_anchor());
                 let _ = writeln!(
                     out,
                     r##"      <text x="{cx:.2}" y="{cy:.2}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI, Arial, sans-serif" font-size="{trace_sz:.1}" fill="#1B2530">{}</text>"##,
@@ -1948,7 +1951,7 @@ fn write_svg_floor_viewport(
         let show_label = settings.show_labels && fp.show_label;
         let show_dims = settings.show_dims && fp.show_dims && pr.role == PresenceRole::Occupied;
         let show_area = settings.show_area && fp.show_area && pr.role == PresenceRole::Occupied;
-        let (cx, cy) = vp.w2s(fp.geometry.center());
+        let (cx, cy) = vp.w2s(fp.label_anchor());
 
         if pr.role == PresenceRole::OpenToBelow {
             if show_label {
@@ -2145,17 +2148,27 @@ fn write_svg_annotation(
             bold,
             has_leader,
             leader_arrow,
+            leader_gap,
+            leader_text_attach,
             ..
         } => {
             let (sx, sy) = vp.w2s(*pos);
             let eff_fs = (*font_size * text_scale).clamp(5.0, 144.0);
+            let (text_hw, text_hh, line_h, attach_dy) =
+                multiline_text_metrics(content, eff_fs, 0.58, *leader_text_attach);
             if *has_leader
                 && let Some(tip_w) = an.resolved_leader_tip(project, floor_id)
             {
                 let tip_s = vp.w2s(tip_w);
-                let text_hw = (content.chars().count().max(2) as f64 * eff_fs * 0.58) * 0.5;
-                let (p0, elbow, p_tip) =
-                    compute_leader_elbow((sx, sy), text_hw, tip_s, 14.0, 6.0);
+                let (p0, elbow, p_tip) = compute_leader_elbow_box(
+                    (sx, sy),
+                    text_hw,
+                    text_hh,
+                    attach_dy,
+                    tip_s,
+                    14.0,
+                    leader_gap.clamp(0.0, 200.0),
+                );
                 let leader_sw = (sw * 0.85).clamp(1.2, 4.0);
                 if let Some(el) = elbow {
                     let _ = writeln!(
@@ -2174,11 +2187,19 @@ fn write_svg_annotation(
                 }
             }
             let weight = if *bold { "700" } else { "500" };
-            let _ = writeln!(
-                out,
-                r#"      <text x="{sx:.2}" y="{sy:.2}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI, Arial, sans-serif" font-size="{eff_fs:.1}" font-weight="{weight}" fill="{col}">{}</text>"#,
-                xml_escape(content)
-            );
+            let lines = text_lines(content);
+            let start_y = sy - text_hh + line_h * 0.5;
+            for (idx, line) in lines.into_iter().enumerate() {
+                if line.is_empty() {
+                    continue;
+                }
+                let ly = start_y + idx as f64 * line_h;
+                let _ = writeln!(
+                    out,
+                    r#"      <text x="{sx:.2}" y="{ly:.2}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI, Arial, sans-serif" font-size="{eff_fs:.1}" font-weight="{weight}" fill="{col}">{}</text>"#,
+                    xml_escape(line)
+                );
+            }
         }
         AnnotationKind::Scribble { pts, highlighter } => {
             if pts.len() < 2 {
@@ -2608,7 +2629,7 @@ fn build_pdf_page_stream(
         for pr in &below.rooms {
             if let Some(fp) = project.footprint(&pr.fp_id) {
                 write_pdf_shape(&mut buf, &fp.geometry, &vp, page_h, false, true);
-                let (cx, cy) = vp.w2s(fp.geometry.center());
+                let (cx, cy) = vp.w2s(fp.label_anchor());
                 write_pdf_text_centered(
                     &mut buf,
                     "F1",
@@ -2658,7 +2679,7 @@ fn build_pdf_page_stream(
         let show_label = settings.show_labels && fp.show_label;
         let show_dims = settings.show_dims && fp.show_dims && pr.role == PresenceRole::Occupied;
         let show_area = settings.show_area && fp.show_area && pr.role == PresenceRole::Occupied;
-        let (cx, cy) = vp.w2s(fp.geometry.center());
+        let (cx, cy) = vp.w2s(fp.label_anchor());
 
         if pr.role == PresenceRole::OpenToBelow {
             if show_label {
@@ -2986,18 +3007,34 @@ fn write_pdf_annotation(
             bold,
             has_leader,
             leader_arrow,
+            leader_gap,
+            leader_text_attach,
             ..
         } => {
             let (sx, sy) = vp.w2s(*pos);
             let sz = (*font_size * 0.72 * text_scale).clamp(4.0, 96.0);
             let font = if *bold { "F2" } else { "F1" };
+            let lines = text_lines(content);
+            let (_, text_hh, line_h, attach_dy) =
+                multiline_text_metrics(content, sz, 0.56, *leader_text_attach);
+            let max_line_w = lines
+                .iter()
+                .map(|l| estimate_text_width(l, font, sz))
+                .fold(sz, f64::max);
+            let text_hw = max_line_w * 0.5;
             if *has_leader
                 && let Some(tip_w) = an.resolved_leader_tip(project, floor_id)
             {
                 let tip_s = vp.w2s(tip_w);
-                let text_hw = estimate_text_width(content, font, sz) * 0.5;
-                let (p0, elbow, p_tip) =
-                    compute_leader_elbow((sx, sy), text_hw, tip_s, 10.0, 4.5);
+                let (p0, elbow, p_tip) = compute_leader_elbow_box(
+                    (sx, sy),
+                    text_hw,
+                    text_hh,
+                    attach_dy,
+                    tip_s,
+                    10.0,
+                    leader_gap.clamp(0.0, 200.0) * 0.72,
+                );
                 let leader_sw = (sw * 0.85).clamp(0.75, 2.8);
                 buf.extend_from_slice(format!("{leader_sw:.2} w\n").as_bytes());
                 if let Some(el) = elbow {
@@ -3028,7 +3065,14 @@ fn write_pdf_annotation(
                     write_pdf_arrow_end(buf, p_tip, p0, page_h, *leader_arrow, leader_sw);
                 }
             }
-            write_pdf_text_centered(buf, font, sz, sx, py(sy) - sz * 0.32, content);
+            let start_y = sy - text_hh + line_h * 0.5;
+            for (idx, line) in lines.into_iter().enumerate() {
+                if line.is_empty() {
+                    continue;
+                }
+                let ly = start_y + idx as f64 * line_h;
+                write_pdf_text_centered(buf, font, sz, sx, py(ly) - sz * 0.32, line);
+            }
         }
         AnnotationKind::Scribble { pts, highlighter } => {
             if pts.len() >= 2 {

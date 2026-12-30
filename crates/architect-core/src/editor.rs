@@ -6,18 +6,21 @@
 
 use crate::color::{normalize_hex, MAX_PALETTE, MAX_RECENTS};
 use crate::geometry::{
-    closest_point_on_segment, normalize_angle_rad, polygon_area, polygon_is_simple,
-    polyline_segment_intersects_existing, project_point_to_segment, rotate_pt, snap_angle_45,
-    Handle, HandleId, NoSnap, AREA_EPS, MIN_DIM, MIN_POLY_AREA,
+    closest_point_on_segment, move_wall_to_plane, multiline_text_metrics, normalize_angle_rad,
+    point_in_rect, polygon_area, polygon_is_simple, polyline_segment_intersects_existing,
+    project_point_to_segment, rotate_pt, segment_intersects_rect, shared_collinear_overlap,
+    snap_angle_45, walls_collinearity_error, Handle, HandleDir, HandleId, NoSnap, AREA_EPS,
+    MIN_DIM, MIN_POLY_AREA,
 };
 use crate::history::HistoryStack;
 use crate::model::{
-    now_ms, Annotation, AnnotationKind, AppSettings, ArrowEnd, BBox, Category, Floor, Footprint,
-    LeaderAnchorMode, LeaderAttachment, Presence, PresenceRole, Project, ShapeGeometry, ShapeKind,
-    SymbolKind, Vec2,
+    new_id, now_ms, Annotation, AnnotationKind, AppSettings, ArrowEnd, BBox, Category, Floor,
+    Footprint, LeaderAnchorMode, LeaderAttachment, LeaderTextAttachment, Presence, PresenceRole,
+    Project, ShapeGeometry, ShapeKind, SymbolKind, Vec2, WallGlue, WallRef, DEFAULT_LEADER_GAP_PX,
 };
 use crate::snap::{SnapContext, SnapHit, SnapKind};
-use std::collections::{HashMap, HashSet};
+use crate::units::format_area_compact;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Pixels per meter at 100% zoom.
 pub const BASE_PX_PER_M: f64 = 40.0;
@@ -35,6 +38,7 @@ pub enum Tool {
     Tri,
     L,
     FreeDraw,
+    Glue,
     AnnotLine,
     AnnotText,
     AnnotScribble,
@@ -72,6 +76,7 @@ impl Tool {
             Tool::Tri => "Triangle",
             Tool::L => "L-Room",
             Tool::FreeDraw => "Free-Draw",
+            Tool::Glue => "Glue",
             Tool::AnnotLine => "Line / Arrow",
             Tool::AnnotText => "Text Note",
             Tool::AnnotScribble => "Scribble",
@@ -95,6 +100,8 @@ pub struct AnnotationToolConfig {
     pub text_bold: bool,
     pub text_has_leader: bool,
     pub text_leader_arrow: ArrowEnd,
+    pub text_leader_gap: f64,
+    pub text_leader_text_attach: LeaderTextAttachment,
     pub symbol: SymbolKind,
     pub symbol_filled: bool,
 }
@@ -113,10 +120,57 @@ impl Default for AnnotationToolConfig {
             text_bold: false,
             text_has_leader: false,
             text_leader_arrow: ArrowEnd::FilledArrow,
+            text_leader_gap: DEFAULT_LEADER_GAP_PX,
+            text_leader_text_attach: LeaderTextAttachment::Middle,
             symbol: SymbolKind::BreakArrow,
             symbol_filled: false,
         }
     }
+}
+
+/// Snapshot stored on the in-app clipboard for Revit-style Ctrl+C / Ctrl+V ghost placement.
+#[derive(Debug, Clone)]
+pub enum ClipboardContent {
+    Rooms {
+        items: Vec<(Footprint, PresenceRole)>,
+        /// Internal wall glues connecting two copied rooms: `(idx_a, edge_a, idx_b, edge_b)`.
+        internal_glues: Vec<(usize, usize, usize, usize)>,
+        /// Combined world bounding box of all copied rooms at copy time.
+        bbox: BBox,
+    },
+    Annotations {
+        items: Vec<Annotation>,
+        /// Combined world bounding box of all copied annotations at copy time.
+        bbox: BBox,
+    },
+}
+
+impl ClipboardContent {
+    pub fn bbox(&self) -> BBox {
+        match self {
+            ClipboardContent::Rooms { bbox, .. } | ClipboardContent::Annotations { bbox, .. } => {
+                *bbox
+            }
+        }
+    }
+
+    pub fn is_rooms(&self) -> bool {
+        matches!(self, ClipboardContent::Rooms { .. })
+    }
+
+    pub fn count(&self) -> usize {
+        match self {
+            ClipboardContent::Rooms { items, .. } => items.len(),
+            ClipboardContent::Annotations { items, .. } => items.len(),
+        }
+    }
+}
+
+/// Active ghost-outline placement state after Ctrl+V, following cursor until left-click or Esc.
+/// The bottom-left corner of the clipboard bounding box `(bbox.x, bbox.max_y())` tracks `anchor`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastePreview {
+    pub anchor: Vec2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -250,6 +304,16 @@ impl Viewport {
     }
 }
 
+/// Hover / hit-test result for a glued wall seam or candidate wall pair in Glue / Select tools.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlueSeamHit {
+    pub glue_id: Option<String>,
+    pub wall_a: WallRef,
+    pub wall_b: Option<WallRef>,
+    pub seg_a: Vec2,
+    pub seg_b: Vec2,
+}
+
 #[derive(Debug, Clone)]
 pub enum DragGesture {
     Move {
@@ -267,16 +331,33 @@ pub enum DragGesture {
         pre_snapshot: Project,
         moved: bool,
     },
+    GlueWallDrag {
+        p0: Vec2,
+        primary_wall: WallRef,
+        plane_normal: Vec2,
+        seam_origin: Vec2,
+        seam_half_span: f64,
+        pre_snapshot: Project,
+        moved: bool,
+    },
     Rotate {
         fp_id: String,
         pivot: Vec2,
         base_angle: f64,
         start_pointer_angle: f64,
         g0: ShapeGeometry,
+        orig_geoms: Vec<(String, ShapeGeometry)>,
         pre_snapshot: Project,
         moved: bool,
         live_angle_rad: f64,
         snapped_45: bool,
+    },
+    MoveRoomLabel {
+        fp_id: String,
+        start_anchor: Vec2,
+        p0: Vec2,
+        pre_snapshot: Project,
+        moved: bool,
     },
     Draw {
         kind: ShapeKind,
@@ -342,6 +423,12 @@ pub enum GeometryNumericEdit {
     RotationDeg(f64),
 }
 
+struct ResizeEvalResult {
+    solved: HashMap<String, ShapeGeometry>,
+    snaps: Vec<SnapHit>,
+    drift: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct EditorState {
     pub project: Project,
@@ -357,6 +444,12 @@ pub struct EditorState {
     pub editing_poly_fp_id: Option<String>,
     pub hovered_poly_edge: Option<usize>,
     pub poly_drag_rejected: bool,
+    /// Pending first wall selected during two-click Glue tool interaction.
+    pub pending_glue_wall: Option<WallRef>,
+    /// Currently hovered glued seam (in Select tool) or glueable wall/seam (in Glue tool).
+    pub hovered_glue_seam: Option<GlueSeamHit>,
+    /// Live mouse-following warning shown when an area lock or minimum bound blocks a glued wall drag.
+    pub glue_drag_warning: Option<String>,
     /// Selected / hovered per-floor annotation IDs (first element is anchor; mutually exclusive with room selection).
     pub selected_annotations: Vec<String>,
     pub hovered_annotation_id: Option<String>,
@@ -364,8 +457,15 @@ pub struct EditorState {
     pub annot_config: AnnotationToolConfig,
     /// Pending inline text placement world coordinate (set when user clicks with AnnotText tool).
     pub pending_text_placement: Option<Vec2>,
+    /// In-app clipboard populated by Ctrl+C (rooms or annotations, preserving multi-select layouts).
+    pub clipboard: Option<ClipboardContent>,
+    /// Live Revit-style ghost outline following cursor after Ctrl+V until left-click or Esc.
+    pub paste_preview: Option<PastePreview>,
     pub viewports: HashMap<String, Viewport>,
     pub fitted_floors: HashSet<String>,
+    /// Last observed logical pixel size of the canvas viewport, used to clip snapping strictly
+    /// to features currently visible on screen.
+    pub canvas_size: Option<(f64, f64)>,
     pub trace_below: bool,
     pub gesture: Option<DragGesture>,
     pub active_snaps: Vec<SnapHit>,
@@ -401,13 +501,19 @@ impl EditorState {
             editing_poly_fp_id: None,
             hovered_poly_edge: None,
             poly_drag_rejected: false,
+            pending_glue_wall: None,
+            hovered_glue_seam: None,
+            glue_drag_warning: None,
             selected_annotations: Vec::new(),
             hovered_annotation_id: None,
             hovered_annot_handle: None,
             annot_config: AnnotationToolConfig::default(),
             pending_text_placement: None,
+            clipboard: None,
+            paste_preview: None,
             viewports: HashMap::new(),
             fitted_floors: HashSet::new(),
+            canvas_size: None,
             trace_below: false,
             gesture: None,
             active_snaps: Vec::new(),
@@ -464,13 +570,52 @@ impl EditorState {
         acc
     }
 
+    pub fn set_canvas_size(&mut self, w: f64, h: f64) {
+        if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+            self.canvas_size = Some((w, h));
+        }
+    }
+
+    /// World-space bounding box currently visible on screen, when the canvas pixel size is known.
+    pub fn visible_world_rect(&self) -> Option<BBox> {
+        let (cw, ch) = self.canvas_size?;
+        if cw <= 1.0 || ch <= 1.0 {
+            return None;
+        }
+        let vp = self.viewport();
+        let tl = vp.s2w(0.0, 0.0);
+        let br = vp.s2w(cw, ch);
+        Some(BBox::from_points(tl, br))
+    }
+
+    fn build_snap_ctx(
+        &self,
+        exclude: &[String],
+        snap_on: bool,
+        settings: &AppSettings,
+    ) -> SnapContext {
+        SnapContext::build_with_viewport(
+            &self.project,
+            &self.active_floor_id,
+            exclude,
+            snap_on,
+            settings.grid,
+            settings.grid_step_m,
+            self.viewport().zoom,
+            crate::snap::FREE_DRAW_SHOOT_SNAP_LINES,
+            self.visible_world_rect(),
+        )
+    }
+
     pub fn ensure_floor_fitted(&mut self, canvas_w: f64, canvas_h: f64) {
+        self.set_canvas_size(canvas_w, canvas_h);
         if !self.fitted_floors.contains(&self.active_floor_id) && canvas_w > 40.0 && canvas_h > 40.0 {
             self.fit_view(canvas_w, canvas_h);
         }
     }
 
     pub fn fit_view(&mut self, canvas_w: f64, canvas_h: f64) {
+        self.set_canvas_size(canvas_w, canvas_h);
         let bounds = self.floor_bounds(&self.active_floor_id);
         self.viewport_mut().fit_bounds(bounds, canvas_w, canvas_h);
         self.fitted_floors.insert(self.active_floor_id.clone());
@@ -486,7 +631,9 @@ impl EditorState {
             self.gesture,
             Some(DragGesture::Move { moved: true, .. })
                 | Some(DragGesture::Resize { moved: true, .. })
+                | Some(DragGesture::GlueWallDrag { moved: true, .. })
                 | Some(DragGesture::Rotate { moved: true, .. })
+                | Some(DragGesture::MoveRoomLabel { moved: true, .. })
                 | Some(DragGesture::Draw { .. })
                 | Some(DragGesture::AnnotDrawLine { .. })
                 | Some(DragGesture::AnnotDrawScribble { .. })
@@ -559,6 +706,7 @@ impl EditorState {
                 font_size,
                 has_leader: true,
                 leader_attach,
+                leader_text_attach,
                 ..
             } => {
                 let Some(tip) = an.resolved_leader_tip(&self.project, &self.active_floor_id) else {
@@ -570,9 +718,9 @@ impl EditorState {
                 // reposition the text independently without moving the leader tip in space.
                 if leader_attach.is_none() {
                     let eff_fs = (*font_size * text_scale).clamp(5.0, 144.0);
-                    let text_hw =
-                        ((content.chars().count().max(3) as f64 * eff_fs * 0.62) * 0.5 / z)
-                            .max(0.25);
+                    let (hw_px, _, _, _) =
+                        multiline_text_metrics(content, eff_fs, 0.62, *leader_text_attach);
+                    let text_hw = (hw_px / z).max(0.25);
                     let side = if tip.x >= pos.x { -1.0 } else { 1.0 };
                     let drag_pos = Vec2::new(pos.x + side * (text_hw + 18.0 / z), pos.y);
                     out.push((AnnotHandle::TextMoveOnly, drag_pos));
@@ -628,17 +776,69 @@ impl EditorState {
         })
     }
 
-    /// Single-room resize & rotation handles (multi-resize is explicitly out of scope).
+    /// Single-room resize, rotation, and label-drag handles (default settings scale).
     pub fn active_handles(&self) -> Vec<Handle> {
+        self.active_handles_scaled(&AppSettings::default())
+    }
+
+    /// Single-room resize, rotation, and label-drag handles respecting current text scale & visibility.
+    pub fn active_handles_scaled(&self, settings: &AppSettings) -> Vec<Handle> {
         if self.selection.len() != 1 || self.tool != Tool::Select {
             return Vec::new();
         }
-        let Some(fp) = self.anchor_footprint() else {
+        let Some(pr) = self.anchor_presence() else {
+            return Vec::new();
+        };
+        let Some(fp) = self.project.footprint(&pr.fp_id) else {
             return Vec::new();
         };
         let poly_edit = self.editing_poly_fp_id.as_deref() == Some(fp.id.as_str());
-        fp.geometry
-            .handles(fp.area_lock, self.viewport().zoom, poly_edit)
+        let zoom = self.viewport().zoom.max(1e-3);
+        let mut out = fp.geometry.handles(fp.area_lock, zoom, poly_edit);
+
+        // Append the draggable room-label handle beside the room's label/dims/area block
+        // whenever any room text is visible and we're not editing polygon vertices.
+        if !poly_edit {
+            let show_label = settings.show_labels && fp.show_label;
+            let show_dims = settings.show_dims
+                && fp.show_dims
+                && pr.role == PresenceRole::Occupied
+                && !matches!(fp.geometry, ShapeGeometry::Poly { .. });
+            let show_area =
+                settings.show_area && fp.show_area && pr.role == PresenceRole::Occupied;
+            if show_label || show_dims || show_area {
+                let ts = settings.text_size_scale();
+                let mut max_w_px = 28.0_f64;
+                if show_label {
+                    let lbl_txt = if pr.role == PresenceRole::OpenToBelow {
+                        format!("{} (opening)", fp.label)
+                    } else {
+                        fp.label.clone()
+                    };
+                    let fs = (12.5 * ts).clamp(5.0, 64.0);
+                    max_w_px = max_w_px.max(lbl_txt.chars().count() as f64 * fs * 0.56);
+                }
+                if show_dims {
+                    let dims = fp.geometry.dims_readout_compact(settings.unit);
+                    let fs = (10.5 * ts).clamp(4.5, 56.0);
+                    max_w_px = max_w_px.max(dims.chars().count() as f64 * fs * 0.62);
+                }
+                if show_area {
+                    let area = format_area_compact(fp.geometry.area(), settings.unit);
+                    let fs = (10.8 * ts).clamp(4.5, 56.0);
+                    max_w_px = max_w_px.max(area.chars().count() as f64 * fs * 0.62);
+                }
+                let anchor = fp.label_anchor();
+                let handle_pos = Vec2::new(anchor.x + (max_w_px * 0.5 + 16.0) / zoom, anchor.y);
+                out.push(Handle {
+                    id: HandleId::RoomLabel,
+                    pos: handle_pos,
+                    dir: HandleDir::Move,
+                    rejected: false,
+                });
+            }
+        }
+        out
     }
 
     pub fn is_editing_poly(&self, fp_id: &str) -> bool {
@@ -751,6 +951,21 @@ impl EditorState {
         if let Some(m) = self.project.footprint_mut(fp_id) {
             m.geometry = ShapeGeometry::Poly { pts: next_pts };
         }
+        // Keep wall glues consistent with the newly split polygon edge indices.
+        self.project.glues.retain_mut(|g| {
+            for wref in [&mut g.a, &mut g.b] {
+                if wref.fp_id == fp_id {
+                    if wref.edge_index == after_idx {
+                        return false;
+                    }
+                    if wref.edge_index > after_idx {
+                        wref.edge_index += 1;
+                    }
+                }
+            }
+            true
+        });
+        self.project.prune_invalid_glues();
         self.commit_snapshot(before, fl.clone(), fl);
         Ok(Toast::info("Vertex added (Ctrl+Z to undo)"))
     }
@@ -769,6 +984,8 @@ impl EditorState {
         if vertex_idx >= pts.len() {
             return Err("Invalid vertex index".into());
         }
+        let orig_n = pts.len();
+        let prev_edge = (vertex_idx + orig_n - 1) % orig_n;
         let mut next_pts = pts.clone();
         next_pts.remove(vertex_idx);
         if !polygon_is_simple(&next_pts) || polygon_area(&next_pts) < MIN_POLY_AREA {
@@ -779,6 +996,21 @@ impl EditorState {
         if let Some(m) = self.project.footprint_mut(fp_id) {
             m.geometry = ShapeGeometry::Poly { pts: next_pts };
         }
+        // Drop any glues attached to the two removed incident edges and shift higher indices down.
+        self.project.glues.retain_mut(|g| {
+            for wref in [&mut g.a, &mut g.b] {
+                if wref.fp_id == fp_id {
+                    if wref.edge_index == vertex_idx || wref.edge_index == prev_edge {
+                        return false;
+                    }
+                    if wref.edge_index > vertex_idx {
+                        wref.edge_index -= 1;
+                    }
+                }
+            }
+            true
+        });
+        self.project.prune_invalid_glues();
         self.commit_snapshot(before, fl.clone(), fl);
         Ok(Toast::info("Vertex removed (Ctrl+Z to restore)"))
     }
@@ -863,15 +1095,24 @@ impl EditorState {
         let zoom = self.viewport().zoom.max(1e-3);
         let pt_tol = 14.0 / zoom;
         let edge_tol = 12.0 / zoom;
+        let vis = self.visible_world_rect();
 
-        // 1. Vertices (highest priority)
+        // 1. Vertices (highest priority, visible on screen only)
         let mut best_v: Option<(f64, Vec2, String, usize)> = None;
         for pr in &floor.rooms {
             let Some(fp) = self.project.footprint(&pr.fp_id) else {
                 continue;
             };
+            if let Some(r) = vis
+                && !fp.geometry.bbox().intersects(r)
+            {
+                continue;
+            }
             if let Some(poly) = fp.geometry.outline_polygon() {
                 for (idx, &v) in poly.iter().enumerate() {
+                    if vis.is_some_and(|r| !point_in_rect(v, r)) {
+                        continue;
+                    }
                     let d = world.dist(v);
                     if d <= pt_tol && best_v.as_ref().is_none_or(|b| d < b.0) {
                         best_v = Some((d, v, fp.id.clone(), idx));
@@ -894,18 +1135,26 @@ impl EditorState {
             );
         }
 
-        // 2. Edge midpoints
+        // 2. Edge midpoints (visible on screen only)
         let mut best_m: Option<(f64, Vec2, String, usize)> = None;
         for pr in &floor.rooms {
             let Some(fp) = self.project.footprint(&pr.fp_id) else {
                 continue;
             };
+            if let Some(r) = vis
+                && !fp.geometry.bbox().intersects(r)
+            {
+                continue;
+            }
             if let Some(poly) = fp.geometry.outline_polygon() {
                 let n = poly.len();
                 for idx in 0..n {
                     let a = poly[idx];
                     let b = poly[(idx + 1) % n];
                     let mid = Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                    if vis.is_some_and(|r| !point_in_rect(mid, r)) {
+                        continue;
+                    }
                     let d = world.dist(mid);
                     if d <= pt_tol && best_m.as_ref().is_none_or(|best| d < best.0) {
                         best_m = Some((d, mid, fp.id.clone(), idx));
@@ -928,13 +1177,16 @@ impl EditorState {
             );
         }
 
-        // 3. Room centers
+        // 3. Room centers (visible on screen only)
         let mut best_c: Option<(f64, Vec2, String)> = None;
         for pr in &floor.rooms {
             let Some(fp) = self.project.footprint(&pr.fp_id) else {
                 continue;
             };
             let c = fp.geometry.center();
+            if vis.is_some_and(|r| !point_in_rect(c, r)) {
+                continue;
+            }
             let d = world.dist(c);
             if d <= pt_tol && best_c.as_ref().is_none_or(|best| d < best.0) {
                 best_c = Some((d, c, fp.id.clone()));
@@ -955,12 +1207,17 @@ impl EditorState {
             );
         }
 
-        // 4. Nearest point along any room edge or circle perimeter
+        // 4. Nearest point along any visible room edge or circle perimeter
         let mut best_e: Option<(f64, Vec2, LeaderAttachment)> = None;
         for pr in &floor.rooms {
             let Some(fp) = self.project.footprint(&pr.fp_id) else {
                 continue;
             };
+            if let Some(r) = vis
+                && !fp.geometry.bbox().intersects(r)
+            {
+                continue;
+            }
             match &fp.geometry {
                 ShapeGeometry::Circle { cx, cy, r } => {
                     let center = Vec2::new(*cx, *cy);
@@ -969,6 +1226,9 @@ impl EditorState {
                     if d <= edge_tol && best_e.as_ref().is_none_or(|best| d < best.0) {
                         let ang = (world.y - cy).atan2(world.x - cx);
                         let pt = Vec2::new(cx + r * ang.cos(), cy + r * ang.sin());
+                        if vis.is_some_and(|vr| !point_in_rect(pt, vr)) {
+                            continue;
+                        }
                         best_e = Some((
                             d,
                             pt,
@@ -983,9 +1243,16 @@ impl EditorState {
                     if let Some(poly) = fp.geometry.outline_polygon() {
                         let n = poly.len();
                         for idx in 0..n {
-                            let (closest, t, d) =
-                                project_point_to_segment(world, poly[idx], poly[(idx + 1) % n]);
-                            if d <= edge_tol && best_e.as_ref().is_none_or(|best| d < best.0) {
+                            let a = poly[idx];
+                            let b = poly[(idx + 1) % n];
+                            if vis.is_some_and(|vr| !segment_intersects_rect(a, b, vr)) {
+                                continue;
+                            }
+                            let (closest, t, d) = project_point_to_segment(world, a, b);
+                            if d <= edge_tol
+                                && vis.is_none_or(|vr| point_in_rect(closest, vr))
+                                && best_e.as_ref().is_none_or(|best| d < best.0)
+                            {
                                 best_e = Some((
                                     d,
                                     closest,
@@ -1142,9 +1409,13 @@ impl EditorState {
     pub fn set_tool(&mut self, tool: Tool) {
         if self.tool != tool {
             self.cancel_gesture();
+            self.cancel_paste();
             self.free_draw_draft = None;
             self.exit_poly_vertex_edit();
             self.pending_text_placement = None;
+            self.pending_glue_wall = None;
+            self.hovered_glue_seam = None;
+            self.glue_drag_warning = None;
             self.tool = tool;
             self.selection.clear();
             self.selected_annotations.clear();
@@ -1280,22 +1551,33 @@ impl EditorState {
     }
 
     pub fn hit_test_handle(&self, screen_x: f64, screen_y: f64) -> Option<Handle> {
+        self.hit_test_handle_scaled(screen_x, screen_y, &AppSettings::default())
+    }
+
+    pub fn hit_test_handle_scaled(
+        &self,
+        screen_x: f64,
+        screen_y: f64,
+        settings: &AppSettings,
+    ) -> Option<Handle> {
         let vp = self.viewport();
-        let handles = self.active_handles();
+        let handles = self.active_handles_scaled(settings);
+        let mut best: Option<(f64, Handle)> = None;
         for h in handles {
             let (hx, hy) = vp.w2s(h.pos);
             let dx = f64::from(hx) - screen_x;
             let dy = f64::from(hy) - screen_y;
-            let radius = if h.id == HandleId::Rotate {
-                HANDLE_HIT_RADIUS_PX + 2.0
-            } else {
-                HANDLE_HIT_RADIUS_PX
+            let dist = (dx * dx + dy * dy).sqrt();
+            let radius = match h.id {
+                HandleId::Rotate => HANDLE_HIT_RADIUS_PX + 2.0,
+                HandleId::RoomLabel => HANDLE_HIT_RADIUS_PX + 2.5,
+                _ => HANDLE_HIT_RADIUS_PX,
             };
-            if (dx * dx + dy * dy).sqrt() <= radius {
-                return Some(h);
+            if dist <= radius && best.is_none_or(|(bd, _)| dist < bd) {
+                best = Some((dist, h));
             }
         }
-        None
+        best.map(|(_, h)| h)
     }
 
     /// Topmost room presence hit at world point (iterates `floor.rooms` in reverse front-to-back order).
@@ -1312,27 +1594,682 @@ impl EditorState {
     }
 
     // -------------------------------------------------------------------------
+    // Wall Glue Tool & Coupled Reference-Plane Solver (Revit-style locked walls)
+    // -------------------------------------------------------------------------
+
+    /// BFS component of all `WallRef`s bound to `start` on the same shared wall plane.
+    pub fn glued_wall_plane_component(&self, start: &WallRef) -> Vec<WallRef> {
+        let mut visited: HashSet<WallRef> = HashSet::new();
+        let mut order: Vec<WallRef> = Vec::new();
+        let mut queue: VecDeque<WallRef> = VecDeque::new();
+        visited.insert(start.clone());
+        queue.push_back(start.clone());
+        while let Some(cur) = queue.pop_front() {
+            order.push(cur.clone());
+            for g in &self.project.glues {
+                if let Some(other) = g.other(&cur)
+                    && visited.insert(other.clone())
+                {
+                    queue.push_back(other.clone());
+                }
+            }
+        }
+        order
+    }
+
+    /// BFS connected cluster of all footprint IDs transitively glued to any room in `seed_fps`.
+    pub fn glued_room_cluster(&self, seed_fps: &[String]) -> Vec<String> {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut out: Vec<String> = Vec::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        for id in seed_fps {
+            if visited.insert(id.clone()) {
+                queue.push_back(id.clone());
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            out.push(cur.clone());
+            for g in &self.project.glues {
+                if g.a.fp_id == cur && visited.insert(g.b.fp_id.clone()) {
+                    queue.push_back(g.b.fp_id.clone());
+                } else if g.b.fp_id == cur && visited.insert(g.a.fp_id.clone()) {
+                    queue.push_back(g.a.fp_id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// True if `fp_id` has ANY OTHER glued wall not parallel to `moved_edge` (meaning an area-locked
+    /// room cannot freely compensate along its orthogonal axis without breaking another glue).
+    pub fn room_has_ortho_glued_wall(
+        &self,
+        fp_id: &str,
+        moved_edge: usize,
+        geom: &ShapeGeometry,
+    ) -> bool {
+        self.project.glues.iter().any(|g| {
+            let check = |w: &WallRef| {
+                w.fp_id == fp_id
+                    && w.edge_index != moved_edge
+                    && !geom.edges_are_parallel(moved_edge, w.edge_index)
+            };
+            check(&g.a) || check(&g.b)
+        })
+    }
+
+    /// All active wall-glue seams whose rooms both appear on the active floor, along with their
+    /// shared visual segment `(seg_a, seg_b)`.
+    pub fn active_floor_glue_seams(&self) -> Vec<(String, WallRef, WallRef, Vec2, Vec2)> {
+        let Some(floor) = self.active_floor() else {
+            return Vec::new();
+        };
+        let on_floor: HashSet<&str> = floor.rooms.iter().map(|r| r.fp_id.as_str()).collect();
+        let mut out = Vec::new();
+        for g in &self.project.glues {
+            if !on_floor.contains(g.a.fp_id.as_str()) || !on_floor.contains(g.b.fp_id.as_str()) {
+                continue;
+            }
+            let (Some(fpa), Some(fpb)) = (
+                self.project.footprint(&g.a.fp_id),
+                self.project.footprint(&g.b.fp_id),
+            ) else {
+                continue;
+            };
+            let (Some((a1, a2)), Some((b1, b2))) = (
+                fpa.geometry.wall_edge(g.a.edge_index),
+                fpb.geometry.wall_edge(g.b.edge_index),
+            ) else {
+                continue;
+            };
+            let (seg_a, seg_b) = shared_collinear_overlap(a1, a2, b1, b2, 0.25).unwrap_or_else(
+                || {
+                    let ma = Vec2::new((a1.x + a2.x) * 0.5, (a1.y + a2.y) * 0.5);
+                    let mb = Vec2::new((b1.x + b2.x) * 0.5, (b1.y + b2.y) * 0.5);
+                    (ma, mb)
+                },
+            );
+            out.push((g.id.clone(), g.a.clone(), g.b.clone(), seg_a, seg_b));
+        }
+        out
+    }
+
+    /// List of active wall glues attached to `fp_id` for the Inspector panel:
+    /// `(glue_id, my_edge_index, partner_fp_id, partner_label)`.
+    pub fn glues_for_footprint(&self, fp_id: &str) -> Vec<(String, usize, String, String)> {
+        self.project
+            .glues
+            .iter()
+            .filter_map(|g| {
+                let (my_e, partner_id) = if g.a.fp_id == fp_id {
+                    (g.a.edge_index, &g.b.fp_id)
+                } else if g.b.fp_id == fp_id {
+                    (g.b.edge_index, &g.a.fp_id)
+                } else {
+                    return None;
+                };
+                let label = self
+                    .project
+                    .footprint(partner_id)
+                    .map(|f| f.label.clone())
+                    .unwrap_or_else(|| "Room".into());
+                Some((g.id.clone(), my_e, partner_id.clone(), label))
+            })
+            .collect()
+    }
+
+    /// Glue two straight walls `a` and `b` together. If parallel with a gap, smoothly aligns `b`
+    /// (and any rooms already glued to `b`) flush onto `a`'s wall plane before locking them.
+    pub fn glue_walls(&mut self, a: WallRef, b: WallRef) -> Result<Toast, String> {
+        if a.fp_id == b.fp_id {
+            return Err("Pick walls on two different rooms to glue".into());
+        }
+        if self.project.glues.iter().any(|g| g.connects(&a, &b)) {
+            return Err("These two walls are already glued".into());
+        }
+        let (Some(fpa), Some(fpb)) = (
+            self.project.footprint(&a.fp_id).cloned(),
+            self.project.footprint(&b.fp_id).cloned(),
+        ) else {
+            return Err("Room not found".into());
+        };
+        if matches!(fpa.geometry, ShapeGeometry::Circle { .. })
+            || matches!(fpb.geometry, ShapeGeometry::Circle { .. })
+        {
+            return Err("Circles cannot be glued (straight walls only)".into());
+        }
+        let (Some((a1, a2)), Some((b1, b2))) = (
+            fpa.geometry.wall_edge(a.edge_index),
+            fpb.geometry.wall_edge(b.edge_index),
+        ) else {
+            return Err("Invalid wall selection".into());
+        };
+        let alen = a1.dist(a2);
+        let blen = b1.dist(b2);
+        if alen <= 1e-6 || blen <= 1e-6 {
+            return Err("Wall is too short to glue".into());
+        }
+        let ux = (a2.x - a1.x) / alen;
+        let uy = (a2.y - a1.y) / alen;
+        let vx = (b2.x - b1.x) / blen;
+        let vy = (b2.y - b1.y) / blen;
+        let cross = (ux * vy - uy * vx).abs();
+        if cross > 0.035 {
+            return Err("Walls must be parallel to glue together".into());
+        }
+
+        // Perpendicular gap from wall B onto wall A's line
+        let nx = -uy;
+        let ny = ux;
+        let b_mid = Vec2::new((b1.x + b2.x) * 0.5, (b1.y + b2.y) * 0.5);
+        let signed_gap = (a1.x - b_mid.x) * nx + (a1.y - b_mid.y) * ny;
+
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+
+        // If separated by a small/large perpendicular gap, shift B's glued cluster flush onto A's plane
+        // (unless A and B are already in the same glued cluster, in which case they must already be collinear!).
+        if signed_gap.abs() > 1e-4 {
+            let b_cluster = self.glued_room_cluster(std::slice::from_ref(&b.fp_id));
+            if b_cluster.iter().any(|id| id == &a.fp_id) {
+                if signed_gap.abs() > 0.08 {
+                    return Err("Rooms are already linked elsewhere and not aligned".into());
+                }
+            } else {
+                let dx = nx * signed_gap;
+                let dy = ny * signed_gap;
+                for cid in &b_cluster {
+                    if let Some(fp) = self.project.footprint_mut(cid) {
+                        fp.geometry = fp.geometry.translate(dx, dy);
+                    }
+                }
+            }
+        }
+
+        self.project.glues.push(WallGlue::new(a, b));
+        self.commit_snapshot(before, fl.clone(), fl);
+        Ok(Toast::success(format!(
+            "Glued {} ↔ {}",
+            fpa.label, fpb.label
+        )))
+    }
+
+    /// Remove a specific wall glue constraint by ID.
+    pub fn unglue(&mut self, glue_id: &str) -> Option<Toast> {
+        let idx = self.project.glues.iter().position(|g| g.id == glue_id)?;
+        let g = self.project.glues[idx].clone();
+        let la = self
+            .project
+            .footprint(&g.a.fp_id)
+            .map(|f| f.label.clone())
+            .unwrap_or_else(|| "Room".into());
+        let lb = self
+            .project
+            .footprint(&g.b.fp_id)
+            .map(|f| f.label.clone())
+            .unwrap_or_else(|| "Room".into());
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        self.project.glues.remove(idx);
+        self.commit_snapshot(before, fl.clone(), fl);
+        Some(Toast::info(format!("Unglued {la} ↔ {lb}")))
+    }
+
+    /// Remove all wall glues attached to `fp_id`.
+    pub fn unglue_all_for_footprint(&mut self, fp_id: &str) -> Option<Toast> {
+        let count = self
+            .project
+            .glues
+            .iter()
+            .filter(|g| g.a.fp_id == fp_id || g.b.fp_id == fp_id)
+            .count();
+        if count == 0 {
+            return None;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        self.project
+            .glues
+            .retain(|g| g.a.fp_id != fp_id && g.b.fp_id != fp_id);
+        self.commit_snapshot(before, fl.clone(), fl);
+        Some(Toast::info(format!(
+            "Unglued {count} {}",
+            if count == 1 { "wall" } else { "walls" }
+        )))
+    }
+
+    /// Hit-test an existing glued wall seam on the active floor (used by both Select & Glue tools).
+    pub fn hit_test_existing_glue_seam(&self, screen_x: f64, screen_y: f64) -> Option<GlueSeamHit> {
+        let vp = self.viewport();
+        let world = vp.s2w(screen_x, screen_y);
+        let tol = 11.0 / vp.zoom.max(1e-3);
+        let mut best: Option<(f64, GlueSeamHit)> = None;
+        for (gid, wa, wb, seg_a, seg_b) in self.active_floor_glue_seams() {
+            let (_, d) = closest_point_on_segment(world, seg_a, seg_b);
+            let mid = Vec2::new((seg_a.x + seg_b.x) * 0.5, (seg_a.y + seg_b.y) * 0.5);
+            let d_badge = world.dist(mid);
+            let eff = d.min(d_badge);
+            if eff <= tol && best.as_ref().is_none_or(|(bd, _)| eff < *bd) {
+                best = Some((
+                    eff,
+                    GlueSeamHit {
+                        glue_id: Some(gid),
+                        wall_a: wa,
+                        wall_b: Some(wb),
+                        seg_a,
+                        seg_b,
+                    },
+                ));
+            }
+        }
+        best.map(|(_, h)| h)
+    }
+
+    /// Hit-test a glueable target when `Tool::Glue` is active:
+    /// 1) Existing glued seam (one-click unglue), unless completing a `pending_glue_wall`
+    /// 2) Touching shared collinear wall pair (one-click glue!)
+    /// 3) Single straight room wall (two-click glue!)
+    pub fn hit_test_glue_target(&self, screen_x: f64, screen_y: f64) -> Option<GlueSeamHit> {
+        let vp = self.viewport();
+        let world = vp.s2w(screen_x, screen_y);
+        let tol = 11.0 / vp.zoom.max(1e-3);
+        let floor = self.active_floor()?;
+
+        // When picking the SECOND wall in a two-click glue, look specifically for a parallel wall on another room.
+        if let Some(ref pending) = self.pending_glue_wall {
+            let mut best: Option<(f64, GlueSeamHit)> = None;
+            for pr in &floor.rooms {
+                if pr.fp_id == pending.fp_id {
+                    continue;
+                }
+                let Some(fp) = self.project.footprint(&pr.fp_id) else {
+                    continue;
+                };
+                let Some(poly) = fp.geometry.outline_polygon() else {
+                    continue;
+                };
+                let n = poly.len();
+                for ei in 0..n {
+                    let a = poly[ei];
+                    let b = poly[(ei + 1) % n];
+                    let (_, d) = closest_point_on_segment(world, a, b);
+                    if d <= tol && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                        best = Some((
+                            d,
+                            GlueSeamHit {
+                                glue_id: None,
+                                wall_a: WallRef {
+                                    fp_id: fp.id.clone(),
+                                    edge_index: ei,
+                                },
+                                wall_b: None,
+                                seg_a: a,
+                                seg_b: b,
+                            },
+                        ));
+                    }
+                }
+            }
+            return best.map(|(_, h)| h);
+        }
+
+        // 1. Existing glued seam -> one-click unglue
+        if let Some(hit) = self.hit_test_existing_glue_seam(screen_x, screen_y) {
+            return Some(hit);
+        }
+
+        // 2. Touching collinear shared wall pair between two distinct non-circle rooms -> one-click glue!
+        let non_circle_fps: Vec<&Footprint> = floor
+            .rooms
+            .iter()
+            .filter_map(|r| self.project.footprint(&r.fp_id))
+            .filter(|fp| !matches!(fp.geometry, ShapeGeometry::Circle { .. }))
+            .collect();
+
+        let mut best_pair: Option<(f64, GlueSeamHit)> = None;
+        for i in 0..non_circle_fps.len() {
+            let Some(poly_a) = non_circle_fps[i].geometry.outline_polygon() else {
+                continue;
+            };
+            for j in (i + 1)..non_circle_fps.len() {
+                let Some(poly_b) = non_circle_fps[j].geometry.outline_polygon() else {
+                    continue;
+                };
+                for ea in 0..poly_a.len() {
+                    let a1 = poly_a[ea];
+                    let a2 = poly_a[(ea + 1) % poly_a.len()];
+                    for eb in 0..poly_b.len() {
+                        let b1 = poly_b[eb];
+                        let b2 = poly_b[(eb + 1) % poly_b.len()];
+                        if let Some((sa, sb)) = shared_collinear_overlap(a1, a2, b1, b2, 0.08) {
+                            let (_, d) = closest_point_on_segment(world, sa, sb);
+                            if d <= tol && best_pair.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                                best_pair = Some((
+                                    d,
+                                    GlueSeamHit {
+                                        glue_id: None,
+                                        wall_a: WallRef {
+                                            fp_id: non_circle_fps[i].id.clone(),
+                                            edge_index: ea,
+                                        },
+                                        wall_b: Some(WallRef {
+                                            fp_id: non_circle_fps[j].id.clone(),
+                                            edge_index: eb,
+                                        }),
+                                        seg_a: sa,
+                                        seg_b: sb,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, hit)) = best_pair {
+            return Some(hit);
+        }
+
+        // 3. Single straight wall -> starts two-click glue
+        let mut best_single: Option<(f64, GlueSeamHit)> = None;
+        for fp in &non_circle_fps {
+            let Some(poly) = fp.geometry.outline_polygon() else {
+                continue;
+            };
+            for ei in 0..poly.len() {
+                let a = poly[ei];
+                let b = poly[(ei + 1) % poly.len()];
+                let (_, d) = closest_point_on_segment(world, a, b);
+                if d <= tol && best_single.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                    best_single = Some((
+                        d,
+                        GlueSeamHit {
+                            glue_id: None,
+                            wall_a: WallRef {
+                                fp_id: fp.id.clone(),
+                                edge_index: ei,
+                            },
+                            wall_b: None,
+                            seg_a: a,
+                            seg_b: b,
+                        },
+                    ));
+                }
+            }
+        }
+        best_single.map(|(_, h)| h)
+    }
+
+    fn handle_glue_click(&mut self, screen_x: f64, screen_y: f64) -> Option<Toast> {
+        let vp = self.viewport();
+        let world = vp.s2w(screen_x, screen_y);
+
+        if let Some(hit) = self.hit_test_glue_target(screen_x, screen_y) {
+            if let Some(first) = self.pending_glue_wall.take() {
+                return match self.glue_walls(first, hit.wall_a) {
+                    Ok(t) => Some(t),
+                    Err(e) => Some(Toast::warning(e)),
+                };
+            }
+            if let Some(gid) = hit.glue_id {
+                return self.unglue(&gid);
+            }
+            if let Some(wb) = hit.wall_b {
+                return match self.glue_walls(hit.wall_a, wb) {
+                    Ok(t) => Some(t),
+                    Err(e) => Some(Toast::warning(e)),
+                };
+            }
+            // Start two-click glue on single wall
+            let lbl = self
+                .project
+                .footprint(&hit.wall_a.fp_id)
+                .map(|f| f.label.clone())
+                .unwrap_or_else(|| "Room".into());
+            self.pending_glue_wall = Some(hit.wall_a);
+            return Some(Toast::info(format!(
+                "Selected wall on {lbl} — click a parallel wall on another room to glue"
+            )));
+        }
+
+        // Check if user clicked on a circle to give clear feedback
+        if let Some(pr_id) = self.hit_test_presence(world)
+            && let Some(floor) = self.active_floor()
+            && let Some(pr) = floor.rooms.iter().find(|r| r.id == pr_id)
+            && let Some(fp) = self.project.footprint(&pr.fp_id)
+            && matches!(fp.geometry, ShapeGeometry::Circle { .. })
+        {
+            return Some(Toast::warning(
+                "Circles cannot be glued (straight walls only)",
+            ));
+        }
+
+        if self.pending_glue_wall.take().is_some() {
+            return Some(Toast::info("Glue selection cancelled"));
+        }
+        None
+    }
+
+    /// Solve a coupled wall-plane move for every room in `component`, starting from `pre_snapshot`.
+    /// Mutates `overrides` in place; returns `Err(warning_msg)` if any room's area lock or minimum
+    /// bound blocks the move.
+    fn solve_coupled_wall_plane(
+        &self,
+        pre_snapshot: &Project,
+        component: &[WallRef],
+        target_plane_pt: Vec2,
+        skip_fp_id: Option<&str>,
+        overrides: &mut HashMap<String, ShapeGeometry>,
+    ) -> Result<(), String> {
+        for wref in component {
+            if skip_fp_id == Some(wref.fp_id.as_str()) {
+                continue;
+            }
+            let Some(fp_orig) = pre_snapshot.footprint(&wref.fp_id) else {
+                continue;
+            };
+            let base_geom = overrides
+                .get(&wref.fp_id)
+                .cloned()
+                .unwrap_or_else(|| fp_orig.geometry.clone());
+            let target_area = fp_orig
+                .area_target
+                .unwrap_or_else(|| fp_orig.geometry.area());
+            let frozen_ortho =
+                self.room_has_ortho_glued_wall(&wref.fp_id, wref.edge_index, &base_geom);
+            let next_geom = move_wall_to_plane(
+                &base_geom,
+                wref.edge_index,
+                target_plane_pt,
+                fp_orig.area_lock,
+                target_area,
+                frozen_ortho,
+                &fp_orig.label,
+            )?;
+            overrides.insert(wref.fp_id.clone(), next_geom);
+        }
+        Ok(())
+    }
+
+    /// Hard integrity invariant: verify that every `WallGlue` touching any room in `proposed`
+    /// remains parallel and collinear relative to `base_project` so no resize, locked-area
+    /// compensation, or numeric edit can ever tear a glued wall apart while keeping the glue!
+    fn verify_glues_intact(
+        &self,
+        base_project: &Project,
+        proposed: &HashMap<String, ShapeGeometry>,
+        primary_fp_id: &str,
+        primary_locked: bool,
+        primary_label: &str,
+    ) -> Result<(), String> {
+        for g in &self.project.glues {
+            if !proposed.contains_key(&g.a.fp_id) && !proposed.contains_key(&g.b.fp_id) {
+                continue;
+            }
+            let (Some(base_a), Some(base_b)) = (
+                base_project.footprint(&g.a.fp_id),
+                base_project.footprint(&g.b.fp_id),
+            ) else {
+                continue;
+            };
+            let (Some((a0_1, a0_2)), Some((b0_1, b0_2))) = (
+                base_a.geometry.wall_edge(g.a.edge_index),
+                base_b.geometry.wall_edge(g.b.edge_index),
+            ) else {
+                continue;
+            };
+            let geom_a = proposed.get(&g.a.fp_id).unwrap_or(&base_a.geometry);
+            let geom_b = proposed.get(&g.b.fp_id).unwrap_or(&base_b.geometry);
+            let (Some((a1_1, a1_2)), Some((b1_1, b1_2))) = (
+                geom_a.wall_edge(g.a.edge_index),
+                geom_b.wall_edge(g.b.edge_index),
+            ) else {
+                return Err(format!("Cannot break glued wall on '{primary_label}'"));
+            };
+            let Some((cross0, dist0)) = walls_collinearity_error(a0_1, a0_2, b0_1, b0_2) else {
+                continue;
+            };
+            let Some((cross1, dist1)) = walls_collinearity_error(a1_1, a1_2, b1_1, b1_2) else {
+                return Err(format!("Cannot break glued wall on '{primary_label}'"));
+            };
+
+            let max_cross = cross0.max(0.02) + 1e-4;
+            let max_dist = dist0.max(1e-4) + 1e-4;
+            if cross1 > max_cross || dist1 > max_dist {
+                if primary_locked && (g.a.fp_id == primary_fp_id || g.b.fp_id == primary_fp_id) {
+                    return Err(format!(
+                        "Locked area on '{primary_label}' conflicts with glued wall"
+                    ));
+                }
+                if proposed.contains_key(&g.a.fp_id) && base_a.area_lock {
+                    return Err(format!(
+                        "Locked area on '{}' conflicts with glued wall",
+                        base_a.label
+                    ));
+                }
+                if proposed.contains_key(&g.b.fp_id) && base_b.area_lock {
+                    return Err(format!(
+                        "Locked area on '{}' conflicts with glued wall",
+                        base_b.label
+                    ));
+                }
+                return Err(format!("Cannot break glued wall on '{primary_label}'"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate a single handle resize step on `base_snapshot` (including snapping, coupled glued
+    /// wall propagation, and glue-integrity verification) without mutating `self.project`.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_handle_resize_step(
+        &self,
+        base_snapshot: &Project,
+        fp_id: &str,
+        handle: HandleId,
+        g_base: &ShapeGeometry,
+        world: Vec2,
+        p0: Vec2,
+        locked: bool,
+        target_area: f64,
+        primary_label: &str,
+        snap_on: bool,
+        settings: &AppSettings,
+    ) -> Result<ResizeEvalResult, String> {
+        let moved_edges = g_base.handle_edges(handle);
+        let mut coupled_components: Vec<(usize, Vec<WallRef>)> = Vec::new();
+        let mut exclude: Vec<String> = vec![fp_id.to_string()];
+        for &e_idx in &moved_edges {
+            let start_w = WallRef {
+                fp_id: fp_id.to_string(),
+                edge_index: e_idx,
+            };
+            let comp = self.glued_wall_plane_component(&start_w);
+            if comp.len() > 1 {
+                for w in &comp {
+                    if !exclude.iter().any(|id| id == &w.fp_id) {
+                        exclude.push(w.fp_id.clone());
+                    }
+                }
+                coupled_components.push((e_idx, comp));
+            }
+        }
+
+        let mut snaps = Vec::new();
+        let res = if snap_on {
+            let mut snap_ctx = self.build_snap_ctx(&exclude, true, settings);
+            let r = ShapeGeometry::drag_handle(
+                g_base,
+                handle,
+                world,
+                p0,
+                locked,
+                target_area,
+                &mut snap_ctx,
+            );
+            snaps = snap_ctx.take_hits();
+            r
+        } else {
+            let mut no_snap = NoSnap;
+            ShapeGeometry::drag_handle(g_base, handle, world, p0, locked, target_area, &mut no_snap)
+        };
+
+        if res.rejected {
+            return Err("Handle move rejected".into());
+        }
+        if !coupled_components.is_empty() && locked && res.drift.is_some() {
+            return Err(format!(
+                "Locked area on '{primary_label}' prevents moving glued wall"
+            ));
+        }
+
+        let mut solved: HashMap<String, ShapeGeometry> = HashMap::new();
+        solved.insert(fp_id.to_string(), res.geometry.clone());
+        for (e_idx, comp) in &coupled_components {
+            let Some((a1, b1)) = res.geometry.wall_edge(*e_idx) else {
+                continue;
+            };
+            let plane_pt = Vec2::new((a1.x + b1.x) * 0.5, (a1.y + b1.y) * 0.5);
+            self.solve_coupled_wall_plane(
+                base_snapshot,
+                comp,
+                plane_pt,
+                Some(fp_id),
+                &mut solved,
+            )?;
+        }
+        self.verify_glues_intact(base_snapshot, &solved, fp_id, locked, primary_label)?;
+        let drift = if coupled_components.is_empty() {
+            res.drift
+        } else {
+            None
+        };
+        Ok(ResizeEvalResult {
+            solved,
+            snaps,
+            drift,
+        })
+    }
+
+    // -------------------------------------------------------------------------
     // Free-Draw boundary sketch helpers (Revit-style polyline -> auto-close)
     // -------------------------------------------------------------------------
 
     fn free_draw_snap_point(&mut self, world: Vec2, settings: &AppSettings) -> Vec2 {
-        let vp = self.viewport();
         let snap_on = settings.snap && !self.alt_held;
         if !snap_on {
             self.active_snaps.clear();
             return world;
         }
-        let mut snap_ctx = SnapContext::build(
-            &self.project,
-            &self.active_floor_id,
-            &[],
-            true,
-            settings.grid,
-            settings.grid_step_m,
-            vp.zoom,
-        );
+        let mut snap_ctx = self.build_snap_ctx(&[], true, settings);
         if let Some(draft) = &self.free_draw_draft {
             snap_ctx.add_extra_points(&draft.pts);
+            let draft_edges: Vec<(Vec2, Vec2)> = draft
+                .pts
+                .windows(2)
+                .map(|w| (w[0], w[1]))
+                .collect();
+            snap_ctx.add_extra_edges(&draft_edges);
         }
         use crate::geometry::SnapProvider;
         let pt = snap_ctx.snap_point(world);
@@ -1457,6 +2394,7 @@ impl EditorState {
         self.active_snaps.clear();
         self.live_drift = None;
         self.poly_drag_rejected = false;
+        self.glue_drag_warning = None;
 
         // Middle-drag or Space-drag always pans the infinite canvas.
         if middle_button || self.space_held {
@@ -1466,9 +2404,20 @@ impl EditorState {
             return None;
         }
 
+        // Active Ctrl+V ghost paste placement: left-click commits paste at the preview anchor!
+        if self.paste_preview.is_some() {
+            self.update_paste_preview(world, settings);
+            return self.commit_paste();
+        }
+
         // Free-Draw boundary sketch tool (click-by-click polyline with auto-close).
         if self.tool == Tool::FreeDraw {
             return self.handle_free_draw_click(screen_x, screen_y, settings);
+        }
+
+        // Glue tool (one-click on shared walls to glue/unglue, or two-click on parallel walls).
+        if self.tool == Tool::Glue {
+            return self.handle_glue_click(screen_x, screen_y);
         }
 
         // Annotation creation tools (NO snapping!).
@@ -1533,15 +2482,7 @@ impl EditorState {
         // Standard shape draw tools: start shape draft (snapping start point unless Alt held).
         if let Some(kind) = self.tool.draw_kind() {
             let snap_on = settings.snap && !self.alt_held;
-            let mut snap_ctx = SnapContext::build(
-                &self.project,
-                &self.active_floor_id,
-                &[],
-                snap_on,
-                settings.grid,
-                settings.grid_step_m,
-                vp.zoom,
-            );
+            let mut snap_ctx = self.build_snap_ctx(&[], snap_on, settings);
             let start = if snap_on {
                 use crate::geometry::SnapProvider;
                 snap_ctx.snap_point(world)
@@ -1580,24 +2521,45 @@ impl EditorState {
             return None;
         }
 
-        // 2) Check single-room resize / rotation / polygon-vertex handle.
-        if let Some(h) = self.hit_test_handle(screen_x, screen_y) {
+        // 2) Check single-room resize / rotation / room-label / polygon-vertex handle.
+        if let Some(h) = self.hit_test_handle_scaled(screen_x, screen_y, settings) {
             if h.rejected {
                 return Some(Toast::warning(
                     "Circle radius cannot be dragged while area is locked (1 degree of freedom — unlock or edit area)",
                 ));
             }
             if let Some(fp) = self.anchor_footprint().cloned() {
+                if h.id == HandleId::RoomLabel {
+                    let start_anchor = fp.label_anchor();
+                    self.gesture = Some(DragGesture::MoveRoomLabel {
+                        fp_id: fp.id,
+                        start_anchor,
+                        p0: world,
+                        pre_snapshot: self.project.clone(),
+                        moved: false,
+                    });
+                    return None;
+                }
                 if h.id == HandleId::Rotate {
                     let pivot = fp.geometry.rotation_pivot();
                     let start_pointer_angle = (world.y - pivot.y).atan2(world.x - pivot.x);
                     let base_angle = fp.geometry.rotation();
+                    let cluster_ids = self.glued_room_cluster(std::slice::from_ref(&fp.id));
+                    let orig_geoms: Vec<(String, ShapeGeometry)> = cluster_ids
+                        .iter()
+                        .filter_map(|id| {
+                            self.project
+                                .footprint(id)
+                                .map(|f| (f.id.clone(), f.geometry.clone()))
+                        })
+                        .collect();
                     self.gesture = Some(DragGesture::Rotate {
                         fp_id: fp.id,
                         pivot,
                         base_angle,
                         start_pointer_angle,
                         g0: fp.geometry,
+                        orig_geoms,
                         pre_snapshot: self.project.clone(),
                         moved: false,
                         live_angle_rad: base_angle,
@@ -1615,6 +2577,47 @@ impl EditorState {
                 });
                 return None;
             }
+        }
+
+        // 2b) Direct drag on any glued wall seam (works for Rect, L, Tri, and Free-Draw walls!).
+        if self.editing_poly_fp_id.is_none()
+            && let Some(seam) = self.hit_test_existing_glue_seam(screen_x, screen_y)
+        {
+            let dx = seam.seg_b.x - seam.seg_a.x;
+            let dy = seam.seg_b.y - seam.seg_a.y;
+            let slen = dx.hypot(dy);
+            let (normal, origin, half_span) = if slen > 1e-6 {
+                (
+                    Vec2::new(-dy / slen, dx / slen),
+                    Vec2::new(
+                        (seam.seg_a.x + seam.seg_b.x) * 0.5,
+                        (seam.seg_a.y + seam.seg_b.y) * 0.5,
+                    ),
+                    slen * 0.5,
+                )
+            } else if let Some(fp) = self.project.footprint(&seam.wall_a.fp_id)
+                && let Some((a1, a2)) = fp.geometry.wall_edge(seam.wall_a.edge_index)
+                && a1.dist(a2) > 1e-6
+            {
+                let l = a1.dist(a2);
+                (
+                    Vec2::new(-(a2.y - a1.y) / l, (a2.x - a1.x) / l),
+                    Vec2::new((a1.x + a2.x) * 0.5, (a1.y + a2.y) * 0.5),
+                    l * 0.5,
+                )
+            } else {
+                (Vec2::new(1.0, 0.0), world, 0.5)
+            };
+            self.gesture = Some(DragGesture::GlueWallDrag {
+                p0: world,
+                primary_wall: seam.wall_a,
+                plane_normal: normal,
+                seam_origin: origin,
+                seam_half_span: half_span,
+                pre_snapshot: self.project.clone(),
+                moved: false,
+            });
+            return None;
         }
 
         // 3) Hit test annotations (when visible & not currently editing polygon vertices).
@@ -1690,7 +2693,8 @@ impl EditorState {
                 .or_else(|| selected_fps.first().cloned());
 
             if let Some(anchor_fp_id) = anchor_fp_id {
-                let orig_geoms: Vec<(String, ShapeGeometry)> = selected_fps
+                let cluster_fps = self.glued_room_cluster(&selected_fps);
+                let orig_geoms: Vec<(String, ShapeGeometry)> = cluster_fps
                     .iter()
                     .filter_map(|id| {
                         self.project
@@ -1732,6 +2736,18 @@ impl EditorState {
         self.cursor_screen = Some((screen_x as f32, screen_y as f32));
 
         let Some(mut gesture) = self.gesture.take() else {
+            // Active Ctrl+V ghost paste placement: bottom-left bbox corner tracks cursor!
+            if self.paste_preview.is_some() {
+                self.update_paste_preview(world, settings);
+                self.hovered_handle = None;
+                self.hovered_presence_id = None;
+                self.hovered_annotation_id = None;
+                self.hovered_annot_handle = None;
+                self.hovered_glue_seam = None;
+                self.hovered_poly_edge = None;
+                return;
+            }
+
             // Free-draw live rubber-band & snapping preview
             if self.tool == Tool::FreeDraw {
                 let snapped = self.free_draw_snap_point(world, settings);
@@ -1757,6 +2773,18 @@ impl EditorState {
                 self.hovered_presence_id = None;
                 self.hovered_annotation_id = None;
                 self.hovered_annot_handle = None;
+                self.hovered_glue_seam = None;
+                return;
+            }
+
+            // Glue tool live hover detection
+            if self.tool == Tool::Glue {
+                self.hovered_glue_seam = self.hit_test_glue_target(screen_x, screen_y);
+                self.hovered_handle = None;
+                self.hovered_presence_id = None;
+                self.hovered_annotation_id = None;
+                self.hovered_annot_handle = None;
+                self.hovered_poly_edge = None;
                 return;
             }
 
@@ -1769,7 +2797,16 @@ impl EditorState {
             self.hovered_handle = if self.hovered_annot_handle.is_some() {
                 None
             } else {
-                self.hit_test_handle(screen_x, screen_y)
+                self.hit_test_handle_scaled(screen_x, screen_y, settings)
+            };
+            self.hovered_glue_seam = if self.tool == Tool::Select
+                && self.hovered_annot_handle.is_none()
+                && self.hovered_handle.is_none()
+                && self.editing_poly_fp_id.is_none()
+            {
+                self.hit_test_existing_glue_seam(screen_x, screen_y)
+            } else {
+                None
             };
             self.hovered_poly_edge =
                 if self.editing_poly_fp_id.is_some() && self.hovered_handle.is_none() {
@@ -1780,6 +2817,7 @@ impl EditorState {
             self.hovered_annotation_id =
                 if self.hovered_annot_handle.is_none()
                     && self.hovered_handle.is_none()
+                    && self.hovered_glue_seam.is_none()
                     && self.editing_poly_fp_id.is_none()
                     && self.tool == Tool::Select
                 {
@@ -1793,6 +2831,7 @@ impl EditorState {
                 };
             self.hovered_presence_id = if self.hovered_annot_handle.is_some()
                 || self.hovered_handle.is_some()
+                || self.hovered_glue_seam.is_some()
                 || self.hovered_annotation_id.is_some()
             {
                 None
@@ -1833,15 +2872,7 @@ impl EditorState {
                         .find(|(id, _)| id == anchor_fp_id)
                         .map(|(_, g)| g);
                     let (dx, dy) = if let Some(g_anchor) = anchor_geom {
-                        let mut snap_ctx = SnapContext::build(
-                            &self.project,
-                            &self.active_floor_id,
-                            &exclude,
-                            snap_on,
-                            settings.grid,
-                            settings.grid_step_m,
-                            vp.zoom,
-                        );
+                        let mut snap_ctx = self.build_snap_ctx(&exclude, snap_on, settings);
                         let res = snap_ctx.snap_geom_move(g_anchor, raw_dx, raw_dy);
                         self.active_snaps = snap_ctx.take_hits();
                         res
@@ -1861,78 +2892,465 @@ impl EditorState {
                 fp_id,
                 handle,
                 g0,
+                pre_snapshot,
                 moved,
-                ..
             } => {
                 if world.dist(*p0) * vp.zoom > 1.5 {
                     *moved = true;
                 }
                 if *moved {
-                    let (locked, target_area) = self
-                        .project
+                    let (locked, target_area, primary_label) = pre_snapshot
                         .footprint(fp_id)
-                        .map(|fp| (fp.area_lock, fp.area_target.unwrap_or_else(|| g0.area())))
-                        .unwrap_or((false, g0.area()));
-                    let exclude = vec![fp_id.clone()];
-                    let res = if snap_on {
-                        let mut snap_ctx = SnapContext::build(
-                            &self.project,
-                            &self.active_floor_id,
-                            &exclude,
-                            true,
-                            settings.grid,
-                            settings.grid_step_m,
-                            vp.zoom,
-                        );
-                        // When dragging a polygon vertex, also allow snapping to the polygon's OTHER vertices!
-                        if let (ShapeGeometry::Poly { pts }, HandleId::Vertex(vi)) = (&*g0, *handle) {
-                            let other_pts: Vec<Vec2> = pts
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(idx, &pt)| (idx != vi).then_some(pt))
-                                .collect();
-                            snap_ctx.add_extra_points(&other_pts);
+                        .map(|fp| {
+                            (
+                                fp.area_lock,
+                                fp.area_target.unwrap_or_else(|| g0.area()),
+                                fp.label.clone(),
+                            )
+                        })
+                        .unwrap_or((false, g0.area(), "Room".into()));
+
+                    // Collect any glued walls attached to the edge(s) moved by this handle.
+                    let moved_edges = g0.handle_edges(*handle);
+                    let mut coupled_components: Vec<(usize, Vec<WallRef>)> = Vec::new();
+                    let mut exclude: Vec<String> = vec![fp_id.clone()];
+                    for &e_idx in &moved_edges {
+                        let start_w = WallRef {
+                            fp_id: fp_id.clone(),
+                            edge_index: e_idx,
+                        };
+                        let comp = self.glued_wall_plane_component(&start_w);
+                        if comp.len() > 1 {
+                            for w in &comp {
+                                if !exclude.iter().any(|id| id == &w.fp_id) {
+                                    exclude.push(w.fp_id.clone());
+                                }
+                            }
+                            coupled_components.push((e_idx, comp));
                         }
-                        let r = ShapeGeometry::drag_handle(
-                            g0,
-                            *handle,
-                            world,
-                            *p0,
-                            locked,
-                            target_area,
-                            &mut snap_ctx,
+                    }
+
+                    // Special constraint: when dragging a single vertex of a Triangle or Free-Draw
+                    // room that lies on a glued wall, project the pointer perpendicularly onto that
+                    // glued wall's line so the vertex glides smoothly even when the mouse is offset
+                    // parallel to the wall!
+                    if let HandleId::Vertex(vi) = *handle
+                        && matches!(g0, ShapeGeometry::Tri { .. } | ShapeGeometry::Poly { .. })
+                        && !coupled_components.is_empty()
+                    {
+                        let glued_edges: Vec<usize> =
+                            coupled_components.iter().map(|(e, _)| *e).collect();
+                        let pinned_by_two = glued_edges.len() >= 2
+                            && !g0.edges_are_parallel(glued_edges[0], glued_edges[1]);
+                        if pinned_by_two {
+                            self.glue_drag_warning = Some(format!(
+                                "Vertex is pinned by two glued walls on '{primary_label}'"
+                            ));
+                        } else if let Some((ra, rb)) = g0.wall_edge(glued_edges[0]) {
+                            let pts0 = g0.outline_polygon().unwrap_or_default();
+                            if let Some(&v0) = pts0.get(vi) {
+                                let rlen = ra.dist(rb);
+                                if rlen > 1e-6 {
+                                    let d = Vec2::new((rb.x - ra.x) / rlen, (rb.y - ra.y) / rlen);
+                                    let raw_t = (world.x - v0.x) * d.x + (world.y - v0.y) * d.y;
+                                    if locked && matches!(g0, ShapeGeometry::Tri { .. }) {
+                                        if raw_t.abs() > 1e-3 {
+                                            self.glue_drag_warning = Some(format!(
+                                                "Locked area on '{primary_label}' conflicts with glued wall"
+                                            ));
+                                        }
+                                    } else {
+                                        let projected = Vec2::new(v0.x + d.x * raw_t, v0.y + d.y * raw_t);
+                                        // Only exclude `fp_id` itself so the sliding vertex can snap cleanly
+                                        // to the glued partner's corners, midpoints, and perpendicular walls!
+                                        let mut slide_pt = if snap_on {
+                                            use crate::geometry::SnapProvider;
+                                            let mut snap_ctx = self.build_snap_ctx(
+                                                std::slice::from_ref(fp_id),
+                                                true,
+                                                settings,
+                                            );
+                                            if let ShapeGeometry::Poly { pts } = &*g0 {
+                                                let n = pts.len();
+                                                let other_pts: Vec<Vec2> = pts
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter_map(|(idx, &pt)| (idx != vi).then_some(pt))
+                                                    .collect();
+                                                snap_ctx.add_extra_points(&other_pts);
+                                                let non_adj_edges: Vec<(Vec2, Vec2)> = (0..n)
+                                                    .filter_map(|i| {
+                                                        let j = (i + 1) % n;
+                                                        (i != vi && j != vi)
+                                                            .then_some((pts[i], pts[j]))
+                                                    })
+                                                    .collect();
+                                                snap_ctx.add_extra_edges(&non_adj_edges);
+                                            }
+                                            let q = snap_ctx.snap_on_line(projected, v0, d.x, d.y);
+                                            self.active_snaps = snap_ctx.take_hits();
+                                            q
+                                        } else {
+                                            projected
+                                        };
+
+                                        // Keep the sliding vertex on the valid side of the glued edge's
+                                        // opposite endpoint (minimum edge length 0.10 m) so fast drags stop
+                                        // cleanly rather than inverting the wall.
+                                        let other_v = if glued_edges[0] == vi {
+                                            pts0[(vi + 1) % pts0.len()]
+                                        } else {
+                                            pts0[(vi + pts0.len() - 1) % pts0.len()]
+                                        };
+                                        let o_len = v0.dist(other_v);
+                                        if o_len > 1e-6 {
+                                            let out_dir = Vec2::new(
+                                                (v0.x - other_v.x) / o_len,
+                                                (v0.y - other_v.y) / o_len,
+                                            );
+                                            let s_from_other = (slide_pt.x - other_v.x) * out_dir.x
+                                                + (slide_pt.y - other_v.y) * out_dir.y;
+                                            if s_from_other < 0.10 {
+                                                slide_pt = Vec2::new(
+                                                    other_v.x + out_dir.x * 0.10,
+                                                    other_v.y + out_dir.y * 0.10,
+                                                );
+                                            }
+                                        }
+
+                                        let candidate_opt = match g0 {
+                                            ShapeGeometry::Tri { v } if vi < 3 => {
+                                                let mut nv = *v;
+                                                nv[vi] = slide_pt;
+                                                let cand = ShapeGeometry::Tri { v: nv };
+                                                (cand.area() >= 0.05).then_some(cand)
+                                            }
+                                            ShapeGeometry::Poly { pts } if vi < pts.len() => {
+                                                let mut npts = pts.clone();
+                                                npts[vi] = slide_pt;
+                                                if polygon_is_simple(&npts)
+                                                    && polygon_area(&npts) >= MIN_POLY_AREA
+                                                {
+                                                    Some(ShapeGeometry::Poly { pts: npts })
+                                                } else {
+                                                    self.poly_drag_rejected = true;
+                                                    None
+                                                }
+                                            }
+                                            _ => None,
+                                        };
+
+                                        if let Some(cand) = candidate_opt {
+                                            let mut proposed = HashMap::new();
+                                            proposed.insert(fp_id.clone(), cand.clone());
+                                            if let Err(warn) = self.verify_glues_intact(
+                                                pre_snapshot,
+                                                &proposed,
+                                                fp_id,
+                                                locked,
+                                                &primary_label,
+                                            ) {
+                                                self.glue_drag_warning = Some(warn);
+                                            } else {
+                                                self.glue_drag_warning = None;
+                                                self.poly_drag_rejected = false;
+                                                self.live_drift = None;
+                                                if let Some(fp) = self.project.footprint_mut(fp_id) {
+                                                    fp.geometry = cand;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let res = if snap_on {
+                            let mut snap_ctx = self.build_snap_ctx(&exclude, true, settings);
+                            // When dragging a polygon vertex, also allow snapping to the polygon's OTHER
+                            // vertices and non-adjacent edges!
+                            if let (ShapeGeometry::Poly { pts }, HandleId::Vertex(vi)) =
+                                (&*g0, *handle)
+                            {
+                                let n = pts.len();
+                                let other_pts: Vec<Vec2> = pts
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(idx, &pt)| (idx != vi).then_some(pt))
+                                    .collect();
+                                snap_ctx.add_extra_points(&other_pts);
+                                let non_adj_edges: Vec<(Vec2, Vec2)> = (0..n)
+                                    .filter_map(|i| {
+                                        let j = (i + 1) % n;
+                                        (i != vi && j != vi).then_some((pts[i], pts[j]))
+                                    })
+                                    .collect();
+                                snap_ctx.add_extra_edges(&non_adj_edges);
+                            }
+                            let r = ShapeGeometry::drag_handle(
+                                g0,
+                                *handle,
+                                world,
+                                *p0,
+                                locked,
+                                target_area,
+                                &mut snap_ctx,
+                            );
+                            self.active_snaps = snap_ctx.take_hits();
+                            r
+                        } else {
+                            let mut no_snap = NoSnap;
+                            ShapeGeometry::drag_handle(
+                                g0,
+                                *handle,
+                                world,
+                                *p0,
+                                locked,
+                                target_area,
+                                &mut no_snap,
+                            )
+                        };
+
+                        if res.rejected {
+                            if matches!(g0, ShapeGeometry::Poly { .. }) {
+                                self.poly_drag_rejected = true;
+                            }
+                        } else if coupled_components.is_empty() {
+                            // Even when dragging an UNGLUED handle on a room with glued walls elsewhere
+                            // (e.g. an area-locked room compensating its orthogonal dimension, or a
+                            // triangle/polygon vertex tilting an adjacent glued wall), verify that NO
+                            // glued wall separates or tilts off its reference plane!
+                            let mut proposed: HashMap<String, ShapeGeometry> = HashMap::new();
+                            proposed.insert(fp_id.clone(), res.geometry.clone());
+                            if let Err(warn) = self.verify_glues_intact(
+                                pre_snapshot,
+                                &proposed,
+                                fp_id,
+                                locked,
+                                &primary_label,
+                            ) {
+                                self.glue_drag_warning = Some(warn);
+                            } else {
+                                self.glue_drag_warning = None;
+                                self.poly_drag_rejected = false;
+                                if let Some(fp) = self.project.footprint_mut(fp_id) {
+                                    fp.geometry = res.geometry;
+                                }
+                                self.live_drift = res.drift;
+                            }
+                        } else if locked && res.drift.is_some() {
+                            self.glue_drag_warning = Some(format!(
+                                "Locked area on '{primary_label}' prevents moving glued wall"
+                            ));
+                        } else {
+                            // Propagate every moved glued wall plane to all glued partner rooms, then
+                            // verify EVERY glue touching any affected room remains strictly collinear!
+                            let mut solved: HashMap<String, ShapeGeometry> = HashMap::new();
+                            solved.insert(fp_id.clone(), res.geometry.clone());
+                            let mut err_msg: Option<String> = None;
+                            for (e_idx, comp) in &coupled_components {
+                                let Some((a1, b1)) = res.geometry.wall_edge(*e_idx) else {
+                                    continue;
+                                };
+                                let plane_pt =
+                                    Vec2::new((a1.x + b1.x) * 0.5, (a1.y + b1.y) * 0.5);
+                                if let Err(msg) = self.solve_coupled_wall_plane(
+                                    pre_snapshot,
+                                    comp,
+                                    plane_pt,
+                                    Some(fp_id.as_str()),
+                                    &mut solved,
+                                ) {
+                                    err_msg = Some(msg);
+                                    break;
+                                }
+                            }
+                            if err_msg.is_none()
+                                && let Err(msg) = self.verify_glues_intact(
+                                    pre_snapshot,
+                                    &solved,
+                                    fp_id,
+                                    locked,
+                                    &primary_label,
+                                )
+                            {
+                                err_msg = Some(msg);
+                            }
+                            if let Some(warn) = err_msg {
+                                // Smooth parallel-sliding fallback for 2-edge corner handles on Rect / L:
+                                // When one incident wall of a corner (e.g. LTopRight's glued inner vertical
+                                // wall against a double-glued area-locked room) is blocked, still allow the
+                                // corner to glide smoothly along the other free wall!
+                                let mut slid = false;
+                                if let Some((h_a, h_b)) = g0.split_corner_handle(*handle)
+                                    && let Some(cur_g) =
+                                        self.project.footprint(fp_id).map(|f| f.geometry.clone())
+                                {
+                                    let cur_snapshot = self.project.clone();
+                                    let try_a = self.evaluate_handle_resize_step(
+                                        &cur_snapshot,
+                                        fp_id,
+                                        h_a,
+                                        &cur_g,
+                                        world,
+                                        *p0,
+                                        locked,
+                                        target_area,
+                                        &primary_label,
+                                        snap_on,
+                                        settings,
+                                    );
+                                    let try_b = self.evaluate_handle_resize_step(
+                                        &cur_snapshot,
+                                        fp_id,
+                                        h_b,
+                                        &cur_g,
+                                        world,
+                                        *p0,
+                                        locked,
+                                        target_area,
+                                        &primary_label,
+                                        snap_on,
+                                        settings,
+                                    );
+                                    let chosen = match (try_a, try_b) {
+                                        (Ok(a), Err(_)) => Some(a),
+                                        (Err(_), Ok(b)) => Some(b),
+                                        (Ok(a), Ok(b)) => {
+                                            let da = a
+                                                .solved
+                                                .get(fp_id)
+                                                .map(|g| g.bbox().center().dist(cur_g.bbox().center()))
+                                                .unwrap_or(0.0);
+                                            let db = b
+                                                .solved
+                                                .get(fp_id)
+                                                .map(|g| g.bbox().center().dist(cur_g.bbox().center()))
+                                                .unwrap_or(0.0);
+                                            Some(if da >= db { a } else { b })
+                                        }
+                                        (Err(_), Err(_)) => None,
+                                    };
+                                    if let Some(ResizeEvalResult {
+                                        solved: sub_solved,
+                                        snaps: sub_snaps,
+                                        drift: sub_drift,
+                                    }) = chosen
+                                    {
+                                        let next_primary =
+                                            sub_solved.get(fp_id).cloned().unwrap_or_else(|| cur_g.clone());
+                                        let deadlocked_at_start =
+                                            next_primary == cur_g && next_primary == *g0;
+                                        self.active_snaps = sub_snaps;
+                                        self.poly_drag_rejected = false;
+                                        self.live_drift = sub_drift;
+                                        for (id, next_g) in sub_solved {
+                                            if let Some(fp) = self.project.footprint_mut(&id) {
+                                                fp.geometry = next_g;
+                                            }
+                                        }
+                                        self.glue_drag_warning =
+                                            if deadlocked_at_start { Some(warn.clone()) } else { None };
+                                        slid = true;
+                                    }
+                                }
+                                if !slid {
+                                    self.glue_drag_warning = Some(warn);
+                                }
+                            } else {
+                                self.glue_drag_warning = None;
+                                self.poly_drag_rejected = false;
+                                self.live_drift = None;
+                                for (id, next_g) in solved {
+                                    if let Some(fp) = self.project.footprint_mut(&id) {
+                                        fp.geometry = next_g;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            DragGesture::GlueWallDrag {
+                p0,
+                primary_wall,
+                plane_normal,
+                seam_origin,
+                seam_half_span,
+                pre_snapshot,
+                moved,
+            } => {
+                if world.dist(*p0) * vp.zoom > 1.5 {
+                    *moved = true;
+                }
+                if *moved {
+                    let comp = self.glued_wall_plane_component(primary_wall);
+                    let exclude: Vec<String> = comp.iter().map(|w| w.fp_id.clone()).collect();
+                    let raw_delta = (world.x - seam_origin.x) * plane_normal.x
+                        + (world.y - seam_origin.y) * plane_normal.y;
+                    let snapped_delta = if snap_on {
+                        use crate::geometry::SnapProvider;
+                        let mut snap_ctx = self.build_snap_ctx(&exclude, true, settings);
+                        let d = snap_ctx.snap_along_axis(
+                            *seam_origin,
+                            *plane_normal,
+                            raw_delta,
+                            *seam_half_span,
+                            f64::NEG_INFINITY,
+                            f64::INFINITY,
                         );
                         self.active_snaps = snap_ctx.take_hits();
-                        r
+                        d
                     } else {
-                        let mut no_snap = NoSnap;
-                        ShapeGeometry::drag_handle(
-                            g0,
-                            *handle,
-                            world,
-                            *p0,
-                            locked,
-                            target_area,
-                            &mut no_snap,
-                        )
+                        raw_delta
                     };
-                    if !res.rejected {
-                        self.poly_drag_rejected = false;
-                        if let Some(fp) = self.project.footprint_mut(fp_id) {
-                            fp.geometry = res.geometry;
+                    let target_pt = Vec2::new(
+                        seam_origin.x + plane_normal.x * snapped_delta,
+                        seam_origin.y + plane_normal.y * snapped_delta,
+                    );
+                    let (primary_locked, primary_label) = pre_snapshot
+                        .footprint(&primary_wall.fp_id)
+                        .map(|fp| (fp.area_lock, fp.label.clone()))
+                        .unwrap_or((false, "Room".into()));
+                    let mut solved = HashMap::new();
+                    let solve_res = self
+                        .solve_coupled_wall_plane(
+                            pre_snapshot,
+                            &comp,
+                            target_pt,
+                            None,
+                            &mut solved,
+                        )
+                        .and_then(|()| {
+                            self.verify_glues_intact(
+                                pre_snapshot,
+                                &solved,
+                                &primary_wall.fp_id,
+                                primary_locked,
+                                &primary_label,
+                            )
+                        });
+                    match solve_res {
+                        Ok(()) => {
+                            self.glue_drag_warning = None;
+                            self.live_drift = None;
+                            for (id, next_g) in solved {
+                                if let Some(fp) = self.project.footprint_mut(&id) {
+                                    fp.geometry = next_g;
+                                }
+                            }
                         }
-                        self.live_drift = res.drift;
-                    } else if matches!(g0, ShapeGeometry::Poly { .. }) {
-                        self.poly_drag_rejected = true;
+                        Err(warn) => {
+                            self.glue_drag_warning = Some(warn);
+                        }
                     }
                 }
             }
             DragGesture::Rotate {
-                fp_id,
                 pivot,
                 base_angle,
                 start_pointer_angle,
-                g0,
+                orig_geoms,
                 moved,
                 live_angle_rad,
                 snapped_45,
@@ -1950,9 +3368,34 @@ impl EditorState {
                     *live_angle_rad = target;
                     *snapped_45 = did_snap;
                     let applied_delta = target - *base_angle;
-                    if let Some(fp) = self.project.footprint_mut(fp_id) {
-                        fp.geometry = g0.rotate_around(*pivot, applied_delta);
+                    for (id, orig_g) in orig_geoms.iter() {
+                        if let Some(fp) = self.project.footprint_mut(id) {
+                            fp.geometry = orig_g.rotate_around(*pivot, applied_delta);
+                        }
                     }
+                }
+            }
+            DragGesture::MoveRoomLabel {
+                fp_id,
+                start_anchor,
+                p0,
+                moved,
+                ..
+            } => {
+                let dx = world.x - p0.x;
+                let dy = world.y - p0.y;
+                if dx.hypot(dy) * vp.zoom > 1.5 {
+                    *moved = true;
+                }
+                if *moved
+                    && let Some(fp) = self.project.footprint_mut(fp_id)
+                {
+                    let raw = Vec2::new(start_anchor.x + dx, start_anchor.y + dy);
+                    let clamped = fp.geometry.clamp_point_inside(raw);
+                    let auto_c = fp.geometry.center();
+                    let rot = fp.geometry.rotation();
+                    let local = rotate_pt(clamped, auto_c, -rot);
+                    fp.label_offset = Some(Vec2::new(local.x - auto_c.x, local.y - auto_c.y));
                 }
             }
             DragGesture::Draw {
@@ -1962,15 +3405,7 @@ impl EditorState {
             } => {
                 let end = if snap_on {
                     use crate::geometry::SnapProvider;
-                    let mut snap_ctx = SnapContext::build(
-                        &self.project,
-                        &self.active_floor_id,
-                        &[],
-                        true,
-                        settings.grid,
-                        settings.grid_step_m,
-                        vp.zoom,
-                    );
+                    let mut snap_ctx = self.build_snap_ctx(&[], true, settings);
                     let pt = snap_ctx.snap_point(world);
                     self.active_snaps = snap_ctx.take_hits();
                     pt
@@ -2136,6 +3571,7 @@ impl EditorState {
         let gesture = self.gesture.take()?;
         self.active_snaps.clear();
         self.poly_drag_rejected = false;
+        self.glue_drag_warning = None;
 
         match gesture {
             DragGesture::Pan { .. } => None,
@@ -2149,7 +3585,17 @@ impl EditorState {
                 moved,
                 ..
             }
+            | DragGesture::GlueWallDrag {
+                pre_snapshot,
+                moved,
+                ..
+            }
             | DragGesture::Rotate {
+                pre_snapshot,
+                moved,
+                ..
+            }
+            | DragGesture::MoveRoomLabel {
                 pre_snapshot,
                 moved,
                 ..
@@ -2344,10 +3790,13 @@ impl EditorState {
         self.active_snaps.clear();
         self.live_drift = None;
         self.poly_drag_rejected = false;
+        self.glue_drag_warning = None;
         match gesture {
             DragGesture::Move { pre_snapshot, .. }
             | DragGesture::Resize { pre_snapshot, .. }
+            | DragGesture::GlueWallDrag { pre_snapshot, .. }
             | DragGesture::Rotate { pre_snapshot, .. }
+            | DragGesture::MoveRoomLabel { pre_snapshot, .. }
             | DragGesture::AnnotMove { pre_snapshot, .. }
             | DragGesture::AnnotHandleDrag { pre_snapshot, .. } => {
                 self.project = pre_snapshot;
@@ -2463,6 +3912,7 @@ impl EditorState {
             .flat_map(|f| f.rooms.iter().map(|r| r.fp_id.clone()))
             .collect();
         self.project.footprints.retain(|fp| referenced.contains(&fp.id));
+        self.project.prune_invalid_glues();
 
         let next_idx = idx.saturating_sub(1).min(self.project.floors.len() - 1);
         let after_fl = self.project.floors[next_idx].id.clone();
@@ -2496,9 +3946,10 @@ impl EditorState {
         if fp_ids.is_empty() {
             return;
         }
+        let cluster_ids = self.glued_room_cluster(&fp_ids);
         let before = self.project.clone();
         let fl = self.active_floor_id.clone();
-        for id in fp_ids {
+        for id in cluster_ids {
             if let Some(fp) = self.project.footprint_mut(&id) {
                 fp.geometry = fp.geometry.translate(dx, dy);
             }
@@ -2527,6 +3978,288 @@ impl EditorState {
         self.selection = vec![new_pr_id];
         self.commit_snapshot(before, fl.clone(), fl);
         Some(Toast::success("Room duplicated"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Copy & Paste (Revit-style ghost outline following cursor, bottom-left anchor)
+    // -------------------------------------------------------------------------
+
+    /// Copy selected room(s) or selected annotation(s) onto the in-app clipboard.
+    pub fn copy_selection(&mut self) -> Option<Toast> {
+        let floor = self.active_floor()?.clone();
+
+        if !self.selected_annotations.is_empty() {
+            let mut items = Vec::new();
+            let mut acc_bb: Option<BBox> = None;
+            for an_id in &self.selected_annotations {
+                if let Some(an) = floor.annotations.iter().find(|a| &a.id == an_id) {
+                    let mut cloned = an.clone();
+                    // Detach any geometry-pinned text leader while preserving its live world tip
+                    // so pasting moves the text & leader cleanly together.
+                    if let AnnotationKind::Text {
+                        has_leader: true,
+                        leader_tip,
+                        leader_attach,
+                        ..
+                    } = &mut cloned.kind
+                        && leader_attach.is_some()
+                    {
+                        let tip = an.resolved_leader_tip(&self.project, &self.active_floor_id);
+                        *leader_tip = tip;
+                        *leader_attach = None;
+                    }
+                    let bb = cloned.bbox();
+                    acc_bb = Some(match acc_bb {
+                        None => bb,
+                        Some(prev) => prev.union(bb),
+                    });
+                    items.push(cloned);
+                }
+            }
+            if items.is_empty() {
+                return None;
+            }
+            let count = items.len();
+            self.clipboard = Some(ClipboardContent::Annotations {
+                items,
+                bbox: acc_bb.unwrap_or(BBox {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                }),
+            });
+            return Some(Toast::info(if count == 1 {
+                "Copied 1 annotation (Ctrl+V to paste)".into()
+            } else {
+                format!("Copied {count} annotations (Ctrl+V to paste)")
+            }));
+        }
+
+        if !self.selection.is_empty() {
+            let mut items: Vec<(Footprint, PresenceRole)> = Vec::new();
+            let mut fp_index: HashMap<String, usize> = HashMap::new();
+            let mut acc_bb: Option<BBox> = None;
+            for pr_id in &self.selection {
+                if let Some(pr) = floor.rooms.iter().find(|r| &r.id == pr_id)
+                    && let Some(fp) = self.project.footprint(&pr.fp_id)
+                    && !fp_index.contains_key(&fp.id)
+                {
+                    let idx = items.len();
+                    fp_index.insert(fp.id.clone(), idx);
+                    let bb = fp.geometry.bbox();
+                    acc_bb = Some(match acc_bb {
+                        None => bb,
+                        Some(prev) => prev.union(bb),
+                    });
+                    items.push((fp.clone(), pr.role));
+                }
+            }
+            if items.is_empty() {
+                return None;
+            }
+            // Preserve internal glues between rooms that were copied together!
+            let mut internal_glues = Vec::new();
+            for g in &self.project.glues {
+                if let (Some(&ia), Some(&ib)) =
+                    (fp_index.get(&g.a.fp_id), fp_index.get(&g.b.fp_id))
+                {
+                    internal_glues.push((ia, g.a.edge_index, ib, g.b.edge_index));
+                }
+            }
+            let count = items.len();
+            self.clipboard = Some(ClipboardContent::Rooms {
+                items,
+                internal_glues,
+                bbox: acc_bb.unwrap_or(BBox {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                }),
+            });
+            return Some(Toast::info(if count == 1 {
+                "Copied 1 room (Ctrl+V to paste)".into()
+            } else {
+                format!("Copied {count} rooms (Ctrl+V to paste)")
+            }));
+        }
+
+        None
+    }
+
+    /// Enter Revit-style interactive ghost paste mode where the bottom-left corner of the copied
+    /// bounding box tracks the cursor until left-click (or Esc to cancel).
+    pub fn begin_paste(&mut self, settings: &AppSettings) -> Option<Toast> {
+        let clip_bbox = self.clipboard.as_ref()?.bbox();
+        self.cancel_gesture();
+        self.free_draw_draft = None;
+        self.exit_poly_vertex_edit();
+        self.pending_text_placement = None;
+        self.pending_glue_wall = None;
+        self.tool = Tool::Select;
+
+        let initial_world = self.cursor_world.unwrap_or_else(|| {
+            if let Some((cw, ch)) = self.canvas_size {
+                self.viewport().s2w(cw * 0.5, ch * 0.5)
+            } else {
+                Vec2::new(clip_bbox.x + 1.0, clip_bbox.max_y() + 1.0)
+            }
+        });
+        self.paste_preview = Some(PastePreview {
+            anchor: initial_world,
+        });
+        self.update_paste_preview(initial_world, settings);
+        None
+    }
+
+    pub fn cancel_paste(&mut self) -> bool {
+        if self.paste_preview.take().is_some() {
+            self.active_snaps.clear();
+            return true;
+        }
+        false
+    }
+
+    /// Update the live paste ghost anchor from the raw cursor world point.
+    /// Snaps ONLY the bottom-left bounding-box anchor point (cursor) when pasting rooms;
+    /// strictly NO snapping when pasting annotations!
+    pub fn update_paste_preview(&mut self, world: Vec2, settings: &AppSettings) {
+        let Some(ref clip) = self.clipboard else {
+            self.paste_preview = None;
+            self.active_snaps.clear();
+            return;
+        };
+        let is_rooms = clip.is_rooms();
+        let anchor = if is_rooms && settings.snap && !self.alt_held {
+            use crate::geometry::SnapProvider;
+            let mut snap_ctx = self.build_snap_ctx(&[], true, settings);
+            let pt = snap_ctx.snap_point(world);
+            self.active_snaps = snap_ctx.take_hits();
+            pt
+        } else {
+            self.active_snaps.clear();
+            world
+        };
+        self.paste_preview = Some(PastePreview { anchor });
+    }
+
+    /// Place the clipboard contents at the current paste preview anchor in one undoable step.
+    pub fn commit_paste(&mut self) -> Option<Toast> {
+        let preview = self.paste_preview.take()?;
+        self.active_snaps.clear();
+        let clip = self.clipboard.clone()?;
+        let before = self.project.clone();
+        let fl_id = self.active_floor_id.clone();
+
+        match clip {
+            ClipboardContent::Rooms {
+                items,
+                internal_glues,
+                bbox,
+            } => {
+                // Bottom-left corner of bbox = (bbox.x, bbox.max_y()) maps directly to `preview.anchor`!
+                let dx = preview.anchor.x - bbox.x;
+                let dy = preview.anchor.y - bbox.max_y();
+                let mut new_fp_ids = Vec::with_capacity(items.len());
+                let mut new_pr_ids = Vec::with_capacity(items.len());
+                for (orig_fp, role) in items {
+                    let mut fp = orig_fp;
+                    fp.id = new_id("fp");
+                    fp.geometry = fp.geometry.translate(dx, dy);
+                    let fp_id = fp.id.clone();
+                    let pr = Presence::new(&fp_id, role);
+                    let pr_id = pr.id.clone();
+                    self.project.footprints.push(fp);
+                    if let Some(floor) = self.project.floor_mut(&fl_id) {
+                        floor.rooms.push(pr);
+                    }
+                    new_fp_ids.push(fp_id);
+                    new_pr_ids.push(pr_id);
+                }
+                for (ia, ea, ib, eb) in internal_glues {
+                    if let (Some(fa), Some(fb)) = (new_fp_ids.get(ia), new_fp_ids.get(ib)) {
+                        self.project.glues.push(WallGlue::new(
+                            WallRef {
+                                fp_id: fa.clone(),
+                                edge_index: ea,
+                            },
+                            WallRef {
+                                fp_id: fb.clone(),
+                                edge_index: eb,
+                            },
+                        ));
+                    }
+                }
+                let count = new_pr_ids.len();
+                self.selected_annotations.clear();
+                self.selection = new_pr_ids;
+                self.commit_snapshot(before, fl_id.clone(), fl_id);
+                Some(Toast::success(if count == 1 {
+                    "Pasted 1 room".into()
+                } else {
+                    format!("Pasted {count} rooms")
+                }))
+            }
+            ClipboardContent::Annotations { items, bbox } => {
+                let dx = preview.anchor.x - bbox.x;
+                let dy = preview.anchor.y - bbox.max_y();
+                let mut new_ids = Vec::with_capacity(items.len());
+                for orig_an in items {
+                    let mut an = orig_an;
+                    an.id = new_id("an");
+                    an.translate(dx, dy);
+                    let id = an.id.clone();
+                    if let Some(floor) = self.project.floor_mut(&fl_id) {
+                        floor.annotations.push(an);
+                    }
+                    new_ids.push(id);
+                }
+                let count = new_ids.len();
+                self.selection.clear();
+                self.selected_annotations = new_ids;
+                self.commit_snapshot(before, fl_id.clone(), fl_id);
+                Some(Toast::success(if count == 1 {
+                    "Pasted 1 annotation".into()
+                } else {
+                    format!("Pasted {count} annotations")
+                }))
+            }
+        }
+    }
+
+    /// Reset a room's custom label/dims/area position back to automatic centering.
+    pub fn reset_room_label_position(&mut self, fp_id: &str) -> bool {
+        let has_offset = self
+            .project
+            .footprint(fp_id)
+            .is_some_and(|f| f.label_offset.is_some());
+        if !has_offset {
+            return false;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(fp) = self.project.footprint_mut(fp_id) {
+            fp.label_offset = None;
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+        true
+    }
+
+    /// Collapse any intermediate undo snapshots recorded since `(before_project, before_floor_id, prev_undo_len)`
+    /// into ONE single clean undo step (used by the Properties panel's Apply button / mouse-exit batch commit).
+    pub fn collapse_history_since(
+        &mut self,
+        before_project: Project,
+        before_floor_id: String,
+        prev_undo_len: usize,
+    ) {
+        if self.project == before_project {
+            return;
+        }
+        self.history.truncate_undo(prev_undo_len);
+        let after_fl = self.active_floor_id.clone();
+        self.commit_snapshot(before_project, before_floor_id, after_fl);
     }
 
     pub fn rename_footprint(&mut self, fp_id: &str, new_label: &str) {
@@ -2615,6 +4348,12 @@ impl EditorState {
             return Err("Area lock is not available for free-draw rooms".into());
         }
         let (new_geom, exact) = fp.geometry.scale_to_area(target_sqm);
+        let mut proposed = HashMap::new();
+        proposed.insert(fp_id.to_string(), new_geom.clone());
+        if let Err(msg) = self.verify_glues_intact(&self.project, &proposed, fp_id, true, &fp.label)
+        {
+            return Err(format!("{msg} — unglue walls first"));
+        }
         let before = self.project.clone();
         let fl = self.active_floor_id.clone();
         if let Some(m) = self.project.footprint_mut(fp_id) {
@@ -2839,6 +4578,14 @@ impl EditorState {
 
         if new_geom == fp.geometry {
             return Ok(None);
+        }
+
+        let mut proposed = HashMap::new();
+        proposed.insert(fp_id.to_string(), new_geom.clone());
+        if let Err(msg) =
+            self.verify_glues_intact(&self.project, &proposed, fp_id, locked, &fp.label)
+        {
+            return Err(format!("{msg} — unglue walls first"));
         }
 
         let before = self.project.clone();
@@ -3249,6 +4996,7 @@ impl EditorState {
             }
         }
 
+        self.project.prune_invalid_glues();
         self.selection.clear();
         self.live_drift = None;
         self.commit_snapshot(before, fl.clone(), fl);
@@ -3344,8 +5092,9 @@ impl EditorState {
     // -------------------------------------------------------------------------
 
     pub fn add_text_annotation(&mut self, world: Vec2, content: &str) -> Option<String> {
-        let trimmed = content.trim();
-        if trimmed.is_empty() {
+        let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+        let trimmed = normalized.trim_end_matches('\n');
+        if trimmed.trim().is_empty() {
             return None;
         }
         let before = self.project.clone();
@@ -3368,6 +5117,8 @@ impl EditorState {
                 leader_tip,
                 leader_arrow: self.annot_config.text_leader_arrow,
                 leader_attach,
+                leader_gap: self.annot_config.text_leader_gap,
+                leader_text_attach: self.annot_config.text_leader_text_attach,
             },
         );
         let id = an.id.clone();
@@ -3380,8 +5131,9 @@ impl EditorState {
     }
 
     pub fn update_annotation_text(&mut self, annot_id: &str, content: &str) {
-        let trimmed = content.trim();
-        if trimmed.is_empty() {
+        let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+        let trimmed = normalized.trim_end_matches('\n');
+        if trimmed.trim().is_empty() {
             return;
         }
         let unchanged = self
@@ -3890,6 +5642,57 @@ impl EditorState {
         }
     }
 
+    pub fn set_selected_annotations_text_leader_gap(&mut self, gap_px: f64) {
+        if self.selected_annotations.is_empty() || !gap_px.is_finite() {
+            return;
+        }
+        let clamped = gap_px.clamp(0.0, 200.0);
+        let ids: HashSet<String> = self.selected_annotations.iter().cloned().collect();
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let mut changed = false;
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            for an in &mut floor.annotations {
+                if ids.contains(&an.id)
+                    && let AnnotationKind::Text { leader_gap, .. } = &mut an.kind
+                    && (*leader_gap - clamped).abs() > 1e-4
+                {
+                    *leader_gap = clamped;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.commit_snapshot(before, fl.clone(), fl);
+        }
+    }
+
+    pub fn set_selected_annotations_text_leader_attach(&mut self, attach: LeaderTextAttachment) {
+        if self.selected_annotations.is_empty() {
+            return;
+        }
+        let ids: HashSet<String> = self.selected_annotations.iter().cloned().collect();
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let mut changed = false;
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            for an in &mut floor.annotations {
+                if ids.contains(&an.id)
+                    && let AnnotationKind::Text {
+                        leader_text_attach, ..
+                    } = &mut an.kind
+                    && *leader_text_attach != attach
+                {
+                    *leader_text_attach = attach;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.commit_snapshot(before, fl.clone(), fl);
+        }
+    }
+
     pub fn set_selected_annotations_symbol_style(
         &mut self,
         symbol: Option<SymbolKind>,
@@ -3980,6 +5783,7 @@ impl EditorState {
         if self.free_draw_draft.is_some() {
             return self.free_draw_undo_vertex();
         }
+        self.cancel_paste();
         self.cancel_gesture();
         let current = self.project.clone();
         let cur_fl = self.active_floor_id.clone();
@@ -3996,6 +5800,7 @@ impl EditorState {
     }
 
     pub fn redo(&mut self) -> Option<Toast> {
+        self.cancel_paste();
         self.cancel_gesture();
         let current = self.project.clone();
         let cur_fl = self.active_floor_id.clone();

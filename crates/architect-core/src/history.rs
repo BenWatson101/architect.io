@@ -57,6 +57,10 @@ impl HistoryStack {
         self.redo_stack.clear();
     }
 
+    pub fn truncate_undo(&mut self, len: usize) {
+        self.undo_stack.truncate(len);
+    }
+
     /// Record a committed edit: stores the pre-edit snapshot along with the floor active
     /// before and after the edit. Clears any redo branch.
     pub fn push(

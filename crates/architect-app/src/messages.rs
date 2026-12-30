@@ -4,8 +4,11 @@ use architect_core::editor::{LayerAction, Tool};
 use architect_core::export::{
     ExportFormat, ExportScope, PageOrientation, PageSizePreset, PaperUnit, PngScale,
 };
-use architect_core::model::{ArrowEnd, PresenceRole, Project, SymbolKind};
+use architect_core::model::{
+    ArrowEnd, LeaderTextAttachment, PresenceRole, Project, SymbolKind,
+};
 use architect_core::units::{format_grid_step, UnitSystem};
+use iced::widget::text_editor;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -220,9 +223,17 @@ pub enum Message {
     InlineCanvasLabelChanged(String),
     CommitInlineCanvasLabel,
     CancelInlineCanvasLabel,
-    InlineAnnotTextChanged(String),
+    InlineAnnotTextAction(text_editor::Action),
     CommitInlineAnnotText,
     CancelInlineAnnotText,
+
+    // --- Copy & Paste (Revit-style ghost outline placement) ---
+    CopySelection,
+    StartPaste,
+
+    // --- Properties Panel Apply / Hover Exit ---
+    ApplyInspectorChanges,
+    InspectorPointerExited,
 
     // --- Free-Draw Polygon Vertex Editing ---
     EnterPolyVertexEdit,
@@ -242,22 +253,21 @@ pub enum Message {
     // --- Per-Floor Annotations ---
     SetAnnotColor(String),
     AnnotHexChanged(String),
-    CommitAnnotHex,
     SetAnnotStrokeWidth(f64),
     SetAnnotLineStartArrow(ArrowEnd),
     SetAnnotLineEndArrow(ArrowEnd),
     ToggleAnnotLineDashed(bool),
-    AnnotTextContentChanged(String),
-    CommitAnnotTextContent,
+    AnnotTextEditorAction(text_editor::Action),
     SetAnnotTextSize(f64),
     ToggleAnnotTextBold(bool),
     ToggleAnnotTextLeader(bool),
     SetAnnotTextLeaderArrow(ArrowEnd),
+    AnnotLeaderGapChanged(String),
+    SetAnnotLeaderTextAttach(LeaderTextAttachment),
     DetachAnnotTextLeader,
     SetAnnotSymbolKind(SymbolKind),
     ToggleAnnotSymbolFilled(bool),
     AnnotSymbolRotChanged(String),
-    CommitAnnotSymbolRot,
     DeleteSelectedAnnotation,
 
     // --- Inspector: Floor / Rooms / Categories ---
@@ -279,16 +289,16 @@ pub enum Message {
 
     // --- Inspector: Selected Room ---
     RoomLabelChanged(String),
-    CommitRoomLabel,
     AssignCategory(CategoryChoice),
     GeomFieldChanged(GeomFieldKey, String),
-    CommitGeomField(GeomFieldKey),
     ToggleAreaLock(bool),
     AreaTargetChanged(String),
-    CommitAreaTarget,
+    UnglueWall(String),
+    UnglueAllForRoom(String),
     ToggleRoomShowLabel(bool),
     ToggleRoomShowDims(bool),
     ToggleRoomShowArea(bool),
+    ResetRoomLabelPosition,
     DuplicateRoom,
     ReorderLayer(LayerAction),
 

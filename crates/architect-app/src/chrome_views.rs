@@ -14,7 +14,7 @@ use architect_core::units::{format_area, format_length, UnitSystem, GRID_PRESETS
 use iced::alignment;
 use iced::widget::{
     button, checkbox, column, container, mouse_area, pick_list, row, scrollable, space, text,
-    text_input, tooltip,
+    text_editor, text_input, tooltip,
 };
 use iced::{Color, Element, Font, Length, Padding};
 
@@ -362,6 +362,7 @@ pub fn view_tool_rail<'a>(active_tool: Tool) -> Element<'a, Message> {
             Tool::Tri => icons::triangle(16.0, col),
             Tool::L => icons::l_shape(16.0, col),
             Tool::FreeDraw => icons::free_draw(16.0, col),
+            Tool::Glue => icons::glue(16.0, col),
             Tool::AnnotLine => icons::annot_line(16.0, col),
             Tool::AnnotText => icons::annot_text(16.0, col),
             Tool::AnnotScribble => icons::annot_scribble(16.0, col),
@@ -409,6 +410,11 @@ pub fn view_tool_rail<'a>(active_tool: Tool) -> Element<'a, Message> {
             Tool::FreeDraw,
             "P",
             "Free-draw room — click corners, close on start point (P)"
+        ),
+        tool_btn(
+            Tool::Glue,
+            "G",
+            "Glue / unglue walls — click shared seam or two parallel walls (G)"
         ),
         container(space::horizontal())
             .width(Length::Fixed(28.0))
@@ -904,36 +910,45 @@ pub fn view_poly_context_menu<'a>(
 pub fn view_inline_annot_text<'a>(
     screen_x: f32,
     screen_y: f32,
-    buf: &'a str,
+    content: &'a text_editor::Content,
 ) -> Element<'a, Message> {
+    let editor = text_editor(content)
+        .placeholder("Type note… (Enter for new line)")
+        .on_action(Message::InlineAnnotTextAction)
+        .padding([5, 7])
+        .size(13)
+        .height(Length::Fixed(68.0))
+        .style(theme::paper_text_editor_style);
+
     let input = container(
-        row![
-            text_input("Type note…", buf)
-                .id("canvas-inline-annot-text")
-                .on_input(Message::InlineAnnotTextChanged)
-                .on_submit(Message::CommitInlineAnnotText)
-                .padding([5, 8])
-                .size(13)
-                .width(Length::Fixed(188.0))
-                .style(theme::paper_input_style),
-            button(text("OK").size(11))
-                .padding([5, 9])
-                .style(theme::btn_primary)
-                .on_press(Message::CommitInlineAnnotText),
-            button(text("×").size(11))
-                .padding([5, 7])
-                .style(theme::btn_ghost)
-                .on_press(Message::CancelInlineAnnotText),
+        column![
+            editor,
+            row![
+                text("Ctrl+Enter to place")
+                    .size(10)
+                    .color(theme::INK_MUTED),
+                space::horizontal(),
+                button(text("Cancel").size(10.5).color(theme::INK_MUTED))
+                    .padding([4, 8])
+                    .style(theme::btn_paper_action)
+                    .on_press(Message::CancelInlineAnnotText),
+                button(text("OK").size(11))
+                    .padding([4, 11])
+                    .style(theme::btn_primary)
+                    .on_press(Message::CommitInlineAnnotText),
+            ]
+            .spacing(5)
+            .align_y(alignment::Vertical::Center),
         ]
-        .spacing(4)
-        .align_y(alignment::Vertical::Center),
+        .spacing(5),
     )
-    .padding(4)
+    .padding(6)
+    .width(Length::Fixed(236.0))
     .style(|_| container::Style {
         background: Some(iced::Background::Color(Color::WHITE)),
         border: iced::Border {
             color: theme::ACCENT,
-            width: 1.0,
+            width: 1.2,
             radius: 6.0.into(),
         },
         shadow: iced::Shadow {
@@ -944,8 +959,8 @@ pub fn view_inline_annot_text<'a>(
         ..Default::default()
     });
 
-    let pad_left = (screen_x - 105.0).max(8.0);
-    let pad_top = (screen_y - 20.0).max(8.0);
+    let pad_left = (screen_x - 118.0).max(8.0);
+    let pad_top = (screen_y - 38.0).max(8.0);
 
     container(input)
         .padding(Padding {
@@ -1074,6 +1089,10 @@ pub fn view_help_modal<'a>() -> Element<'a, Message> {
                         "Use the MARK section on the left rail to add Lines/Arrows (A), Text Notes (X), Scribbles (B), Highlighters (H), and Symbols (S) including the Break Arrow and filled/unfilled shapes. Annotations are stored per floor, never snap, can be colored freely in the inspector, and can be toggled on/off in the bottom status bar."
                     ),
                     section(
+                        "GLUEING ROOM WALLS (LOCKED SHARED WALLS)",
+                        "Select Glue (G) and click any touching shared wall between two non-circle rooms to glue or unglue it in one click (or click two parallel walls on separate rooms). Dragging either room's handle or the glued seam grows one room while shrinking the other — and warns at your cursor if a room's locked area blocks the wall."
+                    ),
+                    section(
                         "SIGNATURE FEATURE: FOOTPRINT AREA LOCK",
                         "Lock a room's total area in the inspector — its area value turns bold green inside the room description. Dragging one dimension automatically compensates the other so area stays exact. Area lock is out of scope for free-draw rooms."
                     ),
@@ -1081,7 +1100,7 @@ pub fn view_help_modal<'a>() -> Element<'a, Message> {
                         .size(11)
                         .color(theme::ACCENT_HOVER),
                     column![
-                        shortcut("V / R / C / T / L / P", "Select / Rect / Circle / Tri / L-Room / Free-Draw"),
+                        shortcut("V / R / C / T / L / P / G", "Select / Rect / Circle / Tri / L-Room / Free-Draw / Glue"),
                         shortcut("A / X / B / H / S", "Annotate: Line / Text / Scribble / Highlighter / Symbol"),
                         shortcut("Drag knob above room", "Rotate room (snaps to 45°; Alt for free rotation)"),
                         shortcut("Double-click room", "Rename room inline (or edit vertices on Free-Draw rooms)"),
@@ -1092,6 +1111,7 @@ pub fn view_help_modal<'a>() -> Element<'a, Message> {
                         shortcut("Mouse Wheel / F", "Zoom at cursor (5% – 800%) / Fit plan (capped 100%)"),
                         shortcut("Alt (hold)", "Suppress snapping during current drag"),
                         shortcut("Arrow / Shift", "Nudge selected room(s) by 0.10 m / 1.00 m"),
+                        shortcut("Ctrl + C / Ctrl + V", "Copy & ghost-paste selected room(s) or annotation(s)"),
                         shortcut("Ctrl + A / Ctrl + D", "Select all rooms / Duplicate anchor room"),
                         shortcut("Delete / Backsp", "Delete selected annotation or room(s) on floor"),
                         shortcut("Ctrl+Z / Ctrl+Y", "Undo / Redo (also deletes last vertex while sketching)"),

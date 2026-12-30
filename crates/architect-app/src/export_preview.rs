@@ -14,7 +14,10 @@ use architect_core::export::{
     is_drifted, ExportFormat, ExportOptions, ExportPanelLayout, ExportScope, ExportSheetLayout,
     ExportTitleBlockLayout,
 };
-use architect_core::geometry::{compute_leader_elbow, symbol_primitives, SymbolPrimitive};
+use architect_core::geometry::{
+    compute_leader_elbow_box, multiline_text_metrics, symbol_primitives, text_lines,
+    SymbolPrimitive,
+};
 use architect_core::model::{
     Annotation, AnnotationKind, AppSettings, ArrowEnd, PresenceRole, Project, ShapeGeometry, Vec2,
 };
@@ -844,7 +847,7 @@ fn draw_preview_panel(
                     settings.show_dims && fp.show_dims && pr.role == PresenceRole::Occupied;
                 let show_area =
                     settings.show_area && fp.show_area && pr.role == PresenceRole::Occupied;
-                let center = w2p(fp.geometry.center());
+                let center = w2p(fp.label_anchor());
 
                 if pr.role == PresenceRole::OpenToBelow {
                     if show_label && open_sz >= 4.5 {
@@ -1320,21 +1323,26 @@ fn draw_preview_annotation(
             bold,
             has_leader,
             leader_arrow,
+            leader_gap,
+            leader_text_attach,
             ..
         } => {
             let eff_sheet_fs = (*font_size * factor * text_scale).clamp(4.0, 120.0);
             let sz = (eff_sheet_fs * scale) as f32;
             let p = w2p(*pos);
+            let (text_hw, text_hh, line_h, attach_dy) =
+                multiline_text_metrics(content, f64::from(sz), 0.58, *leader_text_attach);
             if *has_leader
                 && let Some(tip_w) = an.resolved_leader_tip(project, floor_id)
             {
                 let tip_p = w2p(tip_w);
-                let text_hw = (content.chars().count().max(2) as f64 * f64::from(sz) * 0.58) * 0.5;
                 let shoulder = (if is_pdf_style { 10.0 } else { 14.0 }) * scale;
-                let gap = (if is_pdf_style { 4.5 } else { 6.0 }) * scale;
-                let (p0, elbow, p_tip) = compute_leader_elbow(
+                let gap = leader_gap.clamp(0.0, 200.0) * factor * scale;
+                let (p0, elbow, p_tip) = compute_leader_elbow_box(
                     (f64::from(p.x), f64::from(p.y)),
                     text_hw,
+                    text_hh,
+                    attach_dy,
                     (f64::from(tip_p.x), f64::from(tip_p.y)),
                     shoulder,
                     gap,
@@ -1372,16 +1380,23 @@ fn draw_preview_annotation(
                 } else {
                     Font::DEFAULT
                 };
-                frame.fill_text(Text {
-                    content: content.clone(),
-                    position: p,
-                    color: base_col,
-                    size: iced::Pixels(sz),
-                    font,
-                    align_x: iced::widget::text::Alignment::Center,
-                    align_y: alignment::Vertical::Center,
-                    ..Text::default()
-                });
+                let lines = text_lines(content);
+                let start_y = p.y - text_hh as f32 + (line_h * 0.5) as f32;
+                for (idx, line) in lines.into_iter().enumerate() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    frame.fill_text(Text {
+                        content: line.to_string(),
+                        position: Point::new(p.x, start_y + idx as f32 * line_h as f32),
+                        color: base_col,
+                        size: iced::Pixels(sz),
+                        font,
+                        align_x: iced::widget::text::Alignment::Center,
+                        align_y: alignment::Vertical::Center,
+                        ..Text::default()
+                    });
+                }
             }
         }
         AnnotationKind::Scribble { pts, highlighter } => {

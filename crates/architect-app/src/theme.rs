@@ -7,7 +7,7 @@
 use architect_core::color::hex_to_rgb;
 use architect_core::editor::ToastLevel;
 use iced::overlay::menu;
-use iced::widget::{button, checkbox, container, pick_list, text_input, toggler};
+use iced::widget::{button, checkbox, container, pick_list, text_editor, text_input, toggler};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
 // --- Graphite Desk Chrome ---
@@ -297,6 +297,34 @@ pub fn btn_secondary(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// Dark slate Properties-panel Apply button matching the Drafting Desk surface button aesthetic.
+pub fn btn_apply_panel(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, border, text) = match status {
+        button::Status::Active => (
+            Color::from_rgb(0.184, 0.208, 0.247),
+            Color::from_rgb(0.302, 0.341, 0.404),
+            Color::WHITE,
+        ),
+        button::Status::Hovered => (
+            Color::from_rgb(0.227, 0.255, 0.302),
+            ACCENT_HOVER,
+            Color::WHITE,
+        ),
+        button::Status::Pressed => (BG_CHROME, ACCENT, TEXT_PRIMARY),
+        button::Status::Disabled => (BG_CHROME, BORDER_SUBTLE, TEXT_MUTED),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: text,
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 5.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn btn_paper_action(_theme: &Theme, status: button::Status) -> button::Style {
     let (bg, border, text) = match status {
         button::Status::Active => (Color::WHITE, GRID_MAJOR, INK),
@@ -501,6 +529,45 @@ pub fn paper_input_style(_theme: &Theme, _status: text_input::Status) -> text_in
             radius: 4.0.into(),
         },
         icon: INK_MUTED,
+        placeholder: INK_MUTED,
+        value: INK,
+        selection: SELECTION_WASH,
+    }
+}
+
+pub fn text_editor_style(
+    _theme: &Theme,
+    status: text_editor::Status,
+) -> text_editor::Style {
+    let border_col = match status {
+        text_editor::Status::Focused { .. } => ACCENT_HOVER,
+        text_editor::Status::Hovered => TEXT_MUTED,
+        _ => BORDER_HAIRLINE,
+    };
+    text_editor::Style {
+        background: Background::Color(BG_DEEP),
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        placeholder: TEXT_MUTED,
+        value: TEXT_PRIMARY,
+        selection: ACCENT_SOFT,
+    }
+}
+
+pub fn paper_text_editor_style(
+    _theme: &Theme,
+    _status: text_editor::Status,
+) -> text_editor::Style {
+    text_editor::Style {
+        background: Background::Color(Color::WHITE),
+        border: Border {
+            color: ACCENT,
+            width: 1.5,
+            radius: 4.0.into(),
+        },
         placeholder: INK_MUTED,
         value: INK,
         selection: SELECTION_WASH,

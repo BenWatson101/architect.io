@@ -105,6 +105,11 @@ pub fn free_draw<'a>(size: f32, color: Color) -> svg::Svg<'a> {
     icon_widget(SVG, size, color)
 }
 
+pub fn glue<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a4.5 4.5 0 0 0 6.4 0l2.6-2.6a4.5 4.5 0 0 0-6.4-6.4L11 5.6"/><path d="M14 11a4.5 4.5 0 0 0-6.4 0L5 13.6a4.5 4.5 0 0 0 6.4 6.4L13 18.4"/></svg>"#;
+    icon_widget(SVG, size, color)
+}
+
 pub fn annot_line<'a>(size: f32, color: Color) -> svg::Svg<'a> {
     const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19L19 5"/><path d="M12 5h7v7"/></svg>"#;
     icon_widget(SVG, size, color)

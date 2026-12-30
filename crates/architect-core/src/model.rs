@@ -346,8 +346,49 @@ impl LeaderAttachment {
     }
 }
 
+/// Revit-style vertical attachment point where a leader connects to a (single- or multi-line) Text Note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaderTextAttachment {
+    /// Attach to the vertical middle of the first line.
+    Top,
+    /// Attach to the vertical middle of the entire text block (default).
+    #[default]
+    Middle,
+    /// Attach to the vertical middle of the last line.
+    Bottom,
+}
+
+impl LeaderTextAttachment {
+    pub const ALL: &'static [LeaderTextAttachment] = &[
+        LeaderTextAttachment::Top,
+        LeaderTextAttachment::Middle,
+        LeaderTextAttachment::Bottom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LeaderTextAttachment::Top => "Top line",
+            LeaderTextAttachment::Middle => "Middle",
+            LeaderTextAttachment::Bottom => "Bottom line",
+        }
+    }
+}
+
+impl std::fmt::Display for LeaderTextAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+pub const DEFAULT_LEADER_GAP_PX: f64 = 6.0;
+
 fn default_leader_arrow() -> ArrowEnd {
     ArrowEnd::FilledArrow
+}
+
+fn default_leader_gap() -> f64 {
+    DEFAULT_LEADER_GAP_PX
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -378,6 +419,12 @@ pub enum AnnotationKind {
         leader_arrow: ArrowEnd,
         #[serde(default)]
         leader_attach: Option<LeaderAttachment>,
+        /// Horizontal spacing (in logical px) between the text block and leader shoulder.
+        #[serde(default = "default_leader_gap")]
+        leader_gap: f64,
+        /// Revit-style vertical leader attachment point for multiline text (Top / Middle / Bottom).
+        #[serde(default)]
+        leader_text_attach: LeaderTextAttachment,
     },
     Scribble {
         pts: Vec<Vec2>,
@@ -450,12 +497,15 @@ impl Annotation {
                 pos,
                 font_size,
                 leader_tip,
+                leader_gap,
                 ..
             } => {
                 pos.is_finite()
                     && font_size.is_finite()
                     && *font_size >= 6.0
                     && *font_size <= 96.0
+                    && leader_gap.is_finite()
+                    && (0.0..=200.0).contains(leader_gap)
                     && leader_tip.is_none_or(|p| p.is_finite())
             }
             AnnotationKind::Scribble { pts, .. } => {
@@ -648,12 +698,19 @@ impl Annotation {
                 content,
                 font_size,
                 has_leader,
+                leader_gap,
+                leader_text_attach,
                 ..
             } => {
                 let eff_fs = (*font_size * text_scale).clamp(6.0, 144.0);
-                let chars = content.chars().count().max(4) as f64;
-                let half_w = ((chars * eff_fs * 0.62) * 0.5 / z).max(tol_world * 2.0);
-                let half_h = ((eff_fs * 1.35) * 0.5 / z).max(tol_world * 1.4);
+                let (hw_px, hh_px, _, attach_dy_px) = crate::geometry::multiline_text_metrics(
+                    content,
+                    eff_fs,
+                    0.62,
+                    *leader_text_attach,
+                );
+                let half_w = (hw_px / z).max(tol_world * 2.0);
+                let half_h = (hh_px / z).max(tol_world * 1.4);
                 if (pt.x - pos.x).abs() <= half_w + tol_world
                     && (pt.y - pos.y).abs() <= half_h + tol_world
                 {
@@ -662,12 +719,14 @@ impl Annotation {
                 if *has_leader
                     && let Some(tip) = self.resolved_leader_tip(project, floor_id)
                 {
-                    let (start, elbow, end) = crate::geometry::compute_leader_elbow(
+                    let (start, elbow, end) = crate::geometry::compute_leader_elbow_box(
                         (pos.x, pos.y),
                         half_w,
+                        half_h,
+                        attach_dy_px / z,
                         (tip.x, tip.y),
                         14.0 / z,
-                        6.0 / z,
+                        leader_gap.clamp(0.0, 200.0) / z,
                     );
                     let p_start = Vec2::new(start.0, start.1);
                     let p_end = Vec2::new(end.0, end.1);
@@ -698,11 +757,17 @@ impl Annotation {
                 pos,
                 content,
                 font_size,
+                leader_text_attach,
                 ..
             } => {
-                let chars = content.chars().count().max(4) as f64;
-                let half_w = ((chars * font_size * 0.62) * 0.5 / z).max(tol_world * 2.0);
-                let half_h = ((font_size * 1.35) * 0.5 / z).max(tol_world * 1.4);
+                let (hw_px, hh_px, _, _) = crate::geometry::multiline_text_metrics(
+                    content,
+                    *font_size,
+                    0.62,
+                    *leader_text_attach,
+                );
+                let half_w = (hw_px / z).max(tol_world * 2.0);
+                let half_h = (hh_px / z).max(tol_world * 1.4);
                 (pt.x - pos.x).abs() <= half_w + tol_world
                     && (pt.y - pos.y).abs() <= half_h + tol_world
             }
@@ -808,6 +873,10 @@ pub struct Footprint {
     pub show_dims: bool,
     #[serde(default = "default_true")]
     pub show_area: bool,
+    /// Optional user-dragged offset for the room's label/dims/area block in local unrotated
+    /// coordinates relative to `geometry.center()` (`None` = automatic placement).
+    #[serde(default)]
+    pub label_offset: Option<Vec2>,
 }
 
 impl Footprint {
@@ -823,7 +892,28 @@ impl Footprint {
             show_label: true,
             show_dims: true,
             show_area: true,
+            label_offset: None,
         }
+    }
+
+    /// World-space anchor point for this room's label, dimensions, and area block.
+    /// Uses the user's custom `label_offset` (strictly clamped inside the room) when set,
+    /// or `geometry.center()` when automatic.
+    pub fn label_anchor(&self) -> Vec2 {
+        let auto_c = self.geometry.center();
+        let Some(off) = self.label_offset else {
+            return auto_c;
+        };
+        if !off.is_finite() {
+            return auto_c;
+        }
+        let rot = self.geometry.rotation();
+        let world_cand = crate::geometry::rotate_pt(
+            Vec2::new(auto_c.x + off.x, auto_c.y + off.y),
+            auto_c,
+            rot,
+        );
+        self.geometry.clamp_point_inside(world_cand)
     }
 }
 
@@ -835,6 +925,46 @@ pub struct Floor {
     pub rooms: Vec<Presence>,
     #[serde(default)]
     pub annotations: Vec<Annotation>,
+}
+
+/// Identifies a specific straight wall/edge on a non-circle Footprint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WallRef {
+    pub fp_id: String,
+    pub edge_index: usize,
+}
+
+/// Revit-style locked shared wall constraint binding two collinear straight room edges together.
+/// Dragging either glued wall moves the shared reference plane so one room grows while the other shrinks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WallGlue {
+    pub id: String,
+    pub a: WallRef,
+    pub b: WallRef,
+}
+
+impl WallGlue {
+    pub fn new(a: WallRef, b: WallRef) -> Self {
+        Self {
+            id: new_id("gl"),
+            a,
+            b,
+        }
+    }
+
+    pub fn connects(&self, w1: &WallRef, w2: &WallRef) -> bool {
+        (&self.a == w1 && &self.b == w2) || (&self.a == w2 && &self.b == w1)
+    }
+
+    pub fn other(&self, w: &WallRef) -> Option<&WallRef> {
+        if &self.a == w {
+            Some(&self.b)
+        } else if &self.b == w {
+            Some(&self.a)
+        } else {
+            None
+        }
+    }
 }
 
 impl Floor {
@@ -901,6 +1031,8 @@ pub struct Project {
     pub recents: Vec<String>,
     pub footprints: Vec<Footprint>,
     pub floors: Vec<Floor>,
+    #[serde(default)]
+    pub glues: Vec<WallGlue>,
 }
 
 impl Project {
@@ -916,7 +1048,30 @@ impl Project {
             recents: Vec::new(),
             footprints: Vec::new(),
             floors: vec![Floor::new("Ground floor")],
+            glues: Vec::new(),
         }
+    }
+
+    /// Remove any wall glue referencing a deleted footprint, circle, or out-of-range edge index.
+    pub fn prune_invalid_glues(&mut self) {
+        let fp_edge_counts: HashMap<String, usize> = self
+            .footprints
+            .iter()
+            .filter_map(|fp| {
+                fp.geometry
+                    .outline_polygon()
+                    .map(|poly| (fp.id.clone(), poly.len()))
+            })
+            .collect();
+        self.glues.retain(|g| {
+            g.a.fp_id != g.b.fp_id
+                && fp_edge_counts
+                    .get(&g.a.fp_id)
+                    .is_some_and(|&n| g.a.edge_index < n)
+                && fp_edge_counts
+                    .get(&g.b.fp_id)
+                    .is_some_and(|&n| g.b.edge_index < n)
+        });
     }
 
     pub fn footprint(&self, id: &str) -> Option<&Footprint> {
@@ -1110,6 +1265,37 @@ impl Project {
             for an in &floor.annotations {
                 if !annot_ids.insert(an.id.as_str()) || !an.is_valid() {
                     return Err(format!("Invalid or duplicate annotation '{}' on floor '{}'", an.id, floor.name));
+                }
+            }
+        }
+
+        // Validate wall glue constraints.
+        let mut glue_ids = HashSet::new();
+        for g in &self.glues {
+            if g.id.trim().is_empty() || !glue_ids.insert(g.id.as_str()) {
+                return Err(format!("Invalid or duplicate wall glue id: {}", g.id));
+            }
+            if g.a.fp_id == g.b.fp_id {
+                return Err(format!("Wall glue '{}' cannot link a room to itself", g.id));
+            }
+            for wref in [&g.a, &g.b] {
+                let Some(fp) = self.footprint(&wref.fp_id) else {
+                    return Err(format!(
+                        "Wall glue '{}' references unknown footprint '{}'",
+                        g.id, wref.fp_id
+                    ));
+                };
+                let Some(poly) = fp.geometry.outline_polygon() else {
+                    return Err(format!(
+                        "Wall glue '{}' cannot attach to circle '{}'",
+                        g.id, fp.label
+                    ));
+                };
+                if wref.edge_index >= poly.len() {
+                    return Err(format!(
+                        "Wall glue '{}' edge index {} out of range on '{}'",
+                        g.id, wref.edge_index, fp.label
+                    ));
                 }
             }
         }
@@ -1391,6 +1577,7 @@ pub fn demo_projects() -> Vec<Project> {
             roof_garden,
         ],
         floors: vec![ground_floor, first_floor, roof_floor],
+        glues: Vec::new(),
     };
 
     // 2. Studio Annex
@@ -1433,6 +1620,7 @@ pub fn demo_projects() -> Vec<Project> {
         recents: Vec::new(),
         footprints: vec![workshop, loft],
         floors: vec![annex_floor],
+        glues: Vec::new(),
     };
 
     // 3. Boathouse
@@ -1464,6 +1652,7 @@ pub fn demo_projects() -> Vec<Project> {
         recents: Vec::new(),
         footprints: vec![boathall],
         floors: vec![boathouse_floor],
+        glues: Vec::new(),
     };
 
     vec![hillside, annex, boathouse]

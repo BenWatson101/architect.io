@@ -13,17 +13,18 @@ use architect_core::color::{
 };
 use architect_core::editor::{EditorState, LayerAction, Tool};
 use architect_core::model::{
-    Annotation, AnnotationKind, AppSettings, ArrowEnd, FillSource, Footprint, PresenceRole,
-    ShapeGeometry, ShapeKind, SymbolKind, ANNOTATION_SWATCHES,
+    Annotation, AnnotationKind, AppSettings, ArrowEnd, FillSource, Footprint, LeaderTextAttachment,
+    PresenceRole, ShapeGeometry, ShapeKind, SymbolKind, ANNOTATION_SWATCHES,
+    DEFAULT_LEADER_GAP_PX,
 };
 use architect_core::units::{format_area, format_area_input, format_length_input};
 use iced::alignment;
 use iced::widget::{
     button, canvas, checkbox, column, container, mouse_area, pick_list, row, scrollable, space,
-    text, text_input, toggler, tooltip, Column,
+    text, text_editor, text_input, toggler, tooltip, Column,
 };
 use iced::{Color, Element, Font, Length};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct InspectorUiState {
     // Floor overview state
@@ -35,12 +36,20 @@ pub struct InspectorUiState {
     pub cat_hex_buf: String,
     pub cat_hex_invalid: bool,
 
-    // Selected room text buffers (synced when selection/revision/unit changes)
+    // Selected room staged buffers & pending property edits (Revit-style Apply / mouse-exit)
     pub label_buf: String,
+    pub label_dirty: bool,
+    pub pending_category_id: Option<Option<String>>,
     pub geom_bufs: HashMap<GeomFieldKey, String>,
+    pub geom_dirty: HashSet<GeomFieldKey>,
     pub geom_invalid: HashMap<GeomFieldKey, bool>,
+    pub pending_area_lock: Option<bool>,
     pub area_target_buf: String,
+    pub area_target_dirty: bool,
     pub area_target_invalid: bool,
+    pub pending_show_label: Option<bool>,
+    pub pending_show_dims: Option<bool>,
+    pub pending_show_area: Option<bool>,
 
     // Fill colour popover & Custom HSV picker
     pub fill_popover_open: bool,
@@ -62,11 +71,29 @@ pub struct InspectorUiState {
     pub other_floor_roles: HashMap<String, PresenceRole>,
     pub confirming_orphan_remove: bool,
 
-    // Annotation inspector / tool buffers
+    // Annotation inspector / tool staged buffers & pending property edits
+    pub pending_annot_color: Option<String>,
     pub annot_hex_buf: String,
+    pub annot_hex_dirty: bool,
     pub annot_hex_invalid: bool,
-    pub annot_text_buf: String,
+    pub pending_annot_stroke_width: Option<f64>,
+    pub pending_annot_start_arrow: Option<ArrowEnd>,
+    pub pending_annot_end_arrow: Option<ArrowEnd>,
+    pub pending_annot_dashed: Option<bool>,
+    pub annot_text_editor: text_editor::Content,
+    pub annot_text_dirty: bool,
+    pub pending_annot_text_size: Option<f64>,
+    pub pending_annot_text_bold: Option<bool>,
+    pub pending_annot_text_leader: Option<bool>,
+    pub pending_annot_leader_arrow: Option<ArrowEnd>,
+    pub annot_leader_gap_buf: String,
+    pub annot_leader_gap_dirty: bool,
+    pub annot_leader_gap_invalid: bool,
+    pub pending_annot_leader_attach: Option<LeaderTextAttachment>,
+    pub pending_annot_symbol: Option<SymbolKind>,
+    pub pending_annot_symbol_filled: Option<bool>,
     pub annot_sym_rot_buf: String,
+    pub annot_sym_rot_dirty: bool,
     pub annot_sym_rot_invalid: bool,
 }
 
@@ -81,10 +108,18 @@ impl Default for InspectorUiState {
             cat_hex_buf: String::new(),
             cat_hex_invalid: false,
             label_buf: String::new(),
+            label_dirty: false,
+            pending_category_id: None,
             geom_bufs: HashMap::new(),
+            geom_dirty: HashSet::new(),
             geom_invalid: HashMap::new(),
+            pending_area_lock: None,
             area_target_buf: String::new(),
+            area_target_dirty: false,
             area_target_invalid: false,
+            pending_show_label: None,
+            pending_show_dims: None,
+            pending_show_area: None,
             fill_popover_open: false,
             custom_picker_open: false,
             picker_h: 200.0,
@@ -101,10 +136,28 @@ impl Default for InspectorUiState {
             other_floor_checks: HashMap::new(),
             other_floor_roles: HashMap::new(),
             confirming_orphan_remove: false,
+            pending_annot_color: None,
             annot_hex_buf: "#DC2626".into(),
+            annot_hex_dirty: false,
             annot_hex_invalid: false,
-            annot_text_buf: String::new(),
+            pending_annot_stroke_width: None,
+            pending_annot_start_arrow: None,
+            pending_annot_end_arrow: None,
+            pending_annot_dashed: None,
+            annot_text_editor: text_editor::Content::new(),
+            annot_text_dirty: false,
+            pending_annot_text_size: None,
+            pending_annot_text_bold: None,
+            pending_annot_text_leader: None,
+            pending_annot_leader_arrow: None,
+            annot_leader_gap_buf: format!("{DEFAULT_LEADER_GAP_PX:.0}"),
+            annot_leader_gap_dirty: false,
+            annot_leader_gap_invalid: false,
+            pending_annot_leader_attach: None,
+            pending_annot_symbol: None,
+            pending_annot_symbol_filled: None,
             annot_sym_rot_buf: "0".into(),
+            annot_sym_rot_dirty: false,
             annot_sym_rot_invalid: false,
         }
     }
@@ -122,20 +175,89 @@ fn format_deg_input(rad: f64) -> String {
     }
 }
 
+fn format_gap_input(gap: f64) -> String {
+    if (gap - gap.round()).abs() < 0.05 {
+        format!("{:.0}", gap.round())
+    } else {
+        format!("{gap:.1}")
+    }
+}
+
 impl InspectorUiState {
+    pub fn has_pending_changes(&self) -> bool {
+        self.label_dirty
+            || self.pending_category_id.is_some()
+            || !self.geom_dirty.is_empty()
+            || self.pending_area_lock.is_some()
+            || self.area_target_dirty
+            || self.pending_show_label.is_some()
+            || self.pending_show_dims.is_some()
+            || self.pending_show_area.is_some()
+            || self.pending_annot_color.is_some()
+            || self.annot_hex_dirty
+            || self.pending_annot_stroke_width.is_some()
+            || self.pending_annot_start_arrow.is_some()
+            || self.pending_annot_end_arrow.is_some()
+            || self.pending_annot_dashed.is_some()
+            || self.annot_text_dirty
+            || self.pending_annot_text_size.is_some()
+            || self.pending_annot_text_bold.is_some()
+            || self.pending_annot_text_leader.is_some()
+            || self.pending_annot_leader_arrow.is_some()
+            || self.annot_leader_gap_dirty
+            || self.pending_annot_leader_attach.is_some()
+            || self.pending_annot_symbol.is_some()
+            || self.pending_annot_symbol_filled.is_some()
+            || self.annot_sym_rot_dirty
+    }
+
+    pub fn clear_pending_flags(&mut self) {
+        self.label_dirty = false;
+        self.pending_category_id = None;
+        self.geom_dirty.clear();
+        self.pending_area_lock = None;
+        self.area_target_dirty = false;
+        self.pending_show_label = None;
+        self.pending_show_dims = None;
+        self.pending_show_area = None;
+        self.pending_annot_color = None;
+        self.annot_hex_dirty = false;
+        self.pending_annot_stroke_width = None;
+        self.pending_annot_start_arrow = None;
+        self.pending_annot_end_arrow = None;
+        self.pending_annot_dashed = None;
+        self.annot_text_dirty = false;
+        self.pending_annot_text_size = None;
+        self.pending_annot_text_bold = None;
+        self.pending_annot_text_leader = None;
+        self.pending_annot_leader_arrow = None;
+        self.annot_leader_gap_dirty = false;
+        self.pending_annot_leader_attach = None;
+        self.pending_annot_symbol = None;
+        self.pending_annot_symbol_filled = None;
+        self.annot_sym_rot_dirty = false;
+    }
+
     pub fn sync_from_anchor(&mut self, editor: &EditorState, settings: &AppSettings) {
+        self.clear_pending_flags();
         self.geom_bufs.clear();
         self.geom_invalid.clear();
         self.area_target_invalid = false;
         self.confirming_orphan_remove = false;
         self.annot_hex_invalid = false;
+        self.annot_leader_gap_invalid = false;
         self.annot_sym_rot_invalid = false;
 
         if let Some(an) = editor.selected_annotation() {
             self.annot_hex_buf = an.color.clone();
             match &an.kind {
-                AnnotationKind::Text { content, .. } => {
-                    self.annot_text_buf = content.clone();
+                AnnotationKind::Text {
+                    content,
+                    leader_gap,
+                    ..
+                } => {
+                    self.annot_text_editor = text_editor::Content::with_text(content);
+                    self.annot_leader_gap_buf = format_gap_input(*leader_gap);
                 }
                 AnnotationKind::Symbol { rotation, .. } => {
                     self.annot_sym_rot_buf = format_deg_input(*rotation);
@@ -146,6 +268,7 @@ impl InspectorUiState {
             self.annot_hex_buf = editor.annot_config.highlighter_color.clone();
         } else if editor.tool.is_annotation() {
             self.annot_hex_buf = editor.annot_config.color.clone();
+            self.annot_leader_gap_buf = format_gap_input(editor.annot_config.text_leader_gap);
         }
 
         let Some(fp) = editor.anchor_footprint() else {
@@ -228,6 +351,10 @@ pub fn view_inspector<'a>(
     settings: &'a AppSettings,
     ui: &'a InspectorUiState,
 ) -> Element<'a, Message> {
+    let has_property_footer = editor.selected_annotation().is_some()
+        || editor.tool.is_annotation()
+        || editor.anchor_footprint().is_some();
+
     let inner: Element<'a, Message> = if let Some(an) = editor.selected_annotation() {
         view_annotation_inspector(editor, ui, Some(an))
     } else if editor.tool.is_annotation() {
@@ -238,11 +365,58 @@ pub fn view_inspector<'a>(
         view_floor_inspector(editor, settings, ui)
     };
 
-    container(scrollable(container(inner).padding(14).width(Length::Fill)).height(Length::Fill))
-        .width(Length::Fixed(304.0))
+    let body = scrollable(container(inner).padding(14).width(Length::Fill)).height(Length::Fill);
+
+    let panel_content: Element<'a, Message> = if has_property_footer {
+        let pending = ui.has_pending_changes();
+        let footer = container(
+            row![
+                text(if pending {
+                    "Pending changes"
+                } else {
+                    "Up to date"
+                })
+                .size(10.5)
+                .color(if pending {
+                    theme::TEXT_SECONDARY
+                } else {
+                    theme::TEXT_MUTED
+                }),
+                space::horizontal(),
+                button(text("Apply").size(12))
+                    .padding([6, 18])
+                    .style(theme::btn_apply_panel)
+                    .on_press_maybe(pending.then_some(Message::ApplyInspectorChanges)),
+            ]
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([9, 14])
+        .width(Length::Fill)
+        .style(theme::inspector_panel);
+
+        column![
+            body,
+            container(space::horizontal())
+                .height(Length::Fixed(1.0))
+                .width(Length::Fill)
+                .style(theme::hairline_divider),
+            footer,
+        ]
+        .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::inspector_panel)
         .into()
+    } else {
+        body.into()
+    };
+
+    mouse_area(
+        container(panel_content)
+            .width(Length::Fixed(304.0))
+            .height(Length::Fill)
+            .style(theme::inspector_panel),
+    )
+    .on_exit(Message::InspectorPointerExited)
+    .into()
 }
 
 // -----------------------------------------------------------------------------
@@ -727,30 +901,22 @@ fn view_room_inspector<'a>(
         .align_y(alignment::Vertical::Center),
     );
 
-    // Label input
+    // Label input (commits via bottom Apply button, Enter, or moving mouse off panel)
     col = col.push(
         column![
             section_heading("LABEL"),
-            row![
-                text_input("Room label", &ui.label_buf)
-                    .on_input(Message::RoomLabelChanged)
-                    .on_submit(Message::CommitRoomLabel)
-                    .padding([6, 8])
-                    .size(13)
-                    .width(Length::Fill)
-                    .style(theme::input_style(false)),
-                button(text("Set").size(11))
-                    .padding([6, 9])
-                    .style(theme::btn_secondary)
-                    .on_press(Message::CommitRoomLabel),
-            ]
-            .spacing(5)
-            .align_y(alignment::Vertical::Center),
+            text_input("Room label", &ui.label_buf)
+                .on_input(Message::RoomLabelChanged)
+                .on_submit(Message::ApplyInspectorChanges)
+                .padding([6, 8])
+                .size(13)
+                .width(Length::Fill)
+                .style(theme::input_style(false)),
         ]
         .spacing(5),
     );
 
-    // Category selector (applies to entire selection)
+    // Category selector (staged until bottom Apply or mouse exit)
     let mut cat_options = vec![CategoryChoice {
         id: None,
         name: "No category".into(),
@@ -761,9 +927,13 @@ fn view_room_inspector<'a>(
             name: c.name.clone(),
         });
     }
+    let eff_cat_id = ui
+        .pending_category_id
+        .as_ref()
+        .unwrap_or(&fp.category_id);
     let selected_cat = cat_options
         .iter()
-        .find(|o| o.id == fp.category_id)
+        .find(|o| &o.id == eff_cat_id)
         .cloned()
         .unwrap_or_else(|| CategoryChoice {
             id: None,
@@ -796,10 +966,18 @@ fn view_room_inspector<'a>(
     // Footprint Area Lock section
     col = col.push(view_area_lock_section(editor, settings, ui, fp));
 
-    // Annotations toggles (Label, Dims, and Area independently toggleable)
+    // Glued Walls section (shown whenever this room has locked shared walls)
+    if let Some(glue_sec) = view_glued_walls_section(editor, fp) {
+        col = col.push(glue_sec);
+    }
+
+    // Annotations toggles (Label, Dims, and Area independently toggleable + Reset label position)
+    let eff_show_label = ui.pending_show_label.unwrap_or(fp.show_label);
+    let eff_show_dims = ui.pending_show_dims.unwrap_or(fp.show_dims);
+    let eff_show_area = ui.pending_show_area.unwrap_or(fp.show_area);
     let has_dims_readout = !matches!(fp.geometry, ShapeGeometry::Poly { .. });
     let mut annot_checks = Column::new().spacing(6).push(
-        checkbox(fp.show_label)
+        checkbox(eff_show_label)
             .label("Show label")
             .size(14)
             .text_size(12)
@@ -809,7 +987,7 @@ fn view_room_inspector<'a>(
     );
     if has_dims_readout {
         annot_checks = annot_checks.push(
-            checkbox(fp.show_dims)
+            checkbox(eff_show_dims)
                 .label("Show dimensions")
                 .size(14)
                 .text_size(12)
@@ -819,13 +997,28 @@ fn view_room_inspector<'a>(
         );
     }
     annot_checks = annot_checks.push(
-        checkbox(fp.show_area)
+        checkbox(eff_show_area)
             .label("Show area")
             .size(14)
             .text_size(12)
             .spacing(6)
             .style(theme::checkbox_style)
             .on_toggle(Message::ToggleRoomShowArea),
+    );
+    let has_custom_label_pos = fp.label_offset.is_some();
+    annot_checks = annot_checks.push(
+        button(
+            text(if has_custom_label_pos {
+                "Reset label position"
+            } else {
+                "Label position: Automatic"
+            })
+            .size(11),
+        )
+        .padding([5, 10])
+        .width(Length::Fill)
+        .style(theme::btn_secondary)
+        .on_press_maybe(has_custom_label_pos.then_some(Message::ResetRoomLabelPosition)),
     );
     col = col.push(
         column![section_heading("ANNOTATIONS"), annot_checks].spacing(6),
@@ -891,7 +1084,7 @@ fn view_geometry_fields<'a>(
         if !disabled {
             ti = ti
                 .on_input(move |s| Message::GeomFieldChanged(key, s))
-                .on_submit(Message::CommitGeomField(key));
+                .on_submit(Message::ApplyInspectorChanges);
         }
         column![
             text(label).size(10).color(theme::TEXT_MUTED),
@@ -906,7 +1099,7 @@ fn view_geometry_fields<'a>(
         row![
             section_heading("POSITION & SIZE"),
             space::horizontal(),
-            text(format!("Enter to apply ({unit_hint})"))
+            text(format!("({unit_hint})"))
                 .size(10)
                 .font(Font::MONOSPACE)
                 .color(theme::TEXT_MUTED),
@@ -941,8 +1134,9 @@ fn view_geometry_fields<'a>(
                 ]
                 .spacing(6),
             );
-            let r_widget = num_field("Radius", GeomFieldKey::CircleR, fp.area_lock);
-            if fp.area_lock {
+            let eff_locked = ui.pending_area_lock.unwrap_or(fp.area_lock);
+            let r_widget = num_field("Radius", GeomFieldKey::CircleR, eff_locked);
+            if eff_locked {
                 sec = sec.push(tooltip(
                     r_widget,
                     container(text("Unlock area or edit Locked target area to resize circle").size(11))
@@ -1341,10 +1535,11 @@ fn view_area_lock_section<'a>(
         .into();
     }
 
+    let eff_lock = ui.pending_area_lock.unwrap_or(fp.area_lock);
     let drifted = editor.is_footprint_drifted(fp);
 
-    let badge: Element<'a, Message> = if fp.area_lock {
-        if drifted {
+    let badge: Element<'a, Message> = if eff_lock {
+        if drifted && fp.area_lock {
             container(text("DRIFT · NOT EXACT").size(9).font(Font::MONOSPACE))
                 .padding([2, 6])
                 .style(|_| {
@@ -1373,8 +1568,8 @@ fn view_area_lock_section<'a>(
 
     let mut box_col = column![
         row![
-            if fp.area_lock {
-                icons::lock(13.0, if drifted { theme::DRIFT_AMBER_LIGHT } else { theme::LOCK_GREEN_LIGHT })
+            if eff_lock {
+                icons::lock(13.0, if drifted && fp.area_lock { theme::DRIFT_AMBER_LIGHT } else { theme::LOCK_GREEN_LIGHT })
             } else {
                 icons::unlock(13.0, theme::TEXT_MUTED)
             },
@@ -1390,7 +1585,7 @@ fn view_area_lock_section<'a>(
         row![
             text("Lock footprint area").size(12).color(theme::TEXT_SECONDARY),
             space::horizontal(),
-            toggler(fp.area_lock)
+            toggler(eff_lock)
                 .size(18)
                 .style(theme::toggler_style)
                 .on_toggle(Message::ToggleAreaLock),
@@ -1399,7 +1594,7 @@ fn view_area_lock_section<'a>(
     ]
     .spacing(8);
 
-    if fp.area_lock {
+    if eff_lock {
         box_col = box_col.push(
             row![
                 text(format!("Target ({})", settings.unit.area_suffix()))
@@ -1407,16 +1602,12 @@ fn view_area_lock_section<'a>(
                     .color(theme::TEXT_MUTED),
                 text_input("Area", &ui.area_target_buf)
                     .on_input(Message::AreaTargetChanged)
-                    .on_submit(Message::CommitAreaTarget)
+                    .on_submit(Message::ApplyInspectorChanges)
                     .padding([4, 7])
                     .size(12)
                     .font(Font::MONOSPACE)
                     .width(Length::Fill)
                     .style(theme::input_style(ui.area_target_invalid)),
-                button(text("Apply").size(11))
-                    .padding([4, 9])
-                    .style(theme::btn_primary)
-                    .on_press(Message::CommitAreaTarget),
             ]
             .spacing(6)
             .align_y(alignment::Vertical::Center),
@@ -1444,6 +1635,57 @@ fn view_area_lock_section<'a>(
     ]
     .spacing(5)
     .into()
+}
+
+fn view_glued_walls_section<'a>(
+    editor: &'a EditorState,
+    fp: &'a Footprint,
+) -> Option<Element<'a, Message>> {
+    let glues = editor.glues_for_footprint(&fp.id);
+    if glues.is_empty() {
+        return None;
+    }
+
+    let mut list = Column::new().spacing(6).width(Length::Fill);
+    for (gid, edge_idx, _partner_id, partner_label) in &glues {
+        let wall_lbl = fp.geometry.wall_edge_name(*edge_idx);
+        list = list.push(
+            row![
+                icons::glue(12.0, Color::from_rgb8(0xA7, 0x8B, 0xFA)),
+                text(format!("{wall_lbl} ↔ {partner_label}"))
+                    .size(11)
+                    .color(theme::TEXT_PRIMARY)
+                    .width(Length::Fill),
+                button(text("Unglue").size(10))
+                    .padding([3, 7])
+                    .style(theme::btn_secondary)
+                    .on_press(Message::UnglueWall(gid.clone())),
+            ]
+            .spacing(6)
+            .align_y(alignment::Vertical::Center),
+        );
+    }
+    if glues.len() > 1 {
+        list = list.push(
+            button(text("Unglue all walls on this room").size(10.5))
+                .padding([4, 8])
+                .width(Length::Fill)
+                .style(theme::btn_secondary)
+                .on_press(Message::UnglueAllForRoom(fp.id.clone())),
+        );
+    }
+
+    Some(
+        column![
+            section_heading("GLUED WALLS"),
+            container(list)
+                .padding(10)
+                .width(Length::Fill)
+                .style(theme::sub_surface),
+        ]
+        .spacing(5)
+        .into(),
+    )
 }
 
 fn view_floors_section<'a>(
@@ -1764,16 +2006,16 @@ fn view_annotation_inspector<'a>(
         );
     }
 
-    // Determine active colour
-    let active_hex = match selected {
+    // Determine active colour (preferring staged selection before Apply)
+    let active_hex = ui.pending_annot_color.as_deref().unwrap_or(match selected {
         Some(an) => an.color.as_str(),
         None if editor.tool == Tool::AnnotHighlighter => {
             editor.annot_config.highlighter_color.as_str()
         }
         None => editor.annot_config.color.as_str(),
-    };
+    });
 
-    // Color picker section (9 curated swatches + custom hex)
+    // Color picker section (9 curated swatches + custom hex, applied via bottom Apply / mouse exit)
     let mut sw_row1 = row![].spacing(5);
     let mut sw_row2 = row![].spacing(5);
     for (i, &(name, hex)) in ANNOTATION_SWATCHES.iter().enumerate() {
@@ -1807,16 +2049,12 @@ fn view_annotation_inspector<'a>(
                         solid_swatch_dot(hex_to_color(active_hex)),
                         text_input("#RRGGBB", &ui.annot_hex_buf)
                             .on_input(Message::AnnotHexChanged)
-                            .on_submit(Message::CommitAnnotHex)
+                            .on_submit(Message::ApplyInspectorChanges)
                             .padding([4, 7])
                             .size(11)
                             .font(Font::MONOSPACE)
                             .width(Length::Fill)
                             .style(theme::input_style(ui.annot_hex_invalid)),
-                        button(text("Set").size(11))
-                            .padding([4, 9])
-                            .style(theme::btn_secondary)
-                            .on_press(Message::CommitAnnotHex),
                     ]
                     .spacing(6)
                     .align_y(alignment::Vertical::Center),
@@ -1830,7 +2068,7 @@ fn view_annotation_inspector<'a>(
         .spacing(5),
     );
 
-    // Mode-specific controls
+    // Mode-specific controls (reflecting staged pending values until bottom Apply / mouse exit)
     enum Mode {
         Line {
             start_arrow: ArrowEnd,
@@ -1843,6 +2081,7 @@ fn view_annotation_inspector<'a>(
             bold: bool,
             has_leader: bool,
             leader_arrow: ArrowEnd,
+            leader_text_attach: LeaderTextAttachment,
             attached_desc: Option<String>,
             is_selected: bool,
         },
@@ -1866,10 +2105,10 @@ fn view_annotation_inspector<'a>(
                 dashed,
                 ..
             } => Mode::Line {
-                start_arrow: *start_arrow,
-                end_arrow: *end_arrow,
-                dashed: *dashed,
-                stroke_width: an.stroke_width,
+                start_arrow: ui.pending_annot_start_arrow.unwrap_or(*start_arrow),
+                end_arrow: ui.pending_annot_end_arrow.unwrap_or(*end_arrow),
+                dashed: ui.pending_annot_dashed.unwrap_or(*dashed),
+                stroke_width: ui.pending_annot_stroke_width.unwrap_or(an.stroke_width),
             },
             AnnotationKind::Text {
                 font_size,
@@ -1877,6 +2116,7 @@ fn view_annotation_inspector<'a>(
                 has_leader,
                 leader_arrow,
                 leader_attach,
+                leader_text_attach,
                 ..
             } => {
                 let attached_desc = leader_attach.as_ref().map(|att| {
@@ -1888,54 +2128,94 @@ fn view_annotation_inspector<'a>(
                     format!("{room} ({})", att.kind_label())
                 });
                 Mode::Text {
-                    font_size: *font_size,
-                    bold: *bold,
-                    has_leader: *has_leader,
-                    leader_arrow: *leader_arrow,
+                    font_size: ui.pending_annot_text_size.unwrap_or(*font_size),
+                    bold: ui.pending_annot_text_bold.unwrap_or(*bold),
+                    has_leader: ui.pending_annot_text_leader.unwrap_or(*has_leader),
+                    leader_arrow: ui.pending_annot_leader_arrow.unwrap_or(*leader_arrow),
+                    leader_text_attach: ui
+                        .pending_annot_leader_attach
+                        .unwrap_or(*leader_text_attach),
                     attached_desc,
                     is_selected: true,
                 }
             }
             AnnotationKind::Scribble { highlighter, .. } => Mode::Scribble {
                 highlighter: *highlighter,
-                stroke_width: an.stroke_width,
+                stroke_width: ui.pending_annot_stroke_width.unwrap_or(an.stroke_width),
             },
-            AnnotationKind::Symbol { symbol, filled, .. } => Mode::Symbol {
-                symbol: *symbol,
-                filled: *filled,
-                stroke_width: an.stroke_width,
-                is_selected: true,
-            },
+            AnnotationKind::Symbol { symbol, filled, .. } => {
+                let eff_sym = ui.pending_annot_symbol.unwrap_or(*symbol);
+                Mode::Symbol {
+                    symbol: eff_sym,
+                    filled: eff_sym.is_enclosed()
+                        && ui.pending_annot_symbol_filled.unwrap_or(*filled),
+                    stroke_width: ui.pending_annot_stroke_width.unwrap_or(an.stroke_width),
+                    is_selected: true,
+                }
+            }
         },
         None => match editor.tool {
             Tool::AnnotLine => Mode::Line {
-                start_arrow: editor.annot_config.start_arrow,
-                end_arrow: editor.annot_config.end_arrow,
-                dashed: editor.annot_config.line_dashed,
-                stroke_width: editor.annot_config.stroke_width,
+                start_arrow: ui
+                    .pending_annot_start_arrow
+                    .unwrap_or(editor.annot_config.start_arrow),
+                end_arrow: ui
+                    .pending_annot_end_arrow
+                    .unwrap_or(editor.annot_config.end_arrow),
+                dashed: ui
+                    .pending_annot_dashed
+                    .unwrap_or(editor.annot_config.line_dashed),
+                stroke_width: ui
+                    .pending_annot_stroke_width
+                    .unwrap_or(editor.annot_config.stroke_width),
             },
             Tool::AnnotText => Mode::Text {
-                font_size: editor.annot_config.text_size,
-                bold: editor.annot_config.text_bold,
-                has_leader: editor.annot_config.text_has_leader,
-                leader_arrow: editor.annot_config.text_leader_arrow,
+                font_size: ui
+                    .pending_annot_text_size
+                    .unwrap_or(editor.annot_config.text_size),
+                bold: ui
+                    .pending_annot_text_bold
+                    .unwrap_or(editor.annot_config.text_bold),
+                has_leader: ui
+                    .pending_annot_text_leader
+                    .unwrap_or(editor.annot_config.text_has_leader),
+                leader_arrow: ui
+                    .pending_annot_leader_arrow
+                    .unwrap_or(editor.annot_config.text_leader_arrow),
+                leader_text_attach: ui
+                    .pending_annot_leader_attach
+                    .unwrap_or(editor.annot_config.text_leader_text_attach),
                 attached_desc: None,
                 is_selected: false,
             },
             Tool::AnnotScribble => Mode::Scribble {
                 highlighter: false,
-                stroke_width: editor.annot_config.stroke_width,
+                stroke_width: ui
+                    .pending_annot_stroke_width
+                    .unwrap_or(editor.annot_config.stroke_width),
             },
             Tool::AnnotHighlighter => Mode::Scribble {
                 highlighter: true,
-                stroke_width: editor.annot_config.highlighter_width,
+                stroke_width: ui
+                    .pending_annot_stroke_width
+                    .unwrap_or(editor.annot_config.highlighter_width),
             },
-            _ => Mode::Symbol {
-                symbol: editor.annot_config.symbol,
-                filled: editor.annot_config.symbol_filled,
-                stroke_width: editor.annot_config.stroke_width,
-                is_selected: false,
-            },
+            _ => {
+                let eff_sym = ui
+                    .pending_annot_symbol
+                    .unwrap_or(editor.annot_config.symbol);
+                Mode::Symbol {
+                    symbol: eff_sym,
+                    filled: eff_sym.is_enclosed()
+                        && ui
+                            .pending_annot_symbol_filled
+                            .unwrap_or(editor.annot_config.symbol_filled),
+                    stroke_width: ui
+                        .pending_annot_stroke_width
+                        .unwrap_or(editor.annot_config.stroke_width),
+                    is_selected: false,
+                }
+            }
         },
     };
 
@@ -2019,33 +2299,32 @@ fn view_annotation_inspector<'a>(
             bold,
             has_leader,
             leader_arrow,
+            leader_text_attach,
             attached_desc,
             is_selected,
         } => {
             if is_selected {
                 col = col.push(
                     column![
-                        section_heading("TEXT CONTENT"),
                         row![
-                            text_input("Note text", &ui.annot_text_buf)
-                                .on_input(Message::AnnotTextContentChanged)
-                                .on_submit(Message::CommitAnnotTextContent)
-                                .padding([5, 8])
-                                .size(12)
-                                .width(Length::Fill)
-                                .style(theme::input_style(false)),
-                            button(text("Set").size(11))
-                                .padding([5, 9])
-                                .style(theme::btn_secondary)
-                                .on_press(Message::CommitAnnotTextContent),
+                            section_heading("TEXT CONTENT"),
+                            space::horizontal(),
+                            text("Enter = new line").size(9.5).color(theme::TEXT_MUTED),
                         ]
-                        .spacing(5),
+                        .align_y(alignment::Vertical::Center),
+                        text_editor(&ui.annot_text_editor)
+                            .placeholder("Note text…")
+                            .on_action(Message::AnnotTextEditorAction)
+                            .padding([6, 8])
+                            .size(12)
+                            .height(Length::Fixed(78.0))
+                            .style(theme::text_editor_style),
                     ]
                     .spacing(5),
                 );
             } else {
                 col = col.push(
-                    text("Click anywhere on the canvas to place a text note.")
+                    text("Click anywhere on the canvas to place a multiline text note.")
                         .size(11)
                         .color(theme::TEXT_SECONDARY),
                 );
@@ -2095,6 +2374,40 @@ fn view_annotation_inspector<'a>(
                             ArrowEnd::ALL,
                             Some(leader_arrow),
                             Message::SetAnnotTextLeaderArrow,
+                        )
+                        .text_size(11)
+                        .padding([4, 7])
+                        .width(Length::Fixed(132.0))
+                        .style(theme::pick_list_style)
+                        .menu_style(theme::pick_list_menu_style),
+                    ]
+                    .align_y(alignment::Vertical::Center),
+                );
+
+                text_col = text_col.push(
+                    row![
+                        text("Leader spacing (px)").size(10).color(theme::TEXT_MUTED),
+                        space::horizontal(),
+                        text_input("6", &ui.annot_leader_gap_buf)
+                            .on_input(Message::AnnotLeaderGapChanged)
+                            .on_submit(Message::ApplyInspectorChanges)
+                            .padding([4, 7])
+                            .size(11.5)
+                            .font(Font::MONOSPACE)
+                            .width(Length::Fixed(72.0))
+                            .style(theme::input_style(ui.annot_leader_gap_invalid)),
+                    ]
+                    .align_y(alignment::Vertical::Center),
+                );
+
+                text_col = text_col.push(
+                    row![
+                        text("Attachment").size(10).color(theme::TEXT_MUTED),
+                        space::horizontal(),
+                        pick_list(
+                            LeaderTextAttachment::ALL,
+                            Some(leader_text_attach),
+                            Message::SetAnnotLeaderTextAttach,
                         )
                         .text_size(11)
                         .padding([4, 7])
@@ -2221,21 +2534,14 @@ fn view_annotation_inspector<'a>(
                 sym_col = sym_col.push(
                     column![
                         section_heading("ROTATION (°)"),
-                        row![
-                            text_input("0", &ui.annot_sym_rot_buf)
-                                .on_input(Message::AnnotSymbolRotChanged)
-                                .on_submit(Message::CommitAnnotSymbolRot)
-                                .padding([5, 7])
-                                .size(12)
-                                .font(Font::MONOSPACE)
-                                .width(Length::Fill)
-                                .style(theme::input_style(ui.annot_sym_rot_invalid)),
-                            button(text("Set").size(11))
-                                .padding([5, 9])
-                                .style(theme::btn_secondary)
-                                .on_press(Message::CommitAnnotSymbolRot),
-                        ]
-                        .spacing(5),
+                        text_input("0", &ui.annot_sym_rot_buf)
+                            .on_input(Message::AnnotSymbolRotChanged)
+                            .on_submit(Message::ApplyInspectorChanges)
+                            .padding([5, 7])
+                            .size(12)
+                            .font(Font::MONOSPACE)
+                            .width(Length::Fill)
+                            .style(theme::input_style(ui.annot_sym_rot_invalid)),
                     ]
                     .spacing(4),
                 );

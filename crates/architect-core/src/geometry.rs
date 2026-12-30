@@ -2,7 +2,7 @@
 //! INV6 (shape-generic resize pipeline), room rotation with 45° snapping,
 //! free-draw simple-polygon validation, and exact per-shape collision/hit testing.
 
-use crate::model::{BBox, ShapeGeometry, ShapeKind, SymbolKind, Vec2};
+use crate::model::{BBox, LeaderTextAttachment, ShapeGeometry, ShapeKind, SymbolKind, Vec2};
 use crate::units::{format_length, format_length_compact, UnitSystem};
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
 
@@ -34,6 +34,14 @@ pub enum HandleId {
     Radius,
     Vertex(usize),
     InnerNotch,
+    /// Top-right vertex of an L-room's left arm `(x + leg_w, y)`.
+    LTopRight,
+    /// Midpoint of an L-room's inner vertical notch wall `(x + leg_w, y + (h - leg_h)/2)`.
+    LInnerV,
+    /// Midpoint of an L-room's inner horizontal notch wall `(x + (leg_w + w)/2, y + h - leg_h)`.
+    LInnerH,
+    /// Dedicated drag handle beside a selected room's label/dims/area block to reposition it inside the room.
+    RoomLabel,
     Rotate,
 }
 
@@ -255,8 +263,75 @@ pub fn project_point_to_segment(pt: Vec2, a: Vec2, b: Vec2) -> (Vec2, f64, f64) 
 
 pub type LeaderPolyline = ((f64, f64), Option<(f64, f64)>, (f64, f64));
 
-/// Compute a crisp architectural leader polyline `(start, optional_elbow, tip)` in 2D screen or sheet units.
-/// Uses a horizontal shoulder next to the text label when the tip is laterally clear of the text box.
+/// Split multiline text content into lines (always at least 1 line, preserving blank lines).
+pub fn text_lines(content: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = content
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    if lines.is_empty() {
+        lines.push("");
+    }
+    lines
+}
+
+/// Compute `(half_w, half_h, line_h, attach_dy)` for a centered (single- or multi-line) text block,
+/// where `attach_dy` is the vertical offset from block center to the Revit-style leader attachment
+/// line (`Top` / `Middle` / `Bottom`).
+pub fn multiline_text_metrics(
+    content: &str,
+    font_size: f64,
+    char_width_factor: f64,
+    attach: LeaderTextAttachment,
+) -> (f64, f64, f64, f64) {
+    let lines = text_lines(content);
+    let line_count = lines.len().max(1);
+    let max_chars = lines
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(1)
+        .max(2);
+    let line_h = font_size * 1.28;
+    let half_w = (max_chars as f64 * font_size * char_width_factor) * 0.5;
+    let half_h = (line_count as f64 * line_h) * 0.5;
+    let attach_dy = match attach {
+        LeaderTextAttachment::Top => -half_h + line_h * 0.5,
+        LeaderTextAttachment::Middle => 0.0,
+        LeaderTextAttachment::Bottom => half_h - line_h * 0.5,
+    };
+    (half_w, half_h, line_h, attach_dy)
+}
+
+/// Compute a crisp architectural leader polyline `(start, optional_elbow, tip)` in 2D screen or sheet units,
+/// honoring multiline text height, custom leader spacing `gap`, and Revit-style vertical attachment `attach_dy`.
+pub fn compute_leader_elbow_box(
+    text_center: (f64, f64),
+    text_half_w: f64,
+    text_half_h: f64,
+    attach_dy: f64,
+    tip: (f64, f64),
+    shoulder_len: f64,
+    gap: f64,
+) -> LeaderPolyline {
+    let dx = tip.0 - text_center.0;
+    let dir = if dx >= 0.0 { 1.0 } else { -1.0 };
+    let gap = gap.max(0.0);
+    let attach_y = text_center.1 + attach_dy;
+    let start_x = text_center.0 + dir * (text_half_w + gap);
+    let elbow_x = start_x + dir * shoulder_len;
+    if dx.abs() >= text_half_w + gap + shoulder_len * 0.65 {
+        ((start_x, attach_y), Some((elbow_x, attach_y)), tip)
+    } else {
+        // Tip sits almost directly above or below text: exit cleanly from top/bottom center.
+        let dy = tip.1 - text_center.1;
+        let v_dir = if dy >= 0.0 { 1.0 } else { -1.0 };
+        let start_y = text_center.1 + v_dir * (text_half_h + gap);
+        ((text_center.0, start_y), None, tip)
+    }
+}
+
+/// Single-line convenience wrapper for `compute_leader_elbow_box`.
 pub fn compute_leader_elbow(
     text_center: (f64, f64),
     text_half_w: f64,
@@ -264,19 +339,7 @@ pub fn compute_leader_elbow(
     shoulder_len: f64,
     gap: f64,
 ) -> LeaderPolyline {
-    let dx = tip.0 - text_center.0;
-    let dir = if dx >= 0.0 { 1.0 } else { -1.0 };
-    let start_x = text_center.0 + dir * (text_half_w + gap);
-    let elbow_x = start_x + dir * shoulder_len;
-    if dx.abs() >= text_half_w + gap + shoulder_len * 0.65 {
-        ((start_x, text_center.1), Some((elbow_x, text_center.1)), tip)
-    } else {
-        // Tip sits almost directly above or below text: exit cleanly from top/bottom center.
-        let dy = tip.1 - text_center.1;
-        let v_dir = if dy >= 0.0 { 1.0 } else { -1.0 };
-        let start_y = text_center.1 + v_dir * (gap + 7.0);
-        ((text_center.0, start_y), None, tip)
-    }
+    compute_leader_elbow_box(text_center, text_half_w, 7.0, 0.0, tip, shoulder_len, gap)
 }
 
 /// True if two adjacent edges `(a -> shared)` and `(shared -> c)` fold 180° back onto each other.
@@ -418,7 +481,94 @@ pub fn point_in_polygon(pt: Vec2, pts: &[Vec2]) -> bool {
     inside
 }
 
-/// Guaranteed interior label anchor for arbitrary (including concave) simple polygons.
+/// Signed distance from `pt` to polygon boundary (positive inside, negative outside).
+fn signed_dist_to_polygon(pt: Vec2, pts: &[Vec2]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return -1.0;
+    }
+    let mut min_d = f64::INFINITY;
+    for i in 0..n {
+        let d = dist_to_segment(pt, pts[i], pts[(i + 1) % n]);
+        if d < min_d {
+            min_d = d;
+        }
+    }
+    if point_in_polygon(pt, pts) {
+        min_d
+    } else {
+        -min_d
+    }
+}
+
+fn horizontal_chord_intervals(y: f64, pts: &[Vec2]) -> Vec<(f64, f64)> {
+    let n = pts.len();
+    let mut xs = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        if (a.y <= y && b.y > y) || (b.y <= y && a.y > y) {
+            let t = (y - a.y) / (b.y - a.y);
+            xs.push(a.x + t * (b.x - a.x));
+        }
+    }
+    xs.sort_by(|u, v| u.total_cmp(v));
+    xs.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect()
+}
+
+fn vertical_chord_intervals(x: f64, pts: &[Vec2]) -> Vec<(f64, f64)> {
+    let n = pts.len();
+    let mut ys = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        if (a.x <= x && b.x > x) || (b.x <= x && a.x > x) {
+            let t = (x - a.x) / (b.x - a.x);
+            ys.push(a.y + t * (b.y - a.y));
+        }
+    }
+    ys.sort_by(|u, v| u.total_cmp(v));
+    ys.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect()
+}
+
+fn horizontal_clearance_at(x: f64, y: f64, pts: &[Vec2]) -> f64 {
+    for (x0, x1) in horizontal_chord_intervals(y, pts) {
+        if x >= x0 && x <= x1 {
+            return (x - x0).min(x1 - x);
+        }
+    }
+    0.0
+}
+
+fn vertical_clearance_at(x: f64, y: f64, pts: &[Vec2]) -> f64 {
+    for (y0, y1) in vertical_chord_intervals(x, pts) {
+        if y >= y0 && y <= y1 {
+            return (y - y0).min(y1 - y);
+        }
+    }
+    0.0
+}
+
+/// Label-aware interior quality score: finds the roomiest pocket for a horizontal text block
+/// (~2.2:1 aspect ratio) while staying well clear of concave/reflex corners and centering
+/// cleanly along wide or tall wings.
+fn label_anchor_score(pt: Vec2, pts: &[Vec2]) -> f64 {
+    let d = signed_dist_to_polygon(pt, pts);
+    if d <= 1e-6 {
+        return d;
+    }
+    let band = d * 0.35;
+    let hc = horizontal_clearance_at(pt.x, pt.y, pts)
+        .min(horizontal_clearance_at(pt.x, pt.y - band, pts))
+        .min(horizontal_clearance_at(pt.x, pt.y + band, pts));
+    let vc = vertical_clearance_at(pt.x, pt.y, pts);
+    let box_fit = d.min(hc / 2.2);
+    box_fit + 0.04 * hc.min(d * 8.0) + 0.04 * vc.min(d * 8.0) + 0.02 * d
+}
+
+/// Guaranteed natural interior label anchor for arbitrary (including concave) simple polygons.
+/// Avoids placing labels on reflex/concave corners by maximizing the inscribed horizontal label
+/// clearance (label-aware pole of inaccessibility) and refining locally to sub-millimeter center.
 pub fn polygon_interior_anchor(pts: &[Vec2]) -> Vec2 {
     let n = pts.len();
     if n == 0 {
@@ -430,7 +580,23 @@ pub fn polygon_interior_anchor(pts: &[Vec2]) -> Vec2 {
         return Vec2::new(sx / n as f64, sy / n as f64);
     }
 
-    // 1. Area-weighted centroid
+    let bb = bbox_of_points(pts);
+    if bb.w <= 1e-6 || bb.h <= 1e-6 {
+        return bb.center();
+    }
+
+    let mut best_pt = pts[0];
+    let mut best_score = f64::NEG_INFINITY;
+    let mut consider = |p: Vec2| {
+        let sc = label_anchor_score(p, pts);
+        if sc > best_score {
+            best_score = sc;
+            best_pt = p;
+        }
+    };
+
+    // 1. Area-weighted centroid (evaluated by the same clearance score — never blindly accepted
+    //    if it lands right on top of a concave/reflex corner!).
     let mut a2 = 0.0;
     let mut cx = 0.0;
     let mut cy = 0.0;
@@ -443,42 +609,69 @@ pub fn polygon_interior_anchor(pts: &[Vec2]) -> Vec2 {
         cy += (p.y + q.y) * cr;
     }
     if a2.abs() > 1e-9 {
-        let centroid = Vec2::new(cx / (3.0 * a2), cy / (3.0 * a2));
-        if point_in_polygon(centroid, pts) {
-            return centroid;
+        consider(Vec2::new(cx / (3.0 * a2), cy / (3.0 * a2)));
+    }
+
+    // 2. Horizontal scanline chord midpoints (and quarter-points on wide spans)
+    let h_samples = 23;
+    for s in 1..=h_samples {
+        let y = bb.y + bb.h * (s as f64 / (h_samples + 1) as f64);
+        for (x0, x1) in horizontal_chord_intervals(y, pts) {
+            consider(Vec2::new((x0 + x1) * 0.5, y));
+            if (x1 - x0) > bb.w * 0.35 {
+                consider(Vec2::new(x0 + (x1 - x0) * 0.25, y));
+                consider(Vec2::new(x0 + (x1 - x0) * 0.75, y));
+            }
         }
     }
 
-    // 2. Concave fallback: widest horizontal interior chord across 11 scanlines.
-    let mut min_y = pts[0].y;
-    let mut max_y = pts[0].y;
-    for p in &pts[1..] {
-        min_y = min_y.min(p.y);
-        max_y = max_y.max(p.y);
-    }
-    let mut best_span = -1.0_f64;
-    let mut best_pt = pts[0];
-    let samples = 11;
-    for s in 1..=samples {
-        let y = min_y + (max_y - min_y) * (s as f64 / (samples + 1) as f64);
-        let mut xs = Vec::new();
-        for i in 0..n {
-            let a = pts[i];
-            let b = pts[(i + 1) % n];
-            if (a.y <= y && b.y > y) || (b.y <= y && a.y > y) {
-                let t = (y - a.y) / (b.y - a.y);
-                xs.push(a.x + t * (b.x - a.x));
-            }
-        }
-        xs.sort_by(|u, v| u.total_cmp(v));
-        for pair in xs.as_chunks::<2>().0 {
-            let span = pair[1] - pair[0];
-            if span > best_span {
-                best_span = span;
-                best_pt = Vec2::new((pair[0] + pair[1]) * 0.5, y);
-            }
+    // 3. Vertical scanline chord midpoints (ensures tall narrow wings are sampled dead-center)
+    let v_samples = 17;
+    for s in 1..=v_samples {
+        let x = bb.x + bb.w * (s as f64 / (v_samples + 1) as f64);
+        for (y0, y1) in vertical_chord_intervals(x, pts) {
+            consider(Vec2::new(x, (y0 + y1) * 0.5));
         }
     }
+
+    // 4. Coarse 2D grid inside bbox (catches diagonal corridors, stars, and tilted arms)
+    let grid_n = 11;
+    for ix in 1..=grid_n {
+        let x = bb.x + bb.w * (ix as f64 / (grid_n + 1) as f64);
+        for iy in 1..=grid_n {
+            let y = bb.y + bb.h * (iy as f64 / (grid_n + 1) as f64);
+            consider(Vec2::new(x, y));
+        }
+    }
+
+    // 5. Local coordinate refinement (5 halving passes -> smooth, jitter-free centering)
+    drop(consider);
+    let mut step_x = bb.w / 24.0;
+    let mut step_y = bb.h / 24.0;
+    let offsets = [
+        (-1.0, 0.0),
+        (1.0, 0.0),
+        (0.0, -1.0),
+        (0.0, 1.0),
+        (-1.0, -1.0),
+        (1.0, -1.0),
+        (-1.0, 1.0),
+        (1.0, 1.0),
+    ];
+    for _ in 0..5 {
+        let center = best_pt;
+        for &(ox, oy) in &offsets {
+            let cand = Vec2::new(center.x + ox * step_x, center.y + oy * step_y);
+            let sc = label_anchor_score(cand, pts);
+            if sc > best_score {
+                best_score = sc;
+                best_pt = cand;
+            }
+        }
+        step_x *= 0.5;
+        step_y *= 0.5;
+    }
+
     best_pt
 }
 
@@ -896,25 +1089,23 @@ impl ShapeGeometry {
             } => {
                 let pivot = Vec2::new(x + w * 0.5, y + h * 0.5);
                 let r = |px: f64, py: f64| rotate_pt(Vec2::new(px, py), pivot, *rotation);
+                let mid_x = x + leg_w;
+                let mid_y = y + h - leg_h;
                 vec![
-                    Handle {
-                        id: HandleId::E,
-                        pos: r(x + w, y + h - leg_h * 0.5),
-                        dir: HandleDir::EW,
-                        rejected: false,
-                    },
-                    Handle {
-                        id: HandleId::S,
-                        pos: r(x + w * 0.5, y + h),
-                        dir: HandleDir::NS,
-                        rejected: false,
-                    },
-                    Handle {
-                        id: HandleId::InnerNotch,
-                        pos: r(x + leg_w, y + h - leg_h),
-                        dir: HandleDir::Move,
-                        rejected: false,
-                    },
+                    // 6 edge midpoints
+                    Handle { id: HandleId::N, pos: r(x + leg_w * 0.5, *y), dir: HandleDir::NS, rejected: false },
+                    Handle { id: HandleId::LInnerV, pos: r(mid_x, y + (h - leg_h) * 0.5), dir: HandleDir::EW, rejected: false },
+                    Handle { id: HandleId::LInnerH, pos: r(mid_x + (w - leg_w) * 0.5, mid_y), dir: HandleDir::NS, rejected: false },
+                    Handle { id: HandleId::E, pos: r(x + w, y + h - leg_h * 0.5), dir: HandleDir::EW, rejected: false },
+                    Handle { id: HandleId::S, pos: r(x + w * 0.5, y + h), dir: HandleDir::NS, rejected: false },
+                    Handle { id: HandleId::W, pos: r(*x, y + h * 0.5), dir: HandleDir::EW, rejected: false },
+                    // 6 vertices
+                    Handle { id: HandleId::NW, pos: r(*x, *y), dir: HandleDir::NWSE, rejected: false },
+                    Handle { id: HandleId::LTopRight, pos: r(mid_x, *y), dir: HandleDir::NESW, rejected: false },
+                    Handle { id: HandleId::InnerNotch, pos: r(mid_x, mid_y), dir: HandleDir::Move, rejected: false },
+                    Handle { id: HandleId::NE, pos: r(x + w, mid_y), dir: HandleDir::NESW, rejected: false },
+                    Handle { id: HandleId::SE, pos: r(x + w, y + h), dir: HandleDir::NWSE, rejected: false },
+                    Handle { id: HandleId::SW, pos: r(*x, y + h), dir: HandleDir::NESW, rejected: false },
                 ]
             }
             ShapeGeometry::Poly { pts } => {
@@ -1006,6 +1197,100 @@ impl ShapeGeometry {
                     }
                 }
                 false
+            }
+        }
+    }
+
+    /// Strictly clamp an arbitrary world point `pt` inside this room's filled interior so
+    /// user-dragged room labels stay cleanly inside the room across all 5 room shapes.
+    pub fn clamp_point_inside(&self, pt: Vec2) -> Vec2 {
+        if !pt.is_finite() {
+            return self.center();
+        }
+        match self {
+            ShapeGeometry::Circle { cx, cy, r } => {
+                let c = Vec2::new(*cx, *cy);
+                let inset = (r * 0.08).min(0.06);
+                let max_r = (r - inset).max(0.0);
+                let dx = pt.x - cx;
+                let dy = pt.y - cy;
+                let d = dx.hypot(dy);
+                if d <= max_r || d <= 1e-9 {
+                    pt
+                } else {
+                    Vec2::new(c.x + dx * (max_r / d), c.y + dy * (max_r / d))
+                }
+            }
+            ShapeGeometry::Rect {
+                x,
+                y,
+                w,
+                h,
+                rotation,
+            } => {
+                let pivot = Vec2::new(x + w * 0.5, y + h * 0.5);
+                let lp = rotate_pt(pt, pivot, -*rotation);
+                let ix = (w * 0.06).min(0.06);
+                let iy = (h * 0.06).min(0.06);
+                let cx = lp.x.clamp(x + ix, x + w - ix);
+                let cy = lp.y.clamp(y + iy, y + h - iy);
+                rotate_pt(Vec2::new(cx, cy), pivot, *rotation)
+            }
+            _ => {
+                let Some(poly) = self.outline_polygon() else {
+                    return self.center();
+                };
+                if poly.len() < 3 {
+                    return self.center();
+                }
+                if point_in_polygon(pt, &poly) {
+                    return pt;
+                }
+                // Outside polygon: project onto the closest perimeter edge, then pull a tiny step
+                // strictly inside so the clamped anchor is guaranteed interior (never on/outside walls
+                // or inside an L-shape notch / concave pocket!).
+                let n = poly.len();
+                let mut best_d = f64::INFINITY;
+                let mut best_q = self.center();
+                let mut best_edge = 0usize;
+                for i in 0..n {
+                    let (q, d) = closest_point_on_segment(pt, poly[i], poly[(i + 1) % n]);
+                    if d < best_d {
+                        best_d = d;
+                        best_q = q;
+                        best_edge = i;
+                    }
+                }
+                let a = poly[best_edge];
+                let b = poly[(best_edge + 1) % n];
+                let ex = b.x - a.x;
+                let ey = b.y - a.y;
+                let elen = ex.hypot(ey);
+                let step = 0.03;
+                if elen > 1e-6 {
+                    let n1 = Vec2::new(-ey / elen, ex / elen);
+                    let n2 = Vec2::new(ey / elen, -ex / elen);
+                    for norm in [n1, n2] {
+                        let cand = Vec2::new(best_q.x + norm.x * step, best_q.y + norm.y * step);
+                        if point_in_polygon(cand, &poly) {
+                            return cand;
+                        }
+                    }
+                }
+                // Sharp acute / reflex corner fallback: binary search from `best_q` toward interior `center()`.
+                let c = self.center();
+                let dir = Vec2::new(c.x - best_q.x, c.y - best_q.y);
+                let dlen = dir.x.hypot(dir.y);
+                if dlen <= 1e-6 {
+                    return c;
+                }
+                for frac in [0.02, 0.05, 0.12, 0.25, 0.5] {
+                    let cand = Vec2::new(best_q.x + dir.x * frac, best_q.y + dir.y * frac);
+                    if point_in_polygon(cand, &poly) {
+                        return cand;
+                    }
+                }
+                c
             }
         }
     }
@@ -1155,9 +1440,9 @@ impl ShapeGeometry {
                 w,
                 h,
                 rotation,
-            } if rotation.abs() > 1e-12 => {
-                // World-space oriented resize with full CAD snapping along the rotated axes
-                // (INV1: snap DRIVEN dimension first, then invert compensator without snapping).
+            } => {
+                // Unified oriented resize (works seamlessly at 0° and any rotation angle)
+                // with full edge-extension, midpoint, vertex, and grid snapping (INV1 + INV2).
                 let (x, y, w, h, rot) = (*x, *y, *w, *h, *rotation);
                 let pivot0 = Vec2::new(x + w * 0.5, y + h * 0.5);
                 let (sin_r, cos_r) = rot.sin_cos();
@@ -1326,119 +1611,6 @@ impl ShapeGeometry {
                     },
                 }
             }
-            ShapeGeometry::Rect {
-                x,
-                y,
-                w,
-                h,
-                rotation,
-            } => {
-                let (x, y, w, h, rot) = (*x, *y, *w, *h, *rotation);
-                let compensate = |driven: f64| -> (f64, Option<f64>) {
-                    let c = target_area / driven;
-                    if c < MIN_DIM {
-                        (MIN_DIM, Some(driven * MIN_DIM))
-                    } else {
-                        (c, None)
-                    }
-                };
-                match handle {
-                    HandleId::E | HandleId::W => {
-                        let sx = snap.snap_scalar(pointer.x, Axis::X, y + h * 0.5);
-                        let (nx, nw) = if handle == HandleId::E {
-                            (x, (sx - x).max(MIN_DIM))
-                        } else {
-                            let nw = (x + w - sx).max(MIN_DIM);
-                            (x + w - nw, nw)
-                        };
-                        let (nh, drift) = if locked { compensate(nw) } else { (h, None) };
-                        DragResult {
-                            geometry: ShapeGeometry::Rect {
-                                x: nx,
-                                y,
-                                w: nw,
-                                h: nh,
-                                rotation: rot,
-                            },
-                            drift,
-                            rejected: false,
-                        }
-                    }
-                    HandleId::N | HandleId::S => {
-                        let sy = snap.snap_scalar(pointer.y, Axis::Y, x + w * 0.5);
-                        let (ny, nh) = if handle == HandleId::S {
-                            (y, (sy - y).max(MIN_DIM))
-                        } else {
-                            let nh = (y + h - sy).max(MIN_DIM);
-                            (y + h - nh, nh)
-                        };
-                        let (nw, drift) = if locked { compensate(nh) } else { (w, None) };
-                        DragResult {
-                            geometry: ShapeGeometry::Rect {
-                                x,
-                                y: ny,
-                                w: nw,
-                                h: nh,
-                                rotation: rot,
-                            },
-                            drift,
-                            rejected: false,
-                        }
-                    }
-                    HandleId::NE | HandleId::NW | HandleId::SE | HandleId::SW => {
-                        let dominant_x = (pointer.x - p0.x).abs() >= (pointer.y - p0.y).abs();
-                        let fixed_x = if matches!(handle, HandleId::NW | HandleId::SW) {
-                            x + w
-                        } else {
-                            x
-                        };
-                        let fixed_y = if matches!(handle, HandleId::NW | HandleId::NE) {
-                            y + h
-                        } else {
-                            y
-                        };
-                        let mut px = pointer.x;
-                        let mut py = pointer.y;
-                        if dominant_x {
-                            px = snap.snap_scalar(px, Axis::X, py);
-                        } else {
-                            py = snap.snap_scalar(py, Axis::Y, px);
-                        }
-                        let mut nw = (px - fixed_x).abs().max(MIN_DIM);
-                        let mut nh = (py - fixed_y).abs().max(MIN_DIM);
-                        let mut drift = None;
-                        if locked {
-                            if dominant_x {
-                                let (c, d) = compensate(nw);
-                                nh = c;
-                                drift = d;
-                            } else {
-                                let (c, d) = compensate(nh);
-                                nw = c;
-                                drift = d;
-                            }
-                        }
-                        let nx = if px >= fixed_x { fixed_x } else { fixed_x - nw };
-                        let ny = if py >= fixed_y { fixed_y } else { fixed_y - nh };
-                        DragResult {
-                            geometry: ShapeGeometry::Rect {
-                                x: nx,
-                                y: ny,
-                                w: nw,
-                                h: nh,
-                                rotation: rot,
-                            },
-                            drift,
-                            rejected: false,
-                        }
-                    }
-                    _ => DragResult {
-                        geometry: g0.clone(),
-                        drift: None,
-                        rejected: false,
-                    },
-                }
-            }
             ShapeGeometry::Circle { cx, cy, .. } => {
                 if locked {
                     return DragResult {
@@ -1529,8 +1701,11 @@ impl ShapeGeometry {
                 leg_w,
                 leg_h,
                 rotation,
-            } if rotation.abs() > 1e-12 => {
-                // World-space oriented resize for rotated L-shapes with full snapping (INV1 + INV2).
+            } => {
+                // Unified 6-wall local parameterization `(west, mid_x, east, north, mid_y, south)`
+                // for all 12 handles (6 vertices + 6 edge midpoints) at 0° and any rotation angle.
+                // Every non-adjacent wall stays strictly fixed in world space so glued inner or
+                // outer walls never shift unexpectedly!
                 let (x, y, w, h, leg_w, leg_h, rot) = (*x, *y, *w, *h, *leg_w, *leg_h, *rotation);
                 let pivot0 = Vec2::new(x + w * 0.5, y + h * 0.5);
                 let (sin_r, cos_r) = rot.sin_cos();
@@ -1539,308 +1714,252 @@ impl ShapeGeometry {
                 let world_tl = rotate_pt(Vec2::new(x, y), pivot0, rot);
                 let dot = |a: Vec2, b: Vec2| a.x * b.x + a.y * b.y;
                 let sub = |a: Vec2, b: Vec2| Vec2::new(a.x - b.x, a.y - b.y);
-                let min_w = leg_w + MIN_DIM;
-                let min_h = leg_h + MIN_DIM;
+
+                let west0 = 0.0;
+                let mid_x0 = leg_w;
+                let east0 = w;
+                let north0 = 0.0;
+                let mid_y0 = h - leg_h;
+                let south0 = h;
+
+                let area_of = |we: f64, mx: f64, ea: f64, no: f64, my: f64, so: f64| {
+                    (ea - we) * (so - no) - (ea - mx) * (my - no)
+                };
+                let build_l = |we: f64, mx: f64, ea: f64, no: f64, my: f64, so: f64| {
+                    let nw = ea - we;
+                    let nh = so - no;
+                    let n_leg_w = mx - we;
+                    let n_leg_h = so - my;
+                    let cx_l = (we + ea) * 0.5;
+                    let cy_l = (no + so) * 0.5;
+                    let pivot1 = Vec2::new(
+                        world_tl.x + u.x * cx_l + v.x * cy_l,
+                        world_tl.y + u.y * cx_l + v.y * cy_l,
+                    );
+                    ShapeGeometry::L {
+                        x: pivot1.x - nw * 0.5,
+                        y: pivot1.y - nh * 0.5,
+                        w: nw,
+                        h: nh,
+                        leg_w: n_leg_w,
+                        leg_h: n_leg_h,
+                        rotation: rot,
+                    }
+                };
+                let snap_x = |snap: &mut dyn SnapProvider, y_mid: f64, hs: f64, lo: f64, hi: f64| {
+                    let origin = Vec2::new(world_tl.x + v.x * y_mid, world_tl.y + v.y * y_mid);
+                    let raw = dot(sub(pointer, origin), u);
+                    snap.snap_along_axis(origin, u, raw, hs, lo, hi)
+                        .clamp(lo, hi)
+                };
+                let snap_y = |snap: &mut dyn SnapProvider, x_mid: f64, hs: f64, lo: f64, hi: f64| {
+                    let origin = Vec2::new(world_tl.x + u.x * x_mid, world_tl.y + u.y * x_mid);
+                    let raw = dot(sub(pointer, origin), v);
+                    snap.snap_along_axis(origin, v, raw, hs, lo, hi)
+                        .clamp(lo, hi)
+                };
+
+                let solve_east = |we: f64, mx: f64, no: f64, my: f64, so: f64| -> (f64, Option<f64>) {
+                    let raw = we + (target_area - (mx - we) * (my - no)) / (so - my);
+                    let lo = mx + MIN_DIM;
+                    if raw < lo {
+                        (lo, Some(area_of(we, mx, lo, no, my, so)))
+                    } else {
+                        (raw, None)
+                    }
+                };
+                let solve_west = |mx: f64, ea: f64, no: f64, my: f64, so: f64| -> (f64, Option<f64>) {
+                    let raw = mx - (target_area - (ea - mx) * (so - my)) / (so - no);
+                    let hi = mx - MIN_DIM;
+                    if raw > hi {
+                        (hi, Some(area_of(hi, mx, ea, no, my, so)))
+                    } else {
+                        (raw, None)
+                    }
+                };
+                let solve_north = |we: f64, mx: f64, ea: f64, my: f64, so: f64| -> (f64, Option<f64>) {
+                    let raw = my - (target_area - (ea - we) * (so - my)) / (mx - we);
+                    let hi = my - MIN_DIM;
+                    if raw > hi {
+                        (hi, Some(area_of(we, mx, ea, hi, my, so)))
+                    } else {
+                        (raw, None)
+                    }
+                };
+                let solve_south = |we: f64, mx: f64, ea: f64, no: f64, my: f64| -> (f64, Option<f64>) {
+                    let raw = my + (target_area - (mx - we) * (my - no)) / (ea - we);
+                    let lo = my + MIN_DIM;
+                    if raw < lo {
+                        (lo, Some(area_of(we, mx, ea, no, my, lo)))
+                    } else {
+                        (raw, None)
+                    }
+                };
+                let solve_mid_x = |we: f64, ea: f64, no: f64, my: f64, so: f64| -> (f64, Option<f64>) {
+                    let raw = (target_area - ea * (so - my) + we * (so - no)) / (my - no);
+                    let lo = we + MIN_DIM;
+                    let hi = ea - MIN_DIM;
+                    if raw < lo {
+                        (lo, Some(area_of(we, lo, ea, no, my, so)))
+                    } else if raw > hi {
+                        (hi, Some(area_of(we, hi, ea, no, my, so)))
+                    } else {
+                        (raw, None)
+                    }
+                };
+                let solve_mid_y = |we: f64, mx: f64, ea: f64, no: f64, so: f64| -> (f64, Option<f64>) {
+                    let raw = no + ((ea - we) * (so - no) - target_area) / (ea - mx);
+                    let lo = no + MIN_DIM;
+                    let hi = so - MIN_DIM;
+                    if raw < lo {
+                        (lo, Some(area_of(we, mx, ea, no, lo, so)))
+                    } else if raw > hi {
+                        (hi, Some(area_of(we, mx, ea, no, hi, so)))
+                    } else {
+                        (raw, None)
+                    }
+                };
+
+                let mut we = west0;
+                let mut mx = mid_x0;
+                let mut ea = east0;
+                let mut no = north0;
+                let mut my = mid_y0;
+                let mut so = south0;
+                let mut drift = None;
+                let dominant_x =
+                    dot(sub(pointer, p0), u).abs() >= dot(sub(pointer, p0), v).abs();
 
                 match handle {
-                    HandleId::E => {
-                        let origin = Vec2::new(
-                            world_tl.x + v.x * (h - leg_h * 0.5),
-                            world_tl.y + v.y * (h - leg_h * 0.5),
-                        );
-                        let raw_w = dot(sub(pointer, origin), u);
-                        let nw = snap
-                            .snap_along_axis(origin, u, raw_w, leg_h * 0.5, min_w, f64::INFINITY)
-                            .max(min_w);
-                        let mut nh = h;
-                        let mut drift = None;
+                    // --- 6 Edge Midpoints ---
+                    HandleId::N => {
+                        no = snap_y(snap, (we + mx) * 0.5, (mx - we) * 0.5, f64::NEG_INFINITY, my - MIN_DIM);
                         if locked {
-                            let c = leg_h + (target_area - nw * leg_h) / leg_w;
-                            if c < min_h {
-                                nh = min_h;
-                                drift = Some(l_area(nw, nh, leg_w, leg_h));
-                            } else {
-                                nh = c;
-                            }
+                            (ea, drift) = solve_east(we, mx, no, my, so);
                         }
-                        let pivot1 = Vec2::new(
-                            world_tl.x + u.x * (nw * 0.5) + v.x * (nh * 0.5),
-                            world_tl.y + u.y * (nw * 0.5) + v.y * (nh * 0.5),
-                        );
-                        DragResult {
-                            geometry: ShapeGeometry::L {
-                                x: pivot1.x - nw * 0.5,
-                                y: pivot1.y - nh * 0.5,
-                                w: nw,
-                                h: nh,
-                                leg_w,
-                                leg_h,
-                                rotation: rot,
-                            },
-                            drift,
-                            rejected: false,
+                    }
+                    HandleId::LInnerV => {
+                        mx = snap_x(snap, (no + my) * 0.5, (my - no) * 0.5, we + MIN_DIM, ea - MIN_DIM);
+                        if locked {
+                            (my, drift) = solve_mid_y(we, mx, ea, no, so);
+                        }
+                    }
+                    HandleId::LInnerH => {
+                        my = snap_y(snap, (mx + ea) * 0.5, (ea - mx) * 0.5, no + MIN_DIM, so - MIN_DIM);
+                        if locked {
+                            (mx, drift) = solve_mid_x(we, ea, no, my, so);
+                        }
+                    }
+                    HandleId::E => {
+                        ea = snap_x(snap, (my + so) * 0.5, (so - my) * 0.5, mx + MIN_DIM, f64::INFINITY);
+                        if locked {
+                            (so, drift) = solve_south(we, mx, ea, no, my);
                         }
                     }
                     HandleId::S => {
-                        let origin = Vec2::new(
-                            world_tl.x + u.x * (w * 0.5),
-                            world_tl.y + u.y * (w * 0.5),
-                        );
-                        let raw_h = dot(sub(pointer, origin), v);
-                        let nh = snap
-                            .snap_along_axis(origin, v, raw_h, w * 0.5, min_h, f64::INFINITY)
-                            .max(min_h);
-                        let mut nw = w;
-                        let mut drift = None;
+                        so = snap_y(snap, (we + ea) * 0.5, (ea - we) * 0.5, my + MIN_DIM, f64::INFINITY);
                         if locked {
-                            let c = leg_w + (target_area - leg_w * nh) / leg_h;
-                            if c < min_w {
-                                nw = min_w;
-                                drift = Some(l_area(nw, nh, leg_w, leg_h));
-                            } else {
-                                nw = c;
-                            }
+                            (ea, drift) = solve_east(we, mx, no, my, so);
                         }
-                        let pivot1 = Vec2::new(
-                            world_tl.x + u.x * (nw * 0.5) + v.x * (nh * 0.5),
-                            world_tl.y + u.y * (nw * 0.5) + v.y * (nh * 0.5),
-                        );
-                        DragResult {
-                            geometry: ShapeGeometry::L {
-                                x: pivot1.x - nw * 0.5,
-                                y: pivot1.y - nh * 0.5,
-                                w: nw,
-                                h: nh,
-                                leg_w,
-                                leg_h,
-                                rotation: rot,
-                            },
-                            drift,
-                            rejected: false,
+                    }
+                    HandleId::W => {
+                        we = snap_x(snap, (no + so) * 0.5, (so - no) * 0.5, f64::NEG_INFINITY, mx - MIN_DIM);
+                        if locked {
+                            (so, drift) = solve_south(we, mx, ea, no, my);
+                        }
+                    }
+                    // --- 6 Vertices (Corners) ---
+                    HandleId::NW => {
+                        if !locked {
+                            let q = snap.snap_point(pointer);
+                            we = dot(sub(q, world_tl), u).min(mx - MIN_DIM);
+                            no = dot(sub(q, world_tl), v).min(my - MIN_DIM);
+                        } else if dominant_x {
+                            we = snap_x(snap, (no + so) * 0.5, (so - no) * 0.5, f64::NEG_INFINITY, mx - MIN_DIM);
+                            (no, drift) = solve_north(we, mx, ea, my, so);
+                        } else {
+                            no = snap_y(snap, (we + mx) * 0.5, (mx - we) * 0.5, f64::NEG_INFINITY, my - MIN_DIM);
+                            (we, drift) = solve_west(mx, ea, no, my, so);
+                        }
+                    }
+                    HandleId::LTopRight => {
+                        if !locked {
+                            let q = snap.snap_point(pointer);
+                            mx = dot(sub(q, world_tl), u).clamp(we + MIN_DIM, ea - MIN_DIM);
+                            no = dot(sub(q, world_tl), v).min(my - MIN_DIM);
+                        } else if dominant_x {
+                            mx = snap_x(snap, (no + my) * 0.5, (my - no) * 0.5, we + MIN_DIM, ea - MIN_DIM);
+                            (no, drift) = solve_north(we, mx, ea, my, so);
+                        } else {
+                            no = snap_y(snap, (we + mx) * 0.5, (mx - we) * 0.5, f64::NEG_INFINITY, my - MIN_DIM);
+                            (mx, drift) = solve_mid_x(we, ea, no, my, so);
                         }
                     }
                     HandleId::InnerNotch => {
-                        let max_leg_w = (w - MIN_DIM).max(MIN_DIM);
-                        let max_leg_h = (h - MIN_DIM).max(MIN_DIM);
-                        let world_bl = Vec2::new(world_tl.x + v.x * h, world_tl.y + v.y * h);
-                        let neg_v = Vec2::new(-v.x, -v.y);
-                        let raw_leg_w = dot(sub(pointer, world_tl), u);
-                        let raw_leg_h = dot(sub(pointer, world_bl), neg_v);
-                        let n_leg_w;
-                        let n_leg_h;
-                        let mut drift = None;
-
                         if !locked {
                             let q = snap.snap_point(pointer);
-                            n_leg_w = dot(sub(q, world_tl), u).clamp(MIN_DIM, max_leg_w);
-                            n_leg_h = dot(sub(q, world_bl), neg_v).clamp(MIN_DIM, max_leg_h);
+                            mx = dot(sub(q, world_tl), u).clamp(we + MIN_DIM, ea - MIN_DIM);
+                            my = dot(sub(q, world_tl), v).clamp(no + MIN_DIM, so - MIN_DIM);
+                        } else if dominant_x {
+                            mx = snap_x(snap, (no + my) * 0.5, (my - no) * 0.5, we + MIN_DIM, ea - MIN_DIM);
+                            (my, drift) = solve_mid_y(we, mx, ea, no, so);
                         } else {
-                            let dominant_x =
-                                dot(sub(pointer, p0), u).abs() >= dot(sub(pointer, p0), v).abs();
-                            if dominant_x {
-                                let orig_x = Vec2::new(
-                                    world_tl.x + v.x * ((h - leg_h) * 0.5),
-                                    world_tl.y + v.y * ((h - leg_h) * 0.5),
-                                );
-                                n_leg_w = snap
-                                    .snap_along_axis(
-                                        orig_x,
-                                        u,
-                                        raw_leg_w,
-                                        (h - leg_h) * 0.5,
-                                        MIN_DIM,
-                                        max_leg_w,
-                                    )
-                                    .clamp(MIN_DIM, max_leg_w);
-                                let c = (target_area - n_leg_w * h) / (w - n_leg_w);
-                                if c < MIN_DIM {
-                                    n_leg_h = MIN_DIM;
-                                    drift = Some(l_area(w, h, n_leg_w, n_leg_h));
-                                } else if c > max_leg_h {
-                                    n_leg_h = max_leg_h;
-                                    drift = Some(l_area(w, h, n_leg_w, n_leg_h));
-                                } else {
-                                    n_leg_h = c;
-                                }
-                            } else {
-                                let orig_y = Vec2::new(
-                                    world_bl.x + u.x * (leg_w + (w - leg_w) * 0.5),
-                                    world_bl.y + u.y * (leg_w + (w - leg_w) * 0.5),
-                                );
-                                n_leg_h = snap
-                                    .snap_along_axis(
-                                        orig_y,
-                                        neg_v,
-                                        raw_leg_h,
-                                        (w - leg_w) * 0.5,
-                                        MIN_DIM,
-                                        max_leg_h,
-                                    )
-                                    .clamp(MIN_DIM, max_leg_h);
-                                let c = (target_area - n_leg_h * w) / (h - n_leg_h);
-                                if c < MIN_DIM {
-                                    n_leg_w = MIN_DIM;
-                                    drift = Some(l_area(w, h, n_leg_w, n_leg_h));
-                                } else if c > max_leg_w {
-                                    n_leg_w = max_leg_w;
-                                    drift = Some(l_area(w, h, n_leg_w, n_leg_h));
-                                } else {
-                                    n_leg_w = c;
-                                }
-                            }
-                        }
-
-                        DragResult {
-                            geometry: ShapeGeometry::L {
-                                x,
-                                y,
-                                w,
-                                h,
-                                leg_w: n_leg_w,
-                                leg_h: n_leg_h,
-                                rotation: rot,
-                            },
-                            drift,
-                            rejected: false,
+                            my = snap_y(snap, (mx + ea) * 0.5, (ea - mx) * 0.5, no + MIN_DIM, so - MIN_DIM);
+                            (mx, drift) = solve_mid_x(we, ea, no, my, so);
                         }
                     }
-                    _ => DragResult {
-                        geometry: g0.clone(),
-                        drift: None,
-                        rejected: false,
-                    },
+                    HandleId::NE => {
+                        if !locked {
+                            let q = snap.snap_point(pointer);
+                            ea = dot(sub(q, world_tl), u).max(mx + MIN_DIM);
+                            my = dot(sub(q, world_tl), v).clamp(no + MIN_DIM, so - MIN_DIM);
+                        } else if dominant_x {
+                            ea = snap_x(snap, (my + so) * 0.5, (so - my) * 0.5, mx + MIN_DIM, f64::INFINITY);
+                            (my, drift) = solve_mid_y(we, mx, ea, no, so);
+                        } else {
+                            my = snap_y(snap, (mx + ea) * 0.5, (ea - mx) * 0.5, no + MIN_DIM, so - MIN_DIM);
+                            (ea, drift) = solve_east(we, mx, no, my, so);
+                        }
+                    }
+                    HandleId::SE => {
+                        if !locked {
+                            let q = snap.snap_point(pointer);
+                            ea = dot(sub(q, world_tl), u).max(mx + MIN_DIM);
+                            so = dot(sub(q, world_tl), v).max(my + MIN_DIM);
+                        } else if dominant_x {
+                            ea = snap_x(snap, (my + so) * 0.5, (so - my) * 0.5, mx + MIN_DIM, f64::INFINITY);
+                            (so, drift) = solve_south(we, mx, ea, no, my);
+                        } else {
+                            so = snap_y(snap, (we + ea) * 0.5, (ea - we) * 0.5, my + MIN_DIM, f64::INFINITY);
+                            (ea, drift) = solve_east(we, mx, no, my, so);
+                        }
+                    }
+                    HandleId::SW => {
+                        if !locked {
+                            let q = snap.snap_point(pointer);
+                            we = dot(sub(q, world_tl), u).min(mx - MIN_DIM);
+                            so = dot(sub(q, world_tl), v).max(my + MIN_DIM);
+                        } else if dominant_x {
+                            we = snap_x(snap, (no + so) * 0.5, (so - no) * 0.5, f64::NEG_INFINITY, mx - MIN_DIM);
+                            (so, drift) = solve_south(we, mx, ea, no, my);
+                        } else {
+                            so = snap_y(snap, (we + ea) * 0.5, (ea - we) * 0.5, my + MIN_DIM, f64::INFINITY);
+                            (we, drift) = solve_west(mx, ea, no, my, so);
+                        }
+                    }
+                    _ => {
+                        return DragResult {
+                            geometry: g0.clone(),
+                            drift: None,
+                            rejected: false,
+                        };
+                    }
                 }
-            }
-            ShapeGeometry::L {
-                x,
-                y,
-                w,
-                h,
-                leg_w,
-                leg_h,
-                rotation,
-            } => {
-                let (x, y, w, h, leg_w, leg_h, rot) = (*x, *y, *w, *h, *leg_w, *leg_h, *rotation);
-                let min_w = leg_w + MIN_DIM;
-                let min_h = leg_h + MIN_DIM;
-                match handle {
-                    HandleId::E => {
-                        let sx = snap.snap_scalar(pointer.x, Axis::X, y + h - leg_h * 0.5);
-                        let nw = (sx - x).max(min_w);
-                        let mut nh = h;
-                        let mut drift = None;
-                        if locked {
-                            let c = leg_h + (target_area - nw * leg_h) / leg_w;
-                            if c < min_h {
-                                nh = min_h;
-                                drift = Some(l_area(nw, nh, leg_w, leg_h));
-                            } else {
-                                nh = c;
-                            }
-                        }
-                        DragResult {
-                            geometry: ShapeGeometry::L {
-                                x,
-                                y,
-                                w: nw,
-                                h: nh,
-                                leg_w,
-                                leg_h,
-                                rotation: rot,
-                            },
-                            drift,
-                            rejected: false,
-                        }
-                    }
-                    HandleId::S => {
-                        let sy = snap.snap_scalar(pointer.y, Axis::Y, x + w * 0.5);
-                        let nh = (sy - y).max(min_h);
-                        let mut nw = w;
-                        let mut drift = None;
-                        if locked {
-                            let c = leg_w + (target_area - leg_w * nh) / leg_h;
-                            if c < min_w {
-                                nw = min_w;
-                                drift = Some(l_area(nw, nh, leg_w, leg_h));
-                            } else {
-                                nw = c;
-                            }
-                        }
-                        DragResult {
-                            geometry: ShapeGeometry::L {
-                                x,
-                                y,
-                                w: nw,
-                                h: nh,
-                                leg_w,
-                                leg_h,
-                                rotation: rot,
-                            },
-                            drift,
-                            rejected: false,
-                        }
-                    }
-                    HandleId::InnerNotch => {
-                        let max_leg_w = (w - MIN_DIM).max(MIN_DIM);
-                        let max_leg_h = (h - MIN_DIM).max(MIN_DIM);
-                        let n_leg_w;
-                        let n_leg_h;
-                        let mut drift = None;
 
-                        if !locked {
-                            let q = snap.snap_point(pointer);
-                            n_leg_w = (q.x - x).clamp(MIN_DIM, max_leg_w);
-                            n_leg_h = (y + h - q.y).clamp(MIN_DIM, max_leg_h);
-                        } else {
-                            let dominant_x = (pointer.x - p0.x).abs() >= (pointer.y - p0.y).abs();
-                            if dominant_x {
-                                let sx = snap.snap_scalar(pointer.x, Axis::X, y + h - leg_h);
-                                n_leg_w = (sx - x).clamp(MIN_DIM, max_leg_w);
-                                let c = (target_area - n_leg_w * h) / (w - n_leg_w);
-                                if c < MIN_DIM {
-                                    n_leg_h = MIN_DIM;
-                                    drift = Some(l_area(w, h, n_leg_w, n_leg_h));
-                                } else if c > max_leg_h {
-                                    n_leg_h = max_leg_h;
-                                    drift = Some(l_area(w, h, n_leg_w, n_leg_h));
-                                } else {
-                                    n_leg_h = c;
-                                }
-                            } else {
-                                let sy = snap.snap_scalar(pointer.y, Axis::Y, x + leg_w);
-                                n_leg_h = (y + h - sy).clamp(MIN_DIM, max_leg_h);
-                                let c = (target_area - n_leg_h * w) / (h - n_leg_h);
-                                if c < MIN_DIM {
-                                    n_leg_w = MIN_DIM;
-                                    drift = Some(l_area(w, h, n_leg_w, n_leg_h));
-                                } else if c > max_leg_w {
-                                    n_leg_w = max_leg_w;
-                                    drift = Some(l_area(w, h, n_leg_w, n_leg_h));
-                                } else {
-                                    n_leg_w = c;
-                                }
-                            }
-                        }
-
-                        DragResult {
-                            geometry: ShapeGeometry::L {
-                                x,
-                                y,
-                                w,
-                                h,
-                                leg_w: n_leg_w,
-                                leg_h: n_leg_h,
-                                rotation: rot,
-                            },
-                            drift,
-                            rejected: false,
-                        }
-                    }
-                    _ => DragResult {
-                        geometry: g0.clone(),
-                        drift: None,
-                        rejected: false,
-                    },
+                DragResult {
+                    geometry: build_l(we, mx, ea, no, my, so),
+                    drift,
+                    rejected: false,
                 }
             }
             ShapeGeometry::Poly { pts } => {
@@ -2003,16 +2122,17 @@ impl ShapeGeometry {
                 cy: start.y,
                 r: start.dist(end),
             },
-            ShapeKind::Tri => {
-                let bb = BBox::from_points(start, end);
-                ShapeGeometry::Tri {
-                    v: [
-                        Vec2::new(bb.x, bb.y),
-                        Vec2::new(bb.x + bb.w, bb.y),
-                        Vec2::new(bb.x, bb.y + bb.h),
-                    ],
-                }
-            }
+            ShapeKind::Tri => ShapeGeometry::Tri {
+                // Intuitive directional right-triangle placement:
+                // Hypotenuse connects `start` -> `end`, 90° corner sits at `(start.x, end.y)`
+                // so dragging down-right draws an upright `◣` (flat bottom base, vertical left wall),
+                // down-left draws `◢`, up-right draws `◤`, and up-left draws `◥`.
+                v: [
+                    Vec2::new(start.x, end.y),
+                    Vec2::new(end.x, end.y),
+                    Vec2::new(start.x, start.y),
+                ],
+            },
             ShapeKind::L => {
                 let bb = BBox::from_points(start, end);
                 ShapeGeometry::L {
@@ -2284,5 +2404,704 @@ pub fn symbol_primitives(
                 },
             ]
         }
+    }
+}
+
+// =============================================================================
+// Wall-Glue Geometry Helpers (Revit-style locked shared reference planes)
+// =============================================================================
+
+impl ShapeGeometry {
+    /// Return endpoints `(a, b)` of straight edge `edge_index` on any non-circle shape.
+    pub fn wall_edge(&self, edge_index: usize) -> Option<(Vec2, Vec2)> {
+        let poly = self.outline_polygon()?;
+        let n = poly.len();
+        if n < 2 || edge_index >= n {
+            return None;
+        }
+        Some((poly[edge_index], poly[(edge_index + 1) % n]))
+    }
+
+    /// Human-readable edge name for Inspector / Glue tooltips.
+    pub fn wall_edge_name(&self, edge_index: usize) -> &'static str {
+        match self {
+            ShapeGeometry::Rect { .. } => match edge_index {
+                0 => "North wall",
+                1 => "East wall",
+                2 => "South wall",
+                3 => "West wall",
+                _ => "Wall",
+            },
+            ShapeGeometry::L { .. } => match edge_index {
+                0 => "North wall",
+                1 => "Inner vertical wall",
+                2 => "Inner horizontal wall",
+                3 => "East wall",
+                4 => "South wall",
+                5 => "West wall",
+                _ => "Wall",
+            },
+            ShapeGeometry::Tri { .. } => match edge_index {
+                0 => "Edge 1",
+                1 => "Edge 2",
+                2 => "Edge 3",
+                _ => "Edge",
+            },
+            ShapeGeometry::Poly { .. } => "Edge",
+            ShapeGeometry::Circle { .. } => "Perimeter",
+        }
+    }
+
+    /// Edge indices directly moved when dragging `handle` on this shape.
+    pub fn handle_edges(&self, handle: HandleId) -> Vec<usize> {
+        match self {
+            ShapeGeometry::Rect { .. } => match handle {
+                HandleId::N => vec![0],
+                HandleId::E => vec![1],
+                HandleId::S => vec![2],
+                HandleId::W => vec![3],
+                HandleId::NE => vec![0, 1],
+                HandleId::SE => vec![1, 2],
+                HandleId::SW => vec![2, 3],
+                HandleId::NW => vec![3, 0],
+                _ => Vec::new(),
+            },
+            ShapeGeometry::L { .. } => match handle {
+                HandleId::N => vec![0],
+                HandleId::LInnerV => vec![1],
+                HandleId::LInnerH => vec![2],
+                HandleId::E => vec![3],
+                HandleId::S => vec![4],
+                HandleId::W => vec![5],
+                HandleId::NW => vec![5, 0],
+                HandleId::LTopRight => vec![0, 1],
+                HandleId::InnerNotch => vec![1, 2],
+                HandleId::NE => vec![2, 3],
+                HandleId::SE => vec![3, 4],
+                HandleId::SW => vec![4, 5],
+                _ => Vec::new(),
+            },
+            ShapeGeometry::Tri { .. } => match handle {
+                HandleId::Vertex(i) if i < 3 => vec![i, (i + 2) % 3],
+                _ => Vec::new(),
+            },
+            ShapeGeometry::Poly { pts } => match handle {
+                HandleId::Vertex(i) if i < pts.len() && pts.len() >= 3 => {
+                    vec![i, (i + pts.len() - 1) % pts.len()]
+                }
+                _ => Vec::new(),
+            },
+            ShapeGeometry::Circle { .. } => Vec::new(),
+        }
+    }
+
+    /// For a 2-edge corner handle on `Rect` or `L`, return its two constituent single-edge handles
+    /// so that when one incident wall is blocked (e.g. by a glued locked room), the corner can
+    /// still glide smoothly along the other free wall!
+    pub fn split_corner_handle(&self, handle: HandleId) -> Option<(HandleId, HandleId)> {
+        match self {
+            ShapeGeometry::Rect { .. } => match handle {
+                HandleId::NE => Some((HandleId::N, HandleId::E)),
+                HandleId::SE => Some((HandleId::S, HandleId::E)),
+                HandleId::SW => Some((HandleId::S, HandleId::W)),
+                HandleId::NW => Some((HandleId::N, HandleId::W)),
+                _ => None,
+            },
+            ShapeGeometry::L { .. } => match handle {
+                HandleId::NW => Some((HandleId::W, HandleId::N)),
+                HandleId::LTopRight => Some((HandleId::N, HandleId::LInnerV)),
+                HandleId::InnerNotch => Some((HandleId::LInnerV, HandleId::LInnerH)),
+                HandleId::NE => Some((HandleId::LInnerH, HandleId::E)),
+                HandleId::SE => Some((HandleId::E, HandleId::S)),
+                HandleId::SW => Some((HandleId::S, HandleId::W)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// True if two straight edges on this shape are parallel (within ~1°).
+    pub fn edges_are_parallel(&self, e1: usize, e2: usize) -> bool {
+        let (Some((a1, b1)), Some((a2, b2))) = (self.wall_edge(e1), self.wall_edge(e2)) else {
+            return false;
+        };
+        let d1x = b1.x - a1.x;
+        let d1y = b1.y - a1.y;
+        let l1 = d1x.hypot(d1y);
+        let d2x = b2.x - a2.x;
+        let d2y = b2.y - a2.y;
+        let l2 = d2x.hypot(d2y);
+        if l1 <= 1e-6 || l2 <= 1e-6 {
+            return false;
+        }
+        let cross = ((d1x * d2y - d1y * d2x) / (l1 * l2)).abs();
+        cross <= 0.02
+    }
+}
+
+/// True iff point `p` lies inside (or on the boundary of) axis-aligned rectangle `r`.
+pub fn point_in_rect(p: Vec2, r: BBox) -> bool {
+    const EPS: f64 = 1e-9;
+    p.x >= r.x - EPS && p.x <= r.max_x() + EPS && p.y >= r.y - EPS && p.y <= r.max_y() + EPS
+}
+
+/// True iff the closed straight line segment `[a, b]` intersects the closed axis-aligned rectangle `r`
+/// (exact Liang-Barsky parametric clipping).
+pub fn segment_intersects_rect(a: Vec2, b: Vec2, r: BBox) -> bool {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let checks = [
+        (-dx, a.x - r.x),
+        (dx, r.max_x() - a.x),
+        (-dy, a.y - r.y),
+        (dy, r.max_y() - a.y),
+    ];
+    for (p, q) in checks {
+        if p.abs() <= 1e-12 {
+            if q < -1e-9 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return false;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                if t < t0 {
+                    return false;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
+    }
+    t0 <= t1 + 1e-12
+}
+
+/// Measure how closely two straight wall segments `(a1, a2)` and `(b1, b2)` remain parallel and
+/// collinear on a single shared reference plane.
+/// Returns `Some((parallel_cross, max_perp_dist))`, or `None` if either segment is degenerate.
+pub fn walls_collinearity_error(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> Option<(f64, f64)> {
+    let ax = a2.x - a1.x;
+    let ay = a2.y - a1.y;
+    let alen = ax.hypot(ay);
+    let bx = b2.x - b1.x;
+    let by = b2.y - b1.y;
+    let blen = bx.hypot(by);
+    if alen <= 1e-6 || blen <= 1e-6 {
+        return None;
+    }
+    let ux = ax / alen;
+    let uy = ay / alen;
+    let vx = bx / blen;
+    let vy = by / blen;
+    let cross = (ux * vy - uy * vx).abs();
+
+    let nax = -uy;
+    let nay = ux;
+    let da1 = ((b1.x - a1.x) * nax + (b1.y - a1.y) * nay).abs();
+    let da2 = ((b2.x - a1.x) * nax + (b2.y - a1.y) * nay).abs();
+
+    let nbx = -vy;
+    let nby = vx;
+    let db1 = ((a1.x - b1.x) * nbx + (a1.y - b1.y) * nby).abs();
+    let db2 = ((a2.x - b1.x) * nbx + (a2.y - b1.y) * nby).abs();
+
+    Some((cross, da1.max(da2).max(db1).max(db2)))
+}
+
+/// Check whether two straight wall segments `(a1, a2)` and `(b1, b2)` are parallel (~2° tol),
+/// collinear (within `dist_tol`), and share a non-trivial overlap (or touch within `dist_tol`).
+/// Returns the overlapping shared seam `(seam_start, seam_end)`.
+pub fn shared_collinear_overlap(
+    a1: Vec2,
+    a2: Vec2,
+    b1: Vec2,
+    b2: Vec2,
+    dist_tol: f64,
+) -> Option<(Vec2, Vec2)> {
+    let ax = a2.x - a1.x;
+    let ay = a2.y - a1.y;
+    let alen = ax.hypot(ay);
+    let bx = b2.x - b1.x;
+    let by = b2.y - b1.y;
+    let blen = bx.hypot(by);
+    if alen <= 1e-6 || blen <= 1e-6 {
+        return None;
+    }
+    let ux = ax / alen;
+    let uy = ay / alen;
+    let vx = bx / blen;
+    let vy = by / blen;
+
+    // Parallel check (~2 degrees)
+    let cross = (ux * vy - uy * vx).abs();
+    if cross > 0.035 {
+        return None;
+    }
+
+    // Collinear perpendicular distance check
+    let nx = -uy;
+    let ny = ux;
+    let d1 = ((b1.x - a1.x) * nx + (b1.y - a1.y) * ny).abs();
+    let d2 = ((b2.x - a1.x) * nx + (b2.y - a1.y) * ny).abs();
+    if d1 > dist_tol || d2 > dist_tol {
+        return None;
+    }
+
+    // Overlap along `u`
+    let sb1 = (b1.x - a1.x) * ux + (b1.y - a1.y) * uy;
+    let sb2 = (b2.x - a1.x) * ux + (b2.y - a1.y) * uy;
+    let s_lo = sb1.min(sb2).max(0.0);
+    let s_hi = sb1.max(sb2).min(alen);
+    if s_hi - s_lo < 0.05 {
+        return None;
+    }
+    Some((
+        Vec2::new(a1.x + ux * s_lo, a1.y + uy * s_lo),
+        Vec2::new(a1.x + ux * s_hi, a1.y + uy * s_hi),
+    ))
+}
+
+/// Move `edge_index` of `g0` onto the parallel line passing through `target_plane_pt`, keeping
+/// opposite walls fixed in world space.
+///
+/// Enforces `area_lock`:
+/// - When `locked == true` and `frozen_ortho_walls == true` (this room also has a glued wall on
+///   its compensating axis) OR compensating hits `MIN_DIM`/arm limits, returns an `Err(warning)`
+///   so the coupled glued wall stops and surfaces a mouse-following warning!
+pub fn move_wall_to_plane(
+    g0: &ShapeGeometry,
+    edge_index: usize,
+    target_plane_pt: Vec2,
+    locked: bool,
+    target_area: f64,
+    frozen_ortho_walls: bool,
+    room_label: &str,
+) -> Result<ShapeGeometry, String> {
+    let lock_err = || format!("Locked area on '{room_label}' prevents moving glued wall");
+    let min_err = || format!("Glued room '{room_label}' reached minimum size");
+
+    let dot = |a: Vec2, b: Vec2| a.x * b.x + a.y * b.y;
+    let sub = |a: Vec2, b: Vec2| Vec2::new(a.x - b.x, a.y - b.y);
+
+    match g0 {
+        ShapeGeometry::Rect {
+            x,
+            y,
+            w,
+            h,
+            rotation,
+        } => {
+            let (x, y, w, h, rot) = (*x, *y, *w, *h, *rotation);
+            let pivot0 = Vec2::new(x + w * 0.5, y + h * 0.5);
+            let (sin_r, cos_r) = rot.sin_cos();
+            let u = Vec2::new(cos_r, sin_r);
+            let v = Vec2::new(-sin_r, cos_r);
+            let to_world = |lx: f64, ly: f64| rotate_pt(Vec2::new(lx, ly), pivot0, rot);
+
+            match edge_index {
+                // North (0): South fixed
+                0 => {
+                    let anchor = to_world(x + w * 0.5, y + h);
+                    let nh = dot(sub(anchor, target_plane_pt), v);
+                    if nh < MIN_DIM - 1e-6 {
+                        return Err(if locked { lock_err() } else { min_err() });
+                    }
+                    let nh = nh.max(MIN_DIM);
+                    let nw = if locked {
+                        if frozen_ortho_walls && (nh - h).abs() > 1e-5 {
+                            return Err(lock_err());
+                        }
+                        let c = target_area / nh;
+                        if c < MIN_DIM - 1e-6 {
+                            return Err(lock_err());
+                        }
+                        c
+                    } else {
+                        w
+                    };
+                    let pivot1 = Vec2::new(anchor.x - v.x * (nh * 0.5), anchor.y - v.y * (nh * 0.5));
+                    Ok(ShapeGeometry::Rect {
+                        x: pivot1.x - nw * 0.5,
+                        y: pivot1.y - nh * 0.5,
+                        w: nw,
+                        h: nh,
+                        rotation: rot,
+                    })
+                }
+                // East (1): West fixed
+                1 => {
+                    let anchor = to_world(x, y + h * 0.5);
+                    let nw = dot(sub(target_plane_pt, anchor), u);
+                    if nw < MIN_DIM - 1e-6 {
+                        return Err(if locked { lock_err() } else { min_err() });
+                    }
+                    let nw = nw.max(MIN_DIM);
+                    let nh = if locked {
+                        if frozen_ortho_walls && (nw - w).abs() > 1e-5 {
+                            return Err(lock_err());
+                        }
+                        let c = target_area / nw;
+                        if c < MIN_DIM - 1e-6 {
+                            return Err(lock_err());
+                        }
+                        c
+                    } else {
+                        h
+                    };
+                    let pivot1 = Vec2::new(anchor.x + u.x * (nw * 0.5), anchor.y + u.y * (nw * 0.5));
+                    Ok(ShapeGeometry::Rect {
+                        x: pivot1.x - nw * 0.5,
+                        y: pivot1.y - nh * 0.5,
+                        w: nw,
+                        h: nh,
+                        rotation: rot,
+                    })
+                }
+                // South (2): North fixed
+                2 => {
+                    let anchor = to_world(x + w * 0.5, y);
+                    let nh = dot(sub(target_plane_pt, anchor), v);
+                    if nh < MIN_DIM - 1e-6 {
+                        return Err(if locked { lock_err() } else { min_err() });
+                    }
+                    let nh = nh.max(MIN_DIM);
+                    let nw = if locked {
+                        if frozen_ortho_walls && (nh - h).abs() > 1e-5 {
+                            return Err(lock_err());
+                        }
+                        let c = target_area / nh;
+                        if c < MIN_DIM - 1e-6 {
+                            return Err(lock_err());
+                        }
+                        c
+                    } else {
+                        w
+                    };
+                    let pivot1 = Vec2::new(anchor.x + v.x * (nh * 0.5), anchor.y + v.y * (nh * 0.5));
+                    Ok(ShapeGeometry::Rect {
+                        x: pivot1.x - nw * 0.5,
+                        y: pivot1.y - nh * 0.5,
+                        w: nw,
+                        h: nh,
+                        rotation: rot,
+                    })
+                }
+                // West (3): East fixed
+                3 => {
+                    let anchor = to_world(x + w, y + h * 0.5);
+                    let nw = dot(sub(anchor, target_plane_pt), u);
+                    if nw < MIN_DIM - 1e-6 {
+                        return Err(if locked { lock_err() } else { min_err() });
+                    }
+                    let nw = nw.max(MIN_DIM);
+                    let nh = if locked {
+                        if frozen_ortho_walls && (nw - w).abs() > 1e-5 {
+                            return Err(lock_err());
+                        }
+                        let c = target_area / nw;
+                        if c < MIN_DIM - 1e-6 {
+                            return Err(lock_err());
+                        }
+                        c
+                    } else {
+                        h
+                    };
+                    let pivot1 = Vec2::new(anchor.x - u.x * (nw * 0.5), anchor.y - u.y * (nw * 0.5));
+                    Ok(ShapeGeometry::Rect {
+                        x: pivot1.x - nw * 0.5,
+                        y: pivot1.y - nh * 0.5,
+                        w: nw,
+                        h: nh,
+                        rotation: rot,
+                    })
+                }
+                _ => Err("Invalid rectangle wall index".into()),
+            }
+        }
+        ShapeGeometry::L {
+            x,
+            y,
+            w,
+            h,
+            leg_w,
+            leg_h,
+            rotation,
+        } => {
+            let (x, y, w, h, leg_w, leg_h, rot) = (*x, *y, *w, *h, *leg_w, *leg_h, *rotation);
+            let pivot0 = Vec2::new(x + w * 0.5, y + h * 0.5);
+            let (sin_r, cos_r) = rot.sin_cos();
+            let u = Vec2::new(cos_r, sin_r);
+            let v = Vec2::new(-sin_r, cos_r);
+            let world_tl = rotate_pt(Vec2::new(x, y), pivot0, rot);
+
+            let mut we = 0.0;
+            let mut mx = leg_w;
+            let mut ea = w;
+            let mut no = 0.0;
+            let mut my = h - leg_h;
+            let mut so = h;
+
+            let build_l = |we: f64, mx: f64, ea: f64, no: f64, my: f64, so: f64| {
+                let nw = ea - we;
+                let nh = so - no;
+                let n_leg_w = mx - we;
+                let n_leg_h = so - my;
+                let cx_l = (we + ea) * 0.5;
+                let cy_l = (no + so) * 0.5;
+                let pivot1 = Vec2::new(
+                    world_tl.x + u.x * cx_l + v.x * cy_l,
+                    world_tl.y + u.y * cx_l + v.y * cy_l,
+                );
+                ShapeGeometry::L {
+                    x: pivot1.x - nw * 0.5,
+                    y: pivot1.y - nh * 0.5,
+                    w: nw,
+                    h: nh,
+                    leg_w: n_leg_w,
+                    leg_h: n_leg_h,
+                    rotation: rot,
+                }
+            };
+
+            match edge_index {
+                // North wall (0): moves `no`, keeps South & InnerH fixed!
+                0 => {
+                    let target_no = dot(sub(target_plane_pt, world_tl), v);
+                    if target_no > my - MIN_DIM + 1e-6 {
+                        return Err(if locked { lock_err() } else { min_err() });
+                    }
+                    let next_no = target_no.min(my - MIN_DIM);
+                    if locked {
+                        if frozen_ortho_walls && (next_no - no).abs() > 1e-5 {
+                            return Err(lock_err());
+                        }
+                        let next_ea =
+                            we + (target_area - (mx - we) * (my - next_no)) / (so - my);
+                        if next_ea < mx + MIN_DIM - 1e-6 {
+                            return Err(lock_err());
+                        }
+                        ea = next_ea.max(mx + MIN_DIM);
+                    }
+                    no = next_no;
+                    Ok(build_l(we, mx, ea, no, my, so))
+                }
+                // Inner vertical notch wall (1): moves `mx`, keeps all 5 other walls fixed!
+                1 => {
+                    let target_mx = dot(sub(target_plane_pt, world_tl), u);
+                    if target_mx < we + MIN_DIM - 1e-6 || target_mx > ea - MIN_DIM + 1e-6 {
+                        return Err(if locked { lock_err() } else { min_err() });
+                    }
+                    let next_mx = target_mx.clamp(we + MIN_DIM, ea - MIN_DIM);
+                    if locked {
+                        if frozen_ortho_walls && (next_mx - mx).abs() > 1e-5 {
+                            return Err(lock_err());
+                        }
+                        let next_my =
+                            no + ((ea - we) * (so - no) - target_area) / (ea - next_mx);
+                        if next_my < no + MIN_DIM - 1e-6 || next_my > so - MIN_DIM + 1e-6 {
+                            return Err(lock_err());
+                        }
+                        my = next_my.clamp(no + MIN_DIM, so - MIN_DIM);
+                    }
+                    mx = next_mx;
+                    Ok(build_l(we, mx, ea, no, my, so))
+                }
+                // Inner horizontal notch wall (2): moves `my`, keeps all 5 other walls fixed!
+                2 => {
+                    let target_my = dot(sub(target_plane_pt, world_tl), v);
+                    if target_my < no + MIN_DIM - 1e-6 || target_my > so - MIN_DIM + 1e-6 {
+                        return Err(if locked { lock_err() } else { min_err() });
+                    }
+                    let next_my = target_my.clamp(no + MIN_DIM, so - MIN_DIM);
+                    if locked {
+                        if frozen_ortho_walls && (next_my - my).abs() > 1e-5 {
+                            return Err(lock_err());
+                        }
+                        let next_mx = (target_area - ea * (so - next_my) + we * (so - no))
+                            / (next_my - no);
+                        if next_mx < we + MIN_DIM - 1e-6 || next_mx > ea - MIN_DIM + 1e-6 {
+                            return Err(lock_err());
+                        }
+                        mx = next_mx.clamp(we + MIN_DIM, ea - MIN_DIM);
+                    }
+                    my = next_my;
+                    Ok(build_l(we, mx, ea, no, my, so))
+                }
+                // East wall (3): moves `ea`, keeps West, InnerV, North, InnerH, South fixed!
+                3 => {
+                    let target_ea = dot(sub(target_plane_pt, world_tl), u);
+                    if target_ea < mx + MIN_DIM - 1e-6 {
+                        return Err(if locked { lock_err() } else { min_err() });
+                    }
+                    let next_ea = target_ea.max(mx + MIN_DIM);
+                    if locked {
+                        if frozen_ortho_walls && (next_ea - ea).abs() > 1e-5 {
+                            return Err(lock_err());
+                        }
+                        let next_so =
+                            my + (target_area - (mx - we) * (my - no)) / (next_ea - we);
+                        if next_so < my + MIN_DIM - 1e-6 {
+                            return Err(lock_err());
+                        }
+                        so = next_so.max(my + MIN_DIM);
+                    }
+                    ea = next_ea;
+                    Ok(build_l(we, mx, ea, no, my, so))
+                }
+                // South wall (4): moves `so`, keeps North & InnerH strictly fixed!
+                4 => {
+                    let target_so = dot(sub(target_plane_pt, world_tl), v);
+                    if target_so < my + MIN_DIM - 1e-6 {
+                        return Err(if locked { lock_err() } else { min_err() });
+                    }
+                    let next_so = target_so.max(my + MIN_DIM);
+                    if locked {
+                        if frozen_ortho_walls && (next_so - so).abs() > 1e-5 {
+                            return Err(lock_err());
+                        }
+                        let next_ea =
+                            we + (target_area - (mx - we) * (my - no)) / (next_so - my);
+                        if next_ea < mx + MIN_DIM - 1e-6 {
+                            return Err(lock_err());
+                        }
+                        ea = next_ea.max(mx + MIN_DIM);
+                    }
+                    so = next_so;
+                    Ok(build_l(we, mx, ea, no, my, so))
+                }
+                // West wall (5): moves `we`, keeps East & InnerV strictly fixed!
+                5 => {
+                    let target_we = dot(sub(target_plane_pt, world_tl), u);
+                    if target_we > mx - MIN_DIM + 1e-6 {
+                        return Err(if locked { lock_err() } else { min_err() });
+                    }
+                    let next_we = target_we.min(mx - MIN_DIM);
+                    if locked {
+                        if frozen_ortho_walls && (next_we - we).abs() > 1e-5 {
+                            return Err(lock_err());
+                        }
+                        let next_so =
+                            my + (target_area - (mx - next_we) * (my - no)) / (ea - next_we);
+                        if next_so < my + MIN_DIM - 1e-6 {
+                            return Err(lock_err());
+                        }
+                        so = next_so.max(my + MIN_DIM);
+                    }
+                    we = next_we;
+                    Ok(build_l(we, mx, ea, no, my, so))
+                }
+                _ => Err("Invalid L-room wall index".into()),
+            }
+        }
+        ShapeGeometry::Tri { v } => {
+            if edge_index >= 3 {
+                return Err("Invalid triangle edge index".into());
+            }
+            let i = edge_index;
+            let j = (i + 1) % 3;
+            let k = (i + 2) % 3;
+            let a = v[i];
+            let b = v[j];
+            let c = v[k];
+            let elen = a.dist(b);
+            if elen <= 1e-6 {
+                return Err(min_err());
+            }
+            let e_dir = Vec2::new((b.x - a.x) / elen, (b.y - a.y) / elen);
+            let mut n = Vec2::new(-e_dir.y, e_dir.x);
+            if dot(sub(a, c), n) < 0.0 {
+                n = Vec2::new(-n.x, -n.y);
+            }
+            let h0 = dot(sub(a, c), n);
+            let h1 = dot(sub(target_plane_pt, c), n);
+            if h1 < MIN_DIM - 1e-6 {
+                return Err(if locked { lock_err() } else { min_err() });
+            }
+            let delta = h1 - h0;
+            let mut a1 = Vec2::new(a.x + n.x * delta, a.y + n.y * delta);
+            let mut b1 = Vec2::new(b.x + n.x * delta, b.y + n.y * delta);
+            if locked {
+                if frozen_ortho_walls && delta.abs() > 1e-5 {
+                    return Err(lock_err());
+                }
+                let len1 = 2.0 * target_area / h1;
+                if len1 < MIN_DIM - 1e-6 {
+                    return Err(lock_err());
+                }
+                let mid = Vec2::new((a1.x + b1.x) * 0.5, (a1.y + b1.y) * 0.5);
+                a1 = Vec2::new(mid.x - e_dir.x * (len1 * 0.5), mid.y - e_dir.y * (len1 * 0.5));
+                b1 = Vec2::new(mid.x + e_dir.x * (len1 * 0.5), mid.y + e_dir.y * (len1 * 0.5));
+            }
+            let mut nv = *v;
+            nv[i] = a1;
+            nv[j] = b1;
+            let cand = ShapeGeometry::Tri { v: nv };
+            if !cand.is_valid() {
+                return Err(if locked { lock_err() } else { min_err() });
+            }
+            Ok(cand)
+        }
+        ShapeGeometry::Poly { pts } => {
+            let n = pts.len();
+            if n < 3 || edge_index >= n {
+                return Err("Invalid polygon edge index".into());
+            }
+            let i = edge_index;
+            let j = (i + 1) % n;
+            let prev = (i + n - 1) % n;
+            let next = (j + 1) % n;
+            let a = pts[i];
+            let b = pts[j];
+            let elen = a.dist(b);
+            if elen <= 1e-6 {
+                return Err(min_err());
+            }
+            let e_dir = Vec2::new((b.x - a.x) / elen, (b.y - a.y) / elen);
+            let normal = Vec2::new(-e_dir.y, e_dir.x);
+            let delta = dot(sub(target_plane_pt, a), normal);
+            let line_p = Vec2::new(a.x + normal.x * delta, a.y + normal.y * delta);
+
+            // Slide endpoints along adjacent edges when cleanly non-parallel so adjoining walls stay straight!
+            let slide_endpoint = |other: Vec2, cur: Vec2| -> Vec2 {
+                let adj = sub(cur, other);
+                let alen = adj.x.hypot(adj.y);
+                if alen <= 1e-6 {
+                    return Vec2::new(cur.x + normal.x * delta, cur.y + normal.y * delta);
+                }
+                let adir = Vec2::new(adj.x / alen, adj.y / alen);
+                let cross = adir.x * e_dir.y - adir.y * e_dir.x;
+                if cross.abs() > 0.15 {
+                    let dx = line_p.x - other.x;
+                    let dy = line_p.y - other.y;
+                    let t = (dx * e_dir.y - dy * e_dir.x) / cross;
+                    Vec2::new(other.x + adir.x * t, other.y + adir.y * t)
+                } else {
+                    Vec2::new(cur.x + normal.x * delta, cur.y + normal.y * delta)
+                }
+            };
+
+            let mut next_pts = pts.clone();
+            next_pts[i] = slide_endpoint(pts[prev], a);
+            next_pts[j] = slide_endpoint(pts[next], b);
+            if !polygon_is_simple(&next_pts)
+                || polygon_area(&next_pts) < MIN_POLY_AREA
+                || next_pts[i].dist(next_pts[j]) < 0.05
+                || next_pts[i].dist(next_pts[prev]) < 0.05
+                || next_pts[j].dist(next_pts[next]) < 0.05
+            {
+                return Err(format!("Glued room '{room_label}' cannot resize further"));
+            }
+            Ok(ShapeGeometry::Poly { pts: next_pts })
+        }
+        ShapeGeometry::Circle { .. } => Err("Circles cannot be glued".into()),
     }
 }
