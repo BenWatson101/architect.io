@@ -4,9 +4,10 @@
 //! any screen-offset drift between hit testing, handles, marquee, grid, and painted shapes.
 
 use crate::messages::Message;
-use crate::theme::{self, hex_to_color};
+use crate::theme::{self, hex_to_color, CanvasPalette};
 use architect_core::editor::{
-    AnnotHandle, ClipboardContent, DragGesture, EditorState, RotateToolStage, Tool, Viewport,
+    AnnotHandle, ClipboardContent, DragGesture, EditorState, FreeDrawSnapOverride,
+    MediaPlacePreview, MediaScaleDraft, RotateToolStage, Tool, Viewport,
 };
 use architect_core::geometry::{
     compute_leader_elbow_box, multiline_text_metrics, rotate_pt, symbol_primitives, text_lines,
@@ -25,14 +26,335 @@ use iced::mouse;
 use iced::widget::canvas::{
     self, Action, Event, Frame, Geometry, LineCap, LineDash, LineJoin, Path, Stroke, Text,
 };
-use iced::widget::text;
+use iced::widget::{image, text};
 use iced::{Color, Font, Point, Rectangle, Renderer, Size, Theme};
+use std::collections::HashMap;
 use std::time::Instant;
+
+/// Layer 0 (passive underlay): drafting paper, grid, origin crosshair, lower-floor trace,
+/// and background imported Media (`behind_rooms == true`). Rendered in its own Iced layer
+/// strictly behind rooms so images never bleed over vector room walls or fills.
+pub struct DraftingUnderlayCanvas<'a> {
+    pub editor: &'a EditorState,
+    pub settings: &'a AppSettings,
+    pub media_handles: &'a HashMap<String, image::Handle>,
+}
+
+impl<'a> canvas::Program<Message> for DraftingUnderlayCanvas<'a> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let vp = self.editor.viewport();
+        let text_scale = self.settings.text_size_scale() as f32;
+        let cp = CanvasPalette::from_hex(&self.settings.canvas_bg_hex);
+
+        // 1. Edge-to-edge unbounded drafting canvas background (customizable in Settings).
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), cp.bg);
+
+        // 2. Adaptive full-viewport drafting grid + subtle origin crosshair.
+        if self.settings.grid {
+            draw_grid(&mut frame, bounds.size(), vp, self.settings.grid_step_m, cp);
+        }
+        draw_origin_crosshair(&mut frame, bounds.size(), vp, cp);
+
+        // 3. Optional faint non-interactive lower-floor alignment trace ("Below" toggle).
+        if self.editor.trace_below
+            && let Some(below_floor) = self.editor.project.floor_below(&self.editor.active_floor_id)
+        {
+            for pr in &below_floor.rooms {
+                if let Some(fp) = self.editor.project.footprint(&pr.fp_id) {
+                    draw_trace_room(&mut frame, fp, vp, text_scale, cp);
+                }
+            }
+        }
+
+        // 4. Background imported Media images (strictly behind Layer 1 rooms).
+        if self.settings.show_annotations
+            && let Some(floor) = self.editor.active_floor()
+        {
+            for an in &floor.annotations {
+                if an.is_background_media() {
+                    draw_media_image_only(&mut frame, self.media_handles, an, vp);
+                }
+            }
+        }
+
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        _state: &Self::State,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        mouse::Interaction::None
+    }
+}
+
+/// Layer 2 (passive top overlay): foreground vector annotations above media, crisp Media borders,
+/// handles, vertex lock badges, active drafts, Media placement/2-point scale overlays, CAD snaps,
+/// and live cursor measurement chip. Rendered in its own top Iced layer so strokes/lines NEVER
+/// underlap imported Media images!
+pub struct DraftingOverlayCanvas<'a> {
+    pub editor: &'a EditorState,
+    pub settings: &'a AppSettings,
+    pub media_handles: &'a HashMap<String, image::Handle>,
+}
+
+impl<'a> canvas::Program<Message> for DraftingOverlayCanvas<'a> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let vp = self.editor.viewport();
+        let text_scale = self.settings.text_size_scale() as f32;
+
+        // 1. Foreground non-media annotations positioned above the top foreground Media (or all
+        //    foreground non-media annotations if no foreground Media exists), plus crisp borders
+        //    for every Media annotation so borders sit cleanly above image pixels.
+        if self.settings.show_annotations
+            && let Some(floor) = self.editor.active_floor()
+        {
+            let last_fg_media_idx = floor.annotations.iter().rposition(|a| {
+                matches!(
+                    a.kind,
+                    AnnotationKind::Media {
+                        behind_rooms: false,
+                        ..
+                    }
+                )
+            });
+            for (idx, an) in floor.annotations.iter().enumerate() {
+                let is_sel = self.editor.is_annotation_selected(&an.id);
+                let is_hov =
+                    self.editor.hovered_annotation_id.as_deref() == Some(an.id.as_str());
+                if matches!(an.kind, AnnotationKind::Media { .. }) {
+                    draw_media_border_only(&mut frame, an, is_sel, is_hov, vp);
+                } else if last_fg_media_idx.is_none_or(|m_idx| idx > m_idx) {
+                    draw_annotation(
+                        &mut frame,
+                        self.editor,
+                        self.media_handles,
+                        an,
+                        is_sel,
+                        is_hov,
+                        vp,
+                        text_scale,
+                    );
+                }
+            }
+        }
+
+        // 2. Single-room resize / rotation / room-label / polygon-vertex handles & vertex lock badges.
+        draw_room_handles(&mut frame, self.editor, self.settings, vp);
+        draw_vertex_lock_badges(&mut frame, self.editor, vp);
+
+        // 2b. Selected annotation handles (Line vertices, Symbol resize/rotate, Media corners, Text leader).
+        if self.settings.show_annotations {
+            draw_annotation_handles(&mut frame, self.editor, vp, self.settings.text_size_scale());
+        }
+
+        // 3. Free-Draw sketch preview, M2P override preview, & N-click detail line preview.
+        if let Some(draft) = &self.editor.free_draw_draft {
+            draw_free_draw_draft(&mut frame, draft, vp);
+        }
+        if let Some(FreeDrawSnapOverride::MidBetweenTwoPoints {
+            first_pt: Some(p1),
+            preview_pt,
+        }) = &self.editor.free_draw_snap_override
+        {
+            draw_m2p_preview(&mut frame, self.editor, *p1, *preview_pt, vp);
+        }
+        if let Some(draft) = &self.editor.annot_line_draft {
+            draw_annot_line_draft(&mut frame, self.editor, draft, vp);
+        }
+
+        // 3b. Ctrl+V ghost outline preview following cursor (bottom-left bbox anchor).
+        if let Some(preview) = self.editor.paste_preview {
+            draw_paste_preview(
+                &mut frame,
+                self.editor,
+                self.media_handles,
+                preview.anchor,
+                vp,
+                text_scale,
+            );
+        }
+
+        // 3c. Imported media placement outline preview (dashed box + dashed corner-to-corner X diagonals).
+        if let Some(preview) = &self.editor.media_place_preview {
+            draw_media_place_preview(&mut frame, preview, vp, self.settings);
+        }
+
+        // 3d. Imported media 2-point calibration overlay (strictly ABOVE every Media image!).
+        if let Some(scale_draft) = &self.editor.media_scale_draft {
+            draw_media_scale_overlay(&mut frame, scale_draft, vp, self.settings);
+        }
+
+        // 3e. 3-click Rotate tool pivot, reference ray, live rotated ray, & angle arc.
+        if self.editor.rotate_draft.is_some() {
+            draw_rotate_tool_overlay(&mut frame, self.editor, vp);
+        }
+
+        // 4. Transient gestures: room draw preview, annotation drafts, & marquee rectangle.
+        if let Some(gesture) = &self.editor.gesture {
+            match gesture {
+                DragGesture::Draw { current, .. } => {
+                    draw_draft_preview(&mut frame, current, vp);
+                }
+                DragGesture::Marquee {
+                    start,
+                    current,
+                    dragged,
+                    ..
+                } if *dragged => {
+                    let bb = BBox::from_points(*start, *current);
+                    let (x0, y0) = vp.w2s(Vec2::new(bb.x, bb.y));
+                    let (x1, y1) = vp.w2s(Vec2::new(bb.max_x(), bb.max_y()));
+                    let path = Path::rectangle(
+                        Point::new(x0, y0),
+                        Size::new((x1 - x0).max(1.0), (y1 - y0).max(1.0)),
+                    );
+                    let left_to_right = current.x >= start.x;
+                    if left_to_right {
+                        frame.fill(&path, Color::from_rgba(0.243, 0.435, 0.659, 0.12));
+                        frame.stroke(
+                            &path,
+                            Stroke::default().with_color(theme::ACCENT).with_width(1.4),
+                        );
+                    } else {
+                        frame.fill(&path, Color::from_rgba(0.184, 0.420, 0.310, 0.14));
+                        let dash = [6.0_f32, 4.0_f32];
+                        frame.stroke(
+                            &path,
+                            Stroke {
+                                width: 1.4,
+                                style: canvas::Style::Solid(theme::LOCK_GREEN),
+                                line_dash: LineDash {
+                                    segments: &dash,
+                                    offset: 0,
+                                },
+                                ..Stroke::default()
+                            },
+                        );
+                    }
+                }
+                DragGesture::AnnotDrawScribble { pts, highlighter } => {
+                    let (col, sw) = if *highlighter {
+                        (
+                            self.editor.annot_config.highlighter_color.clone(),
+                            self.editor.annot_config.highlighter_width,
+                        )
+                    } else {
+                        (
+                            self.editor.annot_config.color.clone(),
+                            self.editor.annot_config.stroke_width,
+                        )
+                    };
+                    let preview = Annotation::new(
+                        col,
+                        sw,
+                        AnnotationKind::Scribble {
+                            pts: pts.clone(),
+                            highlighter: *highlighter,
+                        },
+                    );
+                    draw_annotation(
+                        &mut frame,
+                        self.editor,
+                        self.media_handles,
+                        &preview,
+                        false,
+                        false,
+                        vp,
+                        text_scale,
+                    );
+                }
+                DragGesture::AnnotDrawSymbol {
+                    start,
+                    current,
+                    dragged,
+                } => {
+                    let sym = self.editor.annot_config.symbol;
+                    let (cx, cy, w, h) = if *dragged {
+                        let bb = BBox::from_points(*start, *current);
+                        (bb.center().x, bb.center().y, bb.w.max(0.3), bb.h.max(0.3))
+                    } else {
+                        let (dw, dh) = match sym {
+                            SymbolKind::BreakArrow => (2.0, 0.9),
+                            SymbolKind::NorthArrow => (0.9, 1.5),
+                            _ => (1.1, 1.1),
+                        };
+                        (start.x, start.y, dw, dh)
+                    };
+                    let preview = Annotation::new(
+                        self.editor.annot_config.color.clone(),
+                        self.editor.annot_config.stroke_width,
+                        AnnotationKind::Symbol {
+                            symbol: sym,
+                            cx,
+                            cy,
+                            w,
+                            h,
+                            rotation: 0.0,
+                            filled: sym.is_enclosed() && self.editor.annot_config.symbol_filled,
+                        },
+                    );
+                    draw_annotation(
+                        &mut frame,
+                        self.editor,
+                        self.media_handles,
+                        &preview,
+                        false,
+                        false,
+                        vp,
+                        text_scale,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // 5. Live constraint rail, CAD Snap overlays, & Live cursor measurement chip.
+        draw_active_vertex_constraint_guide(&mut frame, bounds.size(), self.editor, vp);
+        draw_snap_overlays(&mut frame, self.editor, vp);
+        draw_measurement_chip(&mut frame, bounds.size(), self.editor, self.settings);
+
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        _state: &Self::State,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        mouse::Interaction::None
+    }
+}
 
 pub struct DraftingCanvas<'a> {
     pub editor: &'a EditorState,
     pub settings: &'a AppSettings,
+    pub media_handles: &'a HashMap<String, image::Handle>,
     pub ctrl_held: bool,
+    pub shift_held: bool,
     pub modal_open: bool,
 }
 
@@ -41,6 +363,7 @@ pub struct CanvasLocalState {
     last_click: Option<(Instant, Point)>,
     last_bounds: Option<(f32, f32)>,
     local_ctrl: bool,
+    local_shift: bool,
     dragging_here: bool,
 }
 
@@ -76,14 +399,20 @@ impl<'a> canvas::Program<Message> for DraftingCanvas<'a> {
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                 state.local_ctrl = mods.control() || mods.logo();
+                state.local_shift = mods.shift();
                 None
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 let pos = cursor.position_in(bounds)?;
+                let shift = self.shift_held || state.local_shift;
+                if shift {
+                    state.dragging_here = false;
+                }
                 Some(
                     Action::publish(Message::CanvasRightClick {
                         x: pos.x,
                         y: pos.y,
+                        shift,
                         canvas_w: bounds.width,
                         canvas_h: bounds.height,
                     })
@@ -100,7 +429,12 @@ impl<'a> canvas::Program<Message> for DraftingCanvas<'a> {
                 // - Free-draw polygon room -> enter vertex-edit mode
                 // - Text annotation -> edit text inline
                 // - Standard room -> rename room inline
-                if !middle && self.editor.tool == Tool::Select && !self.editor.space_held {
+                // Skip while a gesture/click-move vertex is already active so quick drops never trigger double-click.
+                if !middle
+                    && self.editor.tool == Tool::Select
+                    && !self.editor.space_held
+                    && !self.editor.is_dragging()
+                {
                     let now = Instant::now();
                     if let Some((prev_t, prev_p)) = state.last_click {
                         let dist = (pos.x - prev_p.x).hypot(pos.y - prev_p.y);
@@ -121,12 +455,17 @@ impl<'a> canvas::Program<Message> for DraftingCanvas<'a> {
                     state.last_click = Some((now, pos));
                 }
 
-                // Free-draw, Glue, & Text placement are click-based rather than drag-captured
-                // (except when grabbing an active text leader handle!).
+                // 2-click room tools (Rect/Circle/Tri/L), Free-draw, Glue, Rotate, Text placement,
+                // Media placement/scaling, & active click-move vertex drops are click-based.
                 let click_only = !middle
                     && !self.editor.space_held
-                    && (self.editor.tool == Tool::FreeDraw
+                    && (self.editor.tool.draw_kind().is_some()
+                        || self.editor.tool == Tool::FreeDraw
                         || self.editor.tool == Tool::Glue
+                        || self.editor.tool == Tool::Rotate
+                        || self.editor.is_click_moving_vertex()
+                        || self.editor.media_place_preview.is_some()
+                        || self.editor.media_scale_draft.is_some()
                         || (self.editor.tool == Tool::AnnotText
                             && self.editor.hovered_annot_handle.is_none()));
                 state.dragging_here = !click_only;
@@ -216,30 +555,13 @@ impl<'a> canvas::Program<Message> for DraftingCanvas<'a> {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let vp = self.editor.viewport();
-
-        // 1. Edge-to-edge unbounded warm drafting paper.
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::PAPER);
-
-        // 2. Adaptive full-viewport drafting grid + subtle origin crosshair.
-        if self.settings.grid {
-            draw_grid(&mut frame, bounds.size(), vp, self.settings.grid_step_m);
-        }
-        draw_origin_crosshair(&mut frame, bounds.size(), vp);
-
         let text_scale = self.settings.text_size_scale() as f32;
+        let cp = CanvasPalette::from_hex(&self.settings.canvas_bg_hex);
 
-        // 3. Optional faint non-interactive lower-floor alignment trace ("Below" toggle).
-        if self.editor.trace_below
-            && let Some(below_floor) = self.editor.project.floor_below(&self.editor.active_floor_id)
-        {
-            for pr in &below_floor.rooms {
-                if let Some(fp) = self.editor.project.footprint(&pr.fp_id) {
-                    draw_trace_room(&mut frame, fp, vp, text_scale);
-                }
-            }
-        }
-
-        // 4. Current floor rooms in canonical back-to-front order (`floor.rooms`).
+        // Layer 1 (interactive middle layer): rooms, room annotations, glue seams, any foreground
+        // non-media annotations stacked beneath foreground Media, and foreground Media images!
+        // (Paper, grid, trace, & background Media live in Layer 0; borders, handles, overlays,
+        //  Media scale calibration line, & snaps live in Layer 2 strictly ON TOP!)
         let mut other_geoms: Vec<(String, PresenceRole, &ShapeGeometry)> = Vec::new();
         if let Some(floor) = self.editor.active_floor() {
             for pr in &floor.rooms {
@@ -248,7 +570,7 @@ impl<'a> canvas::Program<Message> for DraftingCanvas<'a> {
                 };
                 let selected = self.editor.is_presence_selected(&pr.id);
                 let hovered = self.editor.hovered_presence_id.as_deref() == Some(pr.id.as_str());
-                draw_room(&mut frame, self.editor, fp, pr.role, selected, hovered, vp);
+                draw_room(&mut frame, self.editor, fp, pr.role, selected, hovered, vp, cp);
                 other_geoms.push((pr.id.clone(), pr.role, &fp.geometry));
             }
 
@@ -269,7 +591,7 @@ impl<'a> canvas::Program<Message> for DraftingCanvas<'a> {
                 );
             }
 
-            // 5. Exact-geometry collision-aware labels, dims, and bold-green locked area text.
+            // Exact-geometry collision-aware labels, dims, and bold-green locked area text.
             for (my_idx, pr) in floor.rooms.iter().enumerate() {
                 let Some(fp) = self.editor.project.footprint(&pr.fp_id) else {
                     continue;
@@ -283,161 +605,53 @@ impl<'a> canvas::Program<Message> for DraftingCanvas<'a> {
                     pr.role,
                     &other_geoms,
                     vp,
+                    cp,
                 );
             }
 
-            // 5a. Glued wall seam indicators, padlock badges, & Glue-tool hover preview.
+            // Glued wall seam indicators, padlock badges, & Glue-tool hover preview.
             draw_glue_overlays(&mut frame, self.editor, vp);
 
-            // 5b. Per-floor markup annotations (when bottom Annotations toggle is ON).
+            // Foreground non-media annotations below the topmost foreground Media + foreground Media images.
             if self.settings.show_annotations {
-                for an in &floor.annotations {
-                    let is_sel = self.editor.is_annotation_selected(&an.id);
-                    let is_hov =
-                        self.editor.hovered_annotation_id.as_deref() == Some(an.id.as_str());
-                    draw_annotation(&mut frame, self.editor, an, is_sel, is_hov, vp, text_scale);
-                }
-            }
-        }
-
-        // 6. Single-room resize / rotation / room-label / polygon-vertex handles & vertex lock badges.
-        draw_room_handles(&mut frame, self.editor, self.settings, vp);
-        draw_vertex_lock_badges(&mut frame, self.editor, vp);
-
-        // 6b. Selected annotation handles (Line endpoints, Symbol resize & rotate, Text leader & move-only).
-        if self.settings.show_annotations {
-            draw_annotation_handles(&mut frame, self.editor, vp, self.settings.text_size_scale());
-        }
-
-        // 7. Free-Draw in-progress boundary sketch preview & N-click detail line preview.
-        if let Some(draft) = &self.editor.free_draw_draft {
-            draw_free_draw_draft(&mut frame, draft, vp);
-        }
-        if let Some(draft) = &self.editor.annot_line_draft {
-            draw_annot_line_draft(&mut frame, self.editor, draft, vp);
-        }
-
-        // 7b. Ctrl+V Revit-style ghost outline preview following cursor (bottom-left bbox anchor).
-        if let Some(preview) = self.editor.paste_preview {
-            draw_paste_preview(&mut frame, self.editor, preview.anchor, vp, text_scale);
-        }
-
-        // 7c. Revit-style 3-click Rotate tool pivot, reference ray, live rotated ray, & angle arc!
-        if self.editor.rotate_draft.is_some() {
-            draw_rotate_tool_overlay(&mut frame, self.editor, vp);
-        }
-
-        // 8. Transient gestures: room draw preview, annotation drafts, & marquee rectangle.
-        if let Some(gesture) = &self.editor.gesture {
-            match gesture {
-                DragGesture::Draw { current, .. } => {
-                    draw_draft_preview(&mut frame, current, vp);
-                }
-                DragGesture::Marquee {
-                    start,
-                    current,
-                    dragged,
-                    ..
-                } if *dragged => {
-                    let bb = BBox::from_points(*start, *current);
-                    let (x0, y0) = vp.w2s(Vec2::new(bb.x, bb.y));
-                    let (x1, y1) = vp.w2s(Vec2::new(bb.max_x(), bb.max_y()));
-                    let path = Path::rectangle(
-                        Point::new(x0, y0),
-                        Size::new((x1 - x0).max(1.0), (y1 - y0).max(1.0)),
-                    );
-                    let left_to_right = current.x >= start.x;
-                    if left_to_right {
-                        // AutoCAD Window Selection (Left -> Right): solid blue, full containment
-                        frame.fill(&path, Color::from_rgba(0.243, 0.435, 0.659, 0.12));
-                        frame.stroke(
-                            &path,
-                            Stroke::default().with_color(theme::ACCENT).with_width(1.4),
-                        );
-                    } else {
-                        // AutoCAD Crossing Selection (Right -> Left): dashed green, any overlap/touch
-                        frame.fill(&path, Color::from_rgba(0.184, 0.420, 0.310, 0.14));
-                        let dash = [6.0_f32, 4.0_f32];
-                        frame.stroke(
-                            &path,
-                            Stroke {
-                                width: 1.4,
-                                style: canvas::Style::Solid(theme::LOCK_GREEN),
-                                line_dash: LineDash {
-                                    segments: &dash,
-                                    offset: 0,
-                                },
-                                ..Stroke::default()
-                            },
-                        );
+                let last_fg_media_idx = floor.annotations.iter().rposition(|a| {
+                    matches!(
+                        a.kind,
+                        AnnotationKind::Media {
+                            behind_rooms: false,
+                            ..
+                        }
+                    )
+                });
+                if let Some(m_idx) = last_fg_media_idx {
+                    for (idx, an) in floor.annotations.iter().enumerate() {
+                        if matches!(
+                            an.kind,
+                            AnnotationKind::Media {
+                                behind_rooms: false,
+                                ..
+                            }
+                        ) {
+                            draw_media_image_only(&mut frame, self.media_handles, an, vp);
+                        } else if !an.is_background_media() && idx < m_idx {
+                            let is_sel = self.editor.is_annotation_selected(&an.id);
+                            let is_hov = self.editor.hovered_annotation_id.as_deref()
+                                == Some(an.id.as_str());
+                            draw_annotation(
+                                &mut frame,
+                                self.editor,
+                                self.media_handles,
+                                an,
+                                is_sel,
+                                is_hov,
+                                vp,
+                                text_scale,
+                            );
+                        }
                     }
                 }
-                DragGesture::AnnotDrawScribble { pts, highlighter } => {
-                    let (col, sw) = if *highlighter {
-                        (
-                            self.editor.annot_config.highlighter_color.clone(),
-                            self.editor.annot_config.highlighter_width,
-                        )
-                    } else {
-                        (
-                            self.editor.annot_config.color.clone(),
-                            self.editor.annot_config.stroke_width,
-                        )
-                    };
-                    let preview = Annotation::new(
-                        col,
-                        sw,
-                        AnnotationKind::Scribble {
-                            pts: pts.clone(),
-                            highlighter: *highlighter,
-                        },
-                    );
-                    draw_annotation(&mut frame, self.editor, &preview, false, false, vp, text_scale);
-                }
-                DragGesture::AnnotDrawSymbol {
-                    start,
-                    current,
-                    dragged,
-                } => {
-                    let sym = self.editor.annot_config.symbol;
-                    let (cx, cy, w, h) = if *dragged {
-                        let bb = BBox::from_points(*start, *current);
-                        (bb.center().x, bb.center().y, bb.w.max(0.3), bb.h.max(0.3))
-                    } else {
-                        let (dw, dh) = match sym {
-                            SymbolKind::BreakArrow => (2.0, 0.9),
-                            SymbolKind::NorthArrow => (0.9, 1.5),
-                            _ => (1.1, 1.1),
-                        };
-                        (start.x, start.y, dw, dh)
-                    };
-                    let preview = Annotation::new(
-                        self.editor.annot_config.color.clone(),
-                        self.editor.annot_config.stroke_width,
-                        AnnotationKind::Symbol {
-                            symbol: sym,
-                            cx,
-                            cy,
-                            w,
-                            h,
-                            rotation: 0.0,
-                            filled: sym.is_enclosed() && self.editor.annot_config.symbol_filled,
-                        },
-                    );
-                    draw_annotation(&mut frame, self.editor, &preview, false, false, vp, text_scale);
-                }
-                _ => {}
             }
         }
-
-        // 8b. Live constraint rail when Shift-constraining a vertex or gliding along an iso-area rail.
-        draw_active_vertex_constraint_guide(&mut frame, bounds.size(), self.editor, vp);
-
-        // 9. CAD Snap overlays: dashed teal guides + distinct markers + kind pill.
-        draw_snap_overlays(&mut frame, self.editor, vp);
-
-        // 10. Live cursor measurement chip during drag, rotation, free-draw, or rejected hover.
-        draw_measurement_chip(&mut frame, bounds.size(), self.editor, self.settings);
 
         vec![frame.into_geometry()]
     }
@@ -457,14 +671,21 @@ impl<'a> canvas::Program<Message> for DraftingCanvas<'a> {
         if self.editor.space_held {
             return mouse::Interaction::Grab;
         }
-        if self.editor.paste_preview.is_some() {
+        if self.editor.is_click_moving_vertex() {
+            return mouse::Interaction::Grabbing;
+        }
+        if self.editor.paste_preview.is_some()
+            || self.editor.media_place_preview.is_some()
+            || self.editor.media_scale_draft.is_some()
+        {
             return mouse::Interaction::Crosshair;
         }
         if let Some(ah) = self.editor.hovered_annot_handle {
-            return if ah == AnnotHandle::TextMoveOnly {
-                mouse::Interaction::Move
-            } else {
-                mouse::Interaction::Grab
+            return match ah {
+                AnnotHandle::TextMoveOnly => mouse::Interaction::Move,
+                AnnotHandle::MediaCorner(0 | 2) => mouse::Interaction::ResizingDiagonallyDown,
+                AnnotHandle::MediaCorner(1 | 3) => mouse::Interaction::ResizingDiagonallyUp,
+                _ => mouse::Interaction::Grab,
             };
         }
         if self.editor.pending_custom_axis_lock.is_some() {
@@ -722,7 +943,7 @@ fn draw_vertex_lock_badges(frame: &mut Frame, editor: &EditorState, vp: Viewport
                 } else {
                     Color::from_rgb8(0x64, 0x74, 0x8B)
                 };
-                // Open padlock body + lifted shackle (Revit unlocked icon)
+                // Open padlock body + lifted shackle (unlocked vertex icon)
                 let body = Path::rectangle(Point::new(bx - 3.3, by - 0.5), Size::new(6.6, 4.6));
                 frame.stroke(&body, Stroke::default().with_color(fg).with_width(1.2));
                 let shackle = Path::new(|p| {
@@ -734,7 +955,7 @@ fn draw_vertex_lock_badges(frame: &mut Frame, editor: &EditorState, vp: Viewport
                 frame.stroke(&shackle, Stroke::default().with_color(fg).with_width(1.2));
             }
             VertexLock::Fixed => {
-                // Classic Revit closed blue padlock (Free lock — fixed for solver)
+                // Closed blue padlock (Free lock — fixed for solver)
                 frame.fill(
                     &circle,
                     if hovered || picking_this {
@@ -859,6 +1080,61 @@ fn draw_room_handles(
             continue;
         }
 
+        if let HandleId::PolyMid(edge_i) = h.id {
+            // Visually distinct edge-aligned midpoint grip bar (clearly separate from vertex circles/squares!)
+            let (tx, ty) = editor
+                .anchor_footprint()
+                .and_then(|fp| fp.geometry.wall_edge(edge_i))
+                .map(|(a, b)| {
+                    let (ax, ay) = vp.w2s(a);
+                    let (bx, by) = vp.w2s(b);
+                    let dx = bx - ax;
+                    let dy = by - ay;
+                    let len = dx.hypot(dy);
+                    if len > 1e-3 {
+                        (dx / len, dy / len)
+                    } else {
+                        (1.0, 0.0)
+                    }
+                })
+                .unwrap_or((1.0, 0.0));
+            let nx = -ty;
+            let ny = tx;
+            let half_l = if is_hovered { 6.8 } else { 5.6 };
+            let half_t = if is_hovered { 3.0 } else { 2.4 };
+            let bar = Path::new(|b| {
+                b.move_to(Point::new(
+                    hx - tx * half_l - nx * half_t,
+                    hy - ty * half_l - ny * half_t,
+                ));
+                b.line_to(Point::new(
+                    hx + tx * half_l - nx * half_t,
+                    hy + ty * half_l - ny * half_t,
+                ));
+                b.line_to(Point::new(
+                    hx + tx * half_l + nx * half_t,
+                    hy + ty * half_l + ny * half_t,
+                ));
+                b.line_to(Point::new(
+                    hx - tx * half_l + nx * half_t,
+                    hy - ty * half_l + ny * half_t,
+                ));
+                b.close();
+            });
+            frame.fill(&bar, Color::WHITE);
+            frame.stroke(
+                &bar,
+                Stroke::default()
+                    .with_color(if is_hovered {
+                        theme::ACCENT_HOVER
+                    } else {
+                        theme::SNAP_TEAL
+                    })
+                    .with_width(if is_hovered { 2.1 } else { 1.7 }),
+            );
+            continue;
+        }
+
         if poly_edit {
             let r = if is_hovered { 6.2 } else { 5.0 };
             let c = Path::circle(Point::new(hx, hy), r);
@@ -956,7 +1232,7 @@ fn draw_annotation_handles(
         }
 
         let r = if hovered { 5.8 } else { 4.8 };
-        let path = if kind == AnnotHandle::SymbolCornerSE {
+        let path = if matches!(kind, AnnotHandle::SymbolCornerSE | AnnotHandle::MediaCorner(_)) {
             Path::rectangle(Point::new(hx - r, hy - r), Size::new(r * 2.0, r * 2.0))
         } else {
             Path::circle(Point::new(hx, hy), r)
@@ -1269,9 +1545,11 @@ fn draw_arrow_end_canvas(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_annotation(
     frame: &mut Frame,
     editor: &EditorState,
+    media_handles: &HashMap<String, image::Handle>,
     an: &Annotation,
     selected: bool,
     hovered: bool,
@@ -1281,7 +1559,7 @@ fn draw_annotation(
     let base_col = hex_to_color(&an.color);
     let sw = an.stroke_width as f32;
 
-    if selected || hovered {
+    if (selected || hovered) && !matches!(an.kind, AnnotationKind::Media { .. }) {
         let bb = match &an.kind {
             AnnotationKind::Text {
                 pos,
@@ -1549,10 +1827,150 @@ fn draw_annotation(
                 }
             }
         }
+        AnnotationKind::Media {
+            x,
+            y,
+            w,
+            h,
+            opacity,
+            ..
+        } => {
+            let (sx0, sy0) = vp.w2s(Vec2::new(*x, *y));
+            let (sx1, sy1) = vp.w2s(Vec2::new(*x + *w, *y + *h));
+            let rw = (sx1 - sx0).max(1.0);
+            let rh = (sy1 - sy0).max(1.0);
+            let rect = Rectangle::new(Point::new(sx0, sy0), Size::new(rw, rh));
+
+            if let Some(handle) = media_handles.get(&an.id) {
+                frame.draw_image(
+                    rect,
+                    canvas::Image::new(handle.clone()).opacity(opacity.clamp(0.05, 1.0) as f32),
+                );
+            } else {
+                let frame_path = Path::rectangle(Point::new(sx0, sy0), Size::new(rw, rh));
+                frame.fill(&frame_path, Color::from_rgba(0.243, 0.435, 0.659, 0.08));
+                let dash = [5.0_f32, 4.0_f32];
+                let d_stroke = Stroke {
+                    width: 1.1,
+                    style: canvas::Style::Solid(theme::ACCENT),
+                    line_dash: LineDash {
+                        segments: &dash,
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                };
+                frame.stroke(&Path::line(Point::new(sx0, sy0), Point::new(sx1, sy1)), d_stroke);
+                frame.stroke(&Path::line(Point::new(sx1, sy0), Point::new(sx0, sy1)), d_stroke);
+            }
+
+            // Edge-only selection/hover framing (plus a faint hairline when idle so white PDFs are visible).
+            let border_path = Path::rectangle(Point::new(sx0, sy0), Size::new(rw, rh));
+            if selected {
+                frame.stroke(
+                    &border_path,
+                    Stroke::default().with_color(theme::ACCENT).with_width(2.0),
+                );
+            } else if hovered {
+                frame.stroke(
+                    &border_path,
+                    Stroke::default().with_color(theme::ACCENT_HOVER).with_width(1.6),
+                );
+            } else {
+                frame.stroke(
+                    &border_path,
+                    Stroke::default()
+                        .with_color(Color::from_rgba(0.106, 0.145, 0.188, 0.18))
+                        .with_width(0.8),
+                );
+            }
+        }
     }
 }
 
-fn draw_grid(frame: &mut Frame, size: Size, vp: Viewport, base_step_m: f64) {
+fn draw_media_image_only(
+    frame: &mut Frame,
+    media_handles: &HashMap<String, image::Handle>,
+    an: &Annotation,
+    vp: Viewport,
+) {
+    let AnnotationKind::Media {
+        x,
+        y,
+        w,
+        h,
+        opacity,
+        ..
+    } = an.kind
+    else {
+        return;
+    };
+    let (sx0, sy0) = vp.w2s(Vec2::new(x, y));
+    let (sx1, sy1) = vp.w2s(Vec2::new(x + w, y + h));
+    let rw = (sx1 - sx0).max(1.0);
+    let rh = (sy1 - sy0).max(1.0);
+    let rect = Rectangle::new(Point::new(sx0, sy0), Size::new(rw, rh));
+
+    if let Some(handle) = media_handles.get(&an.id) {
+        frame.draw_image(
+            rect,
+            canvas::Image::new(handle.clone()).opacity(opacity.clamp(0.05, 1.0) as f32),
+        );
+    } else {
+        let frame_path = Path::rectangle(Point::new(sx0, sy0), Size::new(rw, rh));
+        frame.fill(&frame_path, Color::from_rgba(0.243, 0.435, 0.659, 0.08));
+        let dash = [5.0_f32, 4.0_f32];
+        let d_stroke = Stroke {
+            width: 1.1,
+            style: canvas::Style::Solid(theme::ACCENT),
+            line_dash: LineDash {
+                segments: &dash,
+                offset: 0,
+            },
+            ..Stroke::default()
+        };
+        frame.stroke(&Path::line(Point::new(sx0, sy0), Point::new(sx1, sy1)), d_stroke);
+        frame.stroke(&Path::line(Point::new(sx1, sy0), Point::new(sx0, sy1)), d_stroke);
+    }
+}
+
+fn draw_media_border_only(
+    frame: &mut Frame,
+    an: &Annotation,
+    selected: bool,
+    hovered: bool,
+    vp: Viewport,
+) {
+    let AnnotationKind::Media { x, y, w, h, .. } = an.kind else {
+        return;
+    };
+    let (sx0, sy0) = vp.w2s(Vec2::new(x, y));
+    let (sx1, sy1) = vp.w2s(Vec2::new(x + w, y + h));
+    let rw = (sx1 - sx0).max(1.0);
+    let rh = (sy1 - sy0).max(1.0);
+    let border_path = Path::rectangle(Point::new(sx0, sy0), Size::new(rw, rh));
+    if selected {
+        frame.stroke(
+            &border_path,
+            Stroke::default().with_color(theme::ACCENT).with_width(2.0),
+        );
+    } else if hovered {
+        frame.stroke(
+            &border_path,
+            Stroke::default()
+                .with_color(theme::ACCENT_HOVER)
+                .with_width(1.6),
+        );
+    } else {
+        frame.stroke(
+            &border_path,
+            Stroke::default()
+                .with_color(Color::from_rgba(0.106, 0.145, 0.188, 0.18))
+                .with_width(0.8),
+        );
+    }
+}
+
+fn draw_grid(frame: &mut Frame, size: Size, vp: Viewport, base_step_m: f64, cp: CanvasPalette) {
     let Some(step) = effective_grid_step(base_step_m, vp.zoom) else {
         return;
     };
@@ -1568,8 +1986,8 @@ fn draw_grid(frame: &mut Frame, size: Size, vp: Viewport, base_step_m: f64) {
         return;
     }
 
-    let minor_stroke = Stroke::default().with_color(theme::GRID_MINOR).with_width(1.0);
-    let major_stroke = Stroke::default().with_color(theme::GRID_MAJOR).with_width(1.1);
+    let minor_stroke = Stroke::default().with_color(cp.grid_minor).with_width(1.0);
+    let major_stroke = Stroke::default().with_color(cp.grid_major).with_width(1.1);
 
     for ix in ix0..=ix1 {
         let wx = ix as f64 * step;
@@ -1592,18 +2010,24 @@ fn draw_grid(frame: &mut Frame, size: Size, vp: Viewport, base_step_m: f64) {
     }
 }
 
-fn draw_origin_crosshair(frame: &mut Frame, size: Size, vp: Viewport) {
+fn draw_origin_crosshair(frame: &mut Frame, size: Size, vp: Viewport, cp: CanvasPalette) {
     let (ox, oy) = vp.w2s(Vec2::ZERO);
     if ox >= -20.0 && ox <= size.width + 20.0 && oy >= -20.0 && oy <= size.height + 20.0 {
-        let s = Stroke::default().with_color(theme::ORIGIN_CROSS).with_width(1.2);
+        let s = Stroke::default().with_color(cp.origin_cross).with_width(1.2);
         frame.stroke(&Path::line(Point::new(ox - 9.0, oy), Point::new(ox + 9.0, oy)), s);
         frame.stroke(&Path::line(Point::new(ox, oy - 9.0), Point::new(ox, oy + 9.0)), s);
     }
 }
 
-fn draw_trace_room(frame: &mut Frame, fp: &Footprint, vp: Viewport, text_scale: f32) {
+fn draw_trace_room(
+    frame: &mut Frame,
+    fp: &Footprint,
+    vp: Viewport,
+    text_scale: f32,
+    cp: CanvasPalette,
+) {
     let path = shape_to_path(&fp.geometry, vp);
-    let trace_color = Color::from_rgba(0.106, 0.145, 0.188, 0.24);
+    let trace_color = cp.trace_stroke;
     let dash = [4.0_f32, 4.0_f32];
     frame.stroke(
         &path,
@@ -1621,7 +2045,7 @@ fn draw_trace_room(frame: &mut Frame, fp: &Footprint, vp: Viewport, text_scale: 
     frame.fill_text(Text {
         content: fp.label.clone(),
         position: Point::new(cx, cy),
-        color: Color::from_rgba(0.106, 0.145, 0.188, 0.28),
+        color: cp.trace_text,
         size: iced::Pixels((11.0 * text_scale).clamp(5.0, 48.0)),
         align_x: text::Alignment::Center,
         align_y: alignment::Vertical::Center,
@@ -1629,6 +2053,7 @@ fn draw_trace_room(frame: &mut Frame, fp: &Footprint, vp: Viewport, text_scale: 
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_room(
     frame: &mut Frame,
     editor: &EditorState,
@@ -1637,6 +2062,7 @@ fn draw_room(
     selected: bool,
     hovered: bool,
     vp: Viewport,
+    cp: CanvasPalette,
 ) {
     let path = shape_to_path(&fp.geometry, vp);
     let editing_this = editor.is_editing_poly(&fp.id);
@@ -1658,7 +2084,7 @@ fn draw_room(
             let stroke_col = if editing_this || selected {
                 theme::ACCENT
             } else {
-                theme::INK
+                cp.ink
             };
             let stroke_w = if editing_this {
                 2.3
@@ -1679,7 +2105,7 @@ fn draw_room(
                 frame.fill(&path, Color::from_rgba(0.243, 0.435, 0.659, 0.08));
             }
             let dash = [6.5_f32, 4.5_f32];
-            let stroke_col = if selected { theme::ACCENT } else { theme::INK };
+            let stroke_col = if selected { theme::ACCENT } else { cp.ink };
             frame.stroke(
                 &path,
                 Stroke {
@@ -1706,6 +2132,7 @@ fn draw_room_annotations(
     role: PresenceRole,
     other_geoms: &[(String, PresenceRole, &ShapeGeometry)],
     vp: Viewport,
+    cp: CanvasPalette,
 ) {
     let ts = settings.text_size_scale() as f32;
     let show_label = settings.show_labels && fp.show_label;
@@ -1725,7 +2152,7 @@ fn draw_room_annotations(
             frame.fill_text(Text {
                 content: format!("{} (opening)", fp.label),
                 position: Point::new(cx, cy),
-                color: theme::INK_MUTED,
+                color: cp.ink_muted,
                 size: iced::Pixels((11.5 * ts).clamp(5.0, 56.0)),
                 align_x: text::Alignment::Center,
                 align_y: alignment::Vertical::Center,
@@ -1737,6 +2164,8 @@ fn draw_room_annotations(
 
     // Build stacked block: Room Name / Dims / Area (each independently toggleable, annotative text size).
     // When area is locked, bold the area number in green (or amber if drifted) — NO green box above!
+    let eff = editor.project.effective_fill(fp);
+    let (room_ink, room_ink_muted) = theme::room_text_colors(eff.hex());
     let dims_str = fp.geometry.dims_readout_compact(settings.unit);
     let has_dims = show_dims && !dims_str.is_empty();
     let area_str = if fp.area_lock && editor.is_footprint_drifted(fp) {
@@ -1752,7 +2181,7 @@ fn draw_room_annotations(
                 fp.label.clone(),
                 (12.5 * ts).clamp(5.0, 64.0),
                 Font::DEFAULT,
-                theme::INK,
+                room_ink,
             ));
         }
         if has_dims {
@@ -1760,7 +2189,7 @@ fn draw_room_annotations(
                 dims_str,
                 (10.5 * ts).clamp(4.5, 56.0),
                 Font::MONOSPACE,
-                theme::INK_MUTED,
+                room_ink_muted,
             ));
         }
         if show_area {
@@ -1775,7 +2204,7 @@ fn draw_room_annotations(
                     (bold_mono, theme::LOCK_GREEN)
                 }
             } else {
-                (Font::MONOSPACE, theme::INK_MUTED)
+                (Font::MONOSPACE, room_ink_muted)
             };
             lines.push((
                 area_str,
@@ -1853,18 +2282,22 @@ fn draw_glue_overlays(frame: &mut Frame, editor: &EditorState, vp: Viewport) {
     let selected_fps = editor.selected_footprint_ids();
 
     // 1. Render every active glued seam on the current floor + compact padlock badge at midpoint.
-    for (gid, wa, wb, seg_a, seg_b) in editor.active_floor_glue_seams() {
+    //    Touching glues draw a solid purple seam; separated glues draw a dashed purple connector
+    //    from room A's closest vertex to room B's closest vertex with the glue lock icon!
+    for seam in editor.active_floor_glue_seams() {
         let is_hovered = editor
             .hovered_glue_seam
             .as_ref()
             .and_then(|h| h.glue_id.as_deref())
-            == Some(gid.as_str());
+            == Some(seam.glue_id.as_str());
         let is_related = editor.tool == Tool::Glue
             || is_hovered
-            || selected_fps.iter().any(|id| id == &wa.fp_id || id == &wb.fp_id);
+            || selected_fps
+                .iter()
+                .any(|id| id == &seam.wall_a.fp_id || id == &seam.wall_b.fp_id);
 
-        let (x0, y0) = vp.w2s(seg_a);
-        let (x1, y1) = vp.w2s(seg_b);
+        let (x0, y0) = vp.w2s(seam.seg_a);
+        let (x1, y1) = vp.w2s(seam.seg_b);
 
         let seam_col = if is_hovered && editor.tool == Tool::Glue {
             theme::DANGER_RED // Hovering glued seam with Glue tool = click to unglue
@@ -1874,22 +2307,50 @@ fn draw_glue_overlays(frame: &mut Frame, editor: &EditorState, vp: Viewport) {
             glue_soft
         };
         let sw = if is_hovered {
-            4.0
+            if seam.separated { 3.0 } else { 4.0 }
         } else if is_related {
-            3.0
+            if seam.separated { 2.3 } else { 3.0 }
+        } else if seam.separated {
+            1.8
         } else {
             2.2
         };
 
-        frame.stroke(
-            &Path::line(Point::new(x0, y0), Point::new(x1, y1)),
-            Stroke {
-                width: sw,
-                style: canvas::Style::Solid(seam_col),
-                line_cap: LineCap::Round,
-                ..Stroke::default()
-            },
-        );
+        if seam.separated {
+            let dash = [6.5_f32, 4.5_f32];
+            frame.stroke(
+                &Path::line(Point::new(x0, y0), Point::new(x1, y1)),
+                Stroke {
+                    width: sw,
+                    style: canvas::Style::Solid(seam_col),
+                    line_cap: LineCap::Round,
+                    line_dash: LineDash {
+                        segments: &dash,
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                },
+            );
+            // Crisp vertex anchor dots tying the dashed glue connector to each room's vertex
+            for (vx, vy) in [(x0, y0), (x1, y1)] {
+                let dot = Path::circle(Point::new(vx, vy), if is_hovered { 3.8 } else { 3.0 });
+                frame.fill(&dot, Color::WHITE);
+                frame.stroke(
+                    &dot,
+                    Stroke::default().with_color(seam_col).with_width(1.6),
+                );
+            }
+        } else {
+            frame.stroke(
+                &Path::line(Point::new(x0, y0), Point::new(x1, y1)),
+                Stroke {
+                    width: sw,
+                    style: canvas::Style::Solid(seam_col),
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                },
+            );
+        }
 
         // Compact lock badge at seam midpoint (always subtle, larger & vivid on hover/select/Glue tool).
         let mx = (x0 + x1) * 0.5;
@@ -1996,6 +2457,7 @@ fn draw_draft_preview(frame: &mut Frame, geom: &ShapeGeometry, vp: Viewport) {
 fn draw_paste_preview(
     frame: &mut Frame,
     editor: &EditorState,
+    media_handles: &HashMap<String, image::Handle>,
     anchor: Vec2,
     vp: Viewport,
     text_scale: f32,
@@ -2031,7 +2493,40 @@ fn draw_paste_preview(
             for orig in items {
                 let mut shifted = orig.clone();
                 shifted.translate(dx, dy);
-                draw_annotation(frame, editor, &shifted, false, false, vp, text_scale);
+                draw_annotation(
+                    frame,
+                    editor,
+                    media_handles,
+                    &shifted,
+                    false,
+                    false,
+                    vp,
+                    text_scale,
+                );
+            }
+        }
+        ClipboardContent::Mixed {
+            rooms, annotations, ..
+        } => {
+            for (fp, _) in rooms {
+                let shifted = fp.geometry.translate(dx, dy);
+                let path = shape_to_path(&shifted, vp);
+                frame.fill(&path, Color::from_rgba(0.243, 0.435, 0.659, 0.12));
+                frame.stroke(&path, outline_stroke);
+            }
+            for orig in annotations {
+                let mut shifted = orig.clone();
+                shifted.translate(dx, dy);
+                draw_annotation(
+                    frame,
+                    editor,
+                    media_handles,
+                    &shifted,
+                    false,
+                    false,
+                    vp,
+                    text_scale,
+                );
             }
         }
     }
@@ -2061,6 +2556,212 @@ fn draw_paste_preview(
     frame.stroke(&dot, Stroke::default().with_color(Color::WHITE).with_width(1.4));
 }
 
+fn draw_media_place_preview(
+    frame: &mut Frame,
+    preview: &MediaPlacePreview,
+    vp: Viewport,
+    settings: &AppSettings,
+) {
+    let x0 = preview.center_world.x - preview.w_m * 0.5;
+    let y0 = preview.center_world.y - preview.h_m * 0.5;
+    let (sx0, sy0) = vp.w2s(Vec2::new(x0, y0));
+    let (sx1, sy1) = vp.w2s(Vec2::new(x0 + preview.w_m, y0 + preview.h_m));
+    let rw = (sx1 - sx0).max(4.0);
+    let rh = (sy1 - sy0).max(4.0);
+
+    let box_path = Path::rectangle(Point::new(sx0, sy0), Size::new(rw, rh));
+    frame.fill(&box_path, Color::from_rgba(0.243, 0.435, 0.659, 0.06));
+
+    let border_dash = [7.0_f32, 4.5_f32];
+    frame.stroke(
+        &box_path,
+        Stroke {
+            width: 1.8,
+            style: canvas::Style::Solid(theme::ACCENT),
+            line_dash: LineDash {
+                segments: &border_dash,
+                offset: 0,
+            },
+            ..Stroke::default()
+        },
+    );
+
+    // Dashed corner-to-corner X diagonals across the placement outline.
+    let diag_dash = [6.0_f32, 4.5_f32];
+    let diag_stroke = Stroke {
+        width: 1.35,
+        style: canvas::Style::Solid(Color::from_rgba(0.243, 0.435, 0.659, 0.78)),
+        line_dash: LineDash {
+            segments: &diag_dash,
+            offset: 0,
+        },
+        ..Stroke::default()
+    };
+    frame.stroke(&Path::line(Point::new(sx0, sy0), Point::new(sx1, sy1)), diag_stroke);
+    frame.stroke(&Path::line(Point::new(sx1, sy0), Point::new(sx0, sy1)), diag_stroke);
+
+    // Crisp centered label pill showing filename and initial dimensions.
+    let cx = (sx0 + sx1) * 0.5;
+    let cy = (sy0 + sy1) * 0.5;
+    let dim_txt = format!(
+        "{} · {} × {}",
+        preview.name,
+        format_length_compact(preview.w_m, settings.unit),
+        format_length_compact(preview.h_m, settings.unit),
+    );
+    let pill_w = (dim_txt.chars().count() as f32 * 6.5 + 16.0).clamp(110.0, rw.max(140.0));
+    let pill = Path::rectangle(
+        Point::new(cx - pill_w * 0.5, cy - 11.0),
+        Size::new(pill_w, 22.0),
+    );
+    frame.fill(&pill, Color::from_rgba(0.11, 0.13, 0.16, 0.88));
+    frame.stroke(&pill, Stroke::default().with_color(theme::ACCENT).with_width(1.1));
+    frame.fill_text(Text {
+        content: dim_txt,
+        position: Point::new(cx, cy),
+        color: Color::WHITE,
+        size: iced::Pixels(10.5),
+        font: Font::MONOSPACE,
+        align_x: text::Alignment::Center,
+        align_y: alignment::Vertical::Center,
+        ..Text::default()
+    });
+}
+
+fn draw_media_scale_overlay(
+    frame: &mut Frame,
+    draft: &MediaScaleDraft,
+    vp: Viewport,
+    settings: &AppSettings,
+) {
+    let draw_pin = |frame: &mut Frame, pt: Vec2, col: Color| {
+        let (x, y) = vp.w2s(pt);
+        let c = Path::circle(Point::new(x, y), 5.0);
+        frame.fill(&c, Color::WHITE);
+        frame.stroke(&c, Stroke::default().with_color(col).with_width(2.0));
+        let s = Stroke::default().with_color(col).with_width(1.3);
+        frame.stroke(&Path::line(Point::new(x - 10.0, y), Point::new(x + 10.0, y)), s);
+        frame.stroke(&Path::line(Point::new(x, y - 10.0), Point::new(x, y + 10.0)), s);
+    };
+
+    if let Some(p1) = draft.p1 {
+        let p2 = draft.p2.unwrap_or(draft.preview_pt);
+        let (x0, y0) = vp.w2s(p1);
+        let (x1, y1) = vp.w2s(p2);
+        let col = if draft.p2.is_some() {
+            theme::LOCK_GREEN
+        } else {
+            theme::SNAP_TEAL
+        };
+        let dash = [6.0_f32, 4.0_f32];
+        frame.stroke(
+            &Path::line(Point::new(x0, y0), Point::new(x1, y1)),
+            Stroke {
+                width: 2.2,
+                style: canvas::Style::Solid(col),
+                line_dash: if draft.p2.is_some() {
+                    LineDash::default()
+                } else {
+                    LineDash {
+                        segments: &dash,
+                        offset: 0,
+                    }
+                },
+                ..Stroke::default()
+            },
+        );
+        draw_pin(frame, p1, col);
+        draw_pin(frame, p2, col);
+
+        let dist = p1.dist(p2);
+        if dist > 1e-4 {
+            let mx = (x0 + x1) * 0.5;
+            let my = (y0 + y1) * 0.5 - 16.0;
+            let lbl = format_length_compact(dist, settings.unit);
+            let pw = (lbl.len() as f32 * 6.8 + 14.0).max(46.0);
+            let pill = Path::rectangle(
+                Point::new(mx - pw * 0.5, my - 9.5),
+                Size::new(pw, 19.0),
+            );
+            frame.fill(&pill, col);
+            frame.fill_text(Text {
+                content: lbl,
+                position: Point::new(mx, my),
+                color: Color::WHITE,
+                size: iced::Pixels(10.5),
+                font: Font::MONOSPACE,
+                align_x: text::Alignment::Center,
+                align_y: alignment::Vertical::Center,
+                ..Text::default()
+            });
+        }
+    } else {
+        draw_pin(frame, draft.preview_pt, theme::SNAP_TEAL);
+    }
+}
+
+fn draw_m2p_preview(
+    frame: &mut Frame,
+    editor: &EditorState,
+    p1: Vec2,
+    p2: Vec2,
+    vp: Viewport,
+) {
+    let mid = Vec2::new((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
+    let (x1, y1) = vp.w2s(p1);
+    let (x2, y2) = vp.w2s(p2);
+    let (mx, my) = vp.w2s(mid);
+
+    let dash = [5.5_f32, 3.5_f32];
+    frame.stroke(
+        &Path::line(Point::new(x1, y1), Point::new(x2, y2)),
+        Stroke {
+            width: 1.7,
+            style: canvas::Style::Solid(theme::SNAP_TEAL),
+            line_dash: LineDash {
+                segments: &dash,
+                offset: 0,
+            },
+            ..Stroke::default()
+        },
+    );
+
+    // Show faint preview of the wall segment from the current sketch vertex to the live midpoint!
+    if let Some(draft) = &editor.free_draw_draft
+        && let Some(&last) = draft.pts.last()
+    {
+        let (lx, ly) = vp.w2s(last);
+        frame.stroke(
+            &Path::line(Point::new(lx, ly), Point::new(mx, my)),
+            Stroke {
+                width: 1.8,
+                style: canvas::Style::Solid(theme::ACCENT),
+                line_dash: LineDash {
+                    segments: &dash,
+                    offset: 0,
+                },
+                ..Stroke::default()
+            },
+        );
+    }
+
+    for (x, y) in [(x1, y1), (x2, y2)] {
+        let dot = Path::circle(Point::new(x, y), 4.0);
+        frame.fill(&dot, Color::WHITE);
+        frame.stroke(&dot, Stroke::default().with_color(theme::SNAP_TEAL).with_width(1.8));
+    }
+
+    // Midpoint triangle marker at exact (P1 + P2) / 2
+    let tri = Path::new(|b| {
+        b.move_to(Point::new(mx, my - 6.0));
+        b.line_to(Point::new(mx + 6.0, my + 4.8));
+        b.line_to(Point::new(mx - 6.0, my + 4.8));
+        b.close();
+    });
+    frame.fill(&tri, theme::SNAP_TEAL);
+    frame.stroke(&tri, Stroke::default().with_color(Color::WHITE).with_width(1.5));
+}
+
 fn draw_active_vertex_constraint_guide(
     frame: &mut Frame,
     bounds_size: Size,
@@ -2069,14 +2770,18 @@ fn draw_active_vertex_constraint_guide(
 ) {
     let Some(DragGesture::Resize {
         fp_id,
-        handle: HandleId::Vertex(vi),
+        handle,
         g0,
-        moved: true,
+        moved,
+        click_move,
         ..
     }) = &editor.gesture
     else {
         return;
     };
+    if !(*moved || *click_move) {
+        return;
+    }
     if !matches!(g0, ShapeGeometry::Tri { .. } | ShapeGeometry::Poly { .. }) {
         return;
     }
@@ -2087,12 +2792,85 @@ fn draw_active_vertex_constraint_guide(
         return;
     };
     let n = orig_pts.len();
-    if *vi >= n || n < 3 {
+    if n < 3 {
+        return;
+    }
+    let span = bounds_size.width.hypot(bounds_size.height).max(800.0);
+
+    // Midpoint drag Shift guide: show both endpoints' active lock rails (or pinned rings for Fixed).
+    if let HandleId::PolyMid(ei) = *handle {
+        if ei >= n || !editor.shift_held {
+            return;
+        }
+        let ej = (ei + 1) % n;
+        let a0 = orig_pts[ei];
+        let b0 = orig_pts[ej];
+        let l0 = a0.dist(b0);
+        if l0 <= 1e-6 {
+            return;
+        }
+        let n_hat = Vec2::new(-(b0.y - a0.y) / l0, (b0.x - a0.x) / l0);
+        let prev = orig_pts[(ei + n - 1) % n];
+        let next = orig_pts[(ej + 1) % n];
+        let draw_endpoint_rail = |frame: &mut Frame, v_idx: usize, v0: Vec2, adj: Vec2| {
+            let (ox, oy) = vp.w2s(v0);
+            let lk = fp.vertex_lock(v_idx);
+            if lk == VertexLock::Fixed {
+                let ring = Path::circle(Point::new(ox, oy), 7.5);
+                frame.stroke(
+                    &ring,
+                    Stroke::default().with_color(theme::ACCENT).with_width(2.0),
+                );
+                return;
+            }
+            let dir = lk.axis_unit().unwrap_or_else(|| {
+                let d = v0.dist(adj);
+                if d > 1e-6 {
+                    let au = Vec2::new((v0.x - adj.x) / d, (v0.y - adj.y) / d);
+                    if (au.x * n_hat.x + au.y * n_hat.y).abs() > 0.08 {
+                        return au;
+                    }
+                }
+                n_hat
+            });
+            let ux = dir.x as f32;
+            let uy = dir.y as f32;
+            let dash = [7.0_f32, 4.0_f32];
+            frame.stroke(
+                &Path::line(
+                    Point::new(ox - ux * span, oy - uy * span),
+                    Point::new(ox + ux * span, oy + uy * span),
+                ),
+                Stroke {
+                    width: 1.6,
+                    style: canvas::Style::Solid(theme::SNAP_TEAL),
+                    line_dash: LineDash {
+                        segments: &dash,
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                },
+            );
+            let anchor = Path::circle(Point::new(ox, oy), 4.0);
+            frame.fill(&anchor, Color::WHITE);
+            frame.stroke(
+                &anchor,
+                Stroke::default().with_color(theme::SNAP_TEAL).with_width(1.7),
+            );
+        };
+        draw_endpoint_rail(frame, ei, a0, prev);
+        draw_endpoint_rail(frame, ej, b0, next);
+        return;
+    }
+
+    let HandleId::Vertex(vi) = handle else {
+        return;
+    };
+    if *vi >= n {
         return;
     }
     let orig_pt = orig_pts[*vi];
     let (ox, oy) = vp.w2s(orig_pt);
-    let span = bounds_size.width.hypot(bounds_size.height).max(800.0);
 
     // 1. Subtle green dashed iso-area rail when area is locked and all OTHER vertices are Fixed.
     let all_others_fixed = (0..n)
@@ -2567,19 +3345,50 @@ fn draw_measurement_chip(
         Some((warn.clone(), ChipTone::Danger))
     } else if editor.poly_drag_rejected {
         Some(("Lines cannot overlap".to_string(), ChipTone::Danger))
+    } else if let Some(preview) = &editor.media_place_preview {
+        Some((
+            format!(
+                "Click to place media ({} × {}) · Esc cancel",
+                format_length_compact(preview.w_m, settings.unit),
+                format_length_compact(preview.h_m, settings.unit),
+            ),
+            ChipTone::Neutral,
+        ))
+    } else if let Some(scale_draft) = &editor.media_scale_draft {
+        match (scale_draft.p1, scale_draft.p2) {
+            (None, _) => Some((
+                "Scale Media: Click 1st reference point on media (Esc cancel)".to_string(),
+                ChipTone::Neutral,
+            )),
+            (Some(p1), None) => Some((
+                format!(
+                    "Scale Media: Click 2nd point · L {} (Esc cancel)",
+                    format_length_compact(p1.dist(scale_draft.preview_pt), settings.unit),
+                ),
+                ChipTone::LockedExact,
+            )),
+            (Some(_), Some(_)) => Some((
+                "Scale Media: Enter real-world distance".to_string(),
+                ChipTone::LockedExact,
+            )),
+        }
     } else if editor.paste_preview.is_some()
         && let Some(clip) = &editor.clipboard
     {
-        let n = clip.count();
-        let noun = match (clip.is_rooms(), n == 1) {
-            (true, true) => "room",
-            (true, false) => "rooms",
-            (false, true) => "annotation",
-            (false, false) => "annotations",
+        let (rc, ac) = clip.counts();
+        let desc = match (rc, ac) {
+            (r, a) if r > 0 && a > 0 => format!(
+                "{r} {} & {a} {}",
+                if r == 1 { "room" } else { "rooms" },
+                if a == 1 { "annotation" } else { "annotations" }
+            ),
+            (r, 0) => format!("{r} {}", if r == 1 { "room" } else { "rooms" }),
+            (0, a) => format!("{a} {}", if a == 1 { "annotation" } else { "annotations" }),
+            _ => "items".to_string(),
         };
         let prefix = if clip.is_rooms() { alt_prefix } else { "" };
         Some((
-            format!("{prefix}Click to paste {n} {noun} (Esc cancel)"),
+            format!("{prefix}Click to paste {desc} (Esc cancel)"),
             ChipTone::Neutral,
         ))
     } else if editor.tool == Tool::Rotate {
@@ -2682,6 +3491,60 @@ fn draw_measurement_chip(
         } else {
             None
         }
+    } else if let Some(ov) = &editor.free_draw_snap_override {
+        match ov {
+            FreeDrawSnapOverride::MidBetweenTwoPoints { first_pt: None, .. } => Some((
+                "Mid Between 2 Points: Click 1st point (Esc cancel)".to_string(),
+                ChipTone::LockedExact,
+            )),
+            FreeDrawSnapOverride::MidBetweenTwoPoints {
+                first_pt: Some(_), ..
+            } => Some((
+                "Mid Between 2 Points: Click 2nd point (Esc cancel)".to_string(),
+                ChipTone::LockedExact,
+            )),
+            FreeDrawSnapOverride::Only(k) => {
+                if let Some(draft) = &editor.free_draw_draft
+                    && let (Some(&last), Some(prev)) = (draft.pts.last(), draft.preview_pt)
+                {
+                    let seg = last.dist(prev);
+                    Some((
+                        format!(
+                            "Snap Override ({}) · L {} (Esc cancel)",
+                            k.label(),
+                            format_length_compact(seg, settings.unit),
+                        ),
+                        ChipTone::LockedExact,
+                    ))
+                } else if let Some(DragGesture::Resize { fp_id, .. }) = &editor.gesture
+                    && let Some(fp) = editor.project.footprint(fp_id)
+                {
+                    let dims = fp.geometry.dims_readout_compact(settings.unit);
+                    let area = format_area_compact(fp.geometry.area(), settings.unit);
+                    let summary = if dims.is_empty() {
+                        area
+                    } else {
+                        format!("{dims} · {area}")
+                    };
+                    Some((
+                        format!(
+                            "Snap Override ({}) · {summary} · Click to place (Esc cancel)",
+                            k.label()
+                        ),
+                        ChipTone::LockedExact,
+                    ))
+                } else {
+                    Some((
+                        format!("Snap Override: {} (this step · Esc cancel)", k.label()),
+                        ChipTone::LockedExact,
+                    ))
+                }
+            }
+            FreeDrawSnapOverride::None => Some((
+                "Snap Override: Off (this step · Esc cancel)".to_string(),
+                ChipTone::Drift,
+            )),
+        }
     } else if let Some(draft) = &editor.free_draw_draft {
         if draft.invalid_segment {
             Some(("Lines cannot overlap".to_string(), ChipTone::Danger))
@@ -2722,26 +3585,65 @@ fn draw_measurement_chip(
             DragGesture::Move {
                 anchor_fp_id,
                 orig_geoms,
+                orig_annots,
                 moved,
+                duplicated_yet,
                 ..
             } if *moved => {
                 let fp = editor.project.footprint(anchor_fp_id);
                 let bb = fp.map(|f| f.geometry.bbox());
-                bb.map(|b| {
-                    let count_str = if orig_geoms.len() > 1 {
-                        format!(" · {} rooms", orig_geoms.len())
-                    } else {
-                        String::new()
-                    };
-                    (
+                let dup_prefix = if *duplicated_yet { "Duplicate · " } else { "" };
+                let r_cnt = orig_geoms.len();
+                let a_cnt = orig_annots.len();
+                let count_str = if r_cnt > 0 && a_cnt > 0 {
+                    format!(
+                        " · {r_cnt} {} & {a_cnt} {}",
+                        if r_cnt == 1 { "room" } else { "rooms" },
+                        if a_cnt == 1 { "annotation" } else { "annotations" }
+                    )
+                } else if r_cnt > 1 {
+                    format!(" · {r_cnt} rooms")
+                } else {
+                    String::new()
+                };
+                if let Some(b) = bb {
+                    Some((
                         format!(
-                            "{alt_prefix}X {}  Y {}{count_str}",
+                            "{dup_prefix}{alt_prefix}X {}  Y {}{count_str}",
                             format_length_compact(b.x, settings.unit),
                             format_length_compact(b.y, settings.unit)
                         ),
-                        ChipTone::Neutral,
-                    )
-                })
+                        if *duplicated_yet {
+                            ChipTone::LockedExact
+                        } else {
+                            ChipTone::Neutral
+                        },
+                    ))
+                } else if a_cnt > 0 {
+                    Some((
+                        format!(
+                            "{dup_prefix}{a_cnt} {}",
+                            if a_cnt == 1 { "annotation" } else { "annotations" }
+                        ),
+                        if *duplicated_yet {
+                            ChipTone::LockedExact
+                        } else {
+                            ChipTone::Neutral
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+            DragGesture::AnnotMove {
+                moved,
+                duplicated_yet,
+                origs,
+                ..
+            } if *moved && *duplicated_yet => {
+                let n = origs.len();
+                let noun = if n == 1 { "annotation" } else { "annotations" };
+                Some((format!("Duplicate · {n} {noun}"), ChipTone::LockedExact))
             }
             DragGesture::Rotate {
                 moved,
@@ -2771,15 +3673,21 @@ fn draw_measurement_chip(
             DragGesture::GlueWallDrag {
                 primary_wall,
                 moved,
+                click_move,
                 ..
-            } if *moved => {
+            } if *moved || *click_move => {
                 let comp = editor.glued_wall_plane_component(primary_wall);
                 let names: Vec<&str> = comp
                     .iter()
                     .filter_map(|w| editor.project.footprint(&w.fp_id).map(|f| f.label.as_str()))
                     .collect();
+                let click_suffix = if *click_move {
+                    " · Click to place (Esc cancel)"
+                } else {
+                    ""
+                };
                 Some((
-                    format!("{alt_prefix}Glued wall · {}", names.join(" ↔ ")),
+                    format!("{alt_prefix}Glued wall · {}{click_suffix}", names.join(" ↔ ")),
                     ChipTone::Neutral,
                 ))
             }
@@ -2787,8 +3695,9 @@ fn draw_measurement_chip(
                 fp_id,
                 handle,
                 moved,
+                click_move,
                 ..
-            } if *moved => {
+            } if *moved || *click_move => {
                 editor.project.footprint(fp_id).map(|fp| {
                     let dims = fp.geometry.dims_readout_compact(settings.unit);
                     let area = format_area_compact(fp.geometry.area(), settings.unit);
@@ -2797,20 +3706,45 @@ fn draw_measurement_chip(
                     } else {
                         format!("{dims} · {area}")
                     };
-                    let shift_prefix = if editor.shift_held
-                        && let HandleId::Vertex(vi) = *handle
-                        && matches!(
-                            fp.geometry,
-                            ShapeGeometry::Tri { .. } | ShapeGeometry::Poly { .. }
-                        ) {
-                        let lk = fp.vertex_lock(vi);
-                        if lk.is_locked() {
-                            format!("SHIFT ({}) · ", lk.label())
-                        } else {
-                            String::new()
-                        }
+                    let click_suffix = if *click_move {
+                        " · Click to place (Esc cancel)"
                     } else {
-                        String::new()
+                        ""
+                    };
+                    let shift_prefix = match *handle {
+                        HandleId::Vertex(vi)
+                            if editor.shift_held
+                                && matches!(
+                                    fp.geometry,
+                                    ShapeGeometry::Tri { .. } | ShapeGeometry::Poly { .. }
+                                ) =>
+                        {
+                            let lk = fp.vertex_lock(vi);
+                            if lk.is_locked() {
+                                format!("SHIFT ({}) · ", lk.label())
+                            } else {
+                                String::new()
+                            }
+                        }
+                        HandleId::PolyMid(ei) => {
+                            let seg_len = fp
+                                .geometry
+                                .wall_edge(ei)
+                                .map(|(a, b)| format_length_compact(a.dist(b), settings.unit))
+                                .unwrap_or_default();
+                            if editor.shift_held {
+                                if seg_len.is_empty() {
+                                    "SHIFT (Conform to locks) · ".to_string()
+                                } else {
+                                    format!("SHIFT (Conform) · L {seg_len} · ")
+                                }
+                            } else if seg_len.is_empty() {
+                                "Side length kept · ".to_string()
+                            } else {
+                                format!("L {seg_len} (kept) · ")
+                            }
+                        }
+                        _ => String::new(),
                     };
                     if fp.area_lock {
                         let drifted = editor.live_drift.is_some()
@@ -2819,17 +3753,20 @@ fn draw_measurement_chip(
                                 .is_some_and(|t| (fp.geometry.area() - t).abs() > AREA_EPS);
                         if drifted {
                             (
-                                format!("{alt_prefix}{shift_prefix}{summary} (not exact)"),
+                                format!("{alt_prefix}{shift_prefix}{summary} (not exact){click_suffix}"),
                                 ChipTone::Drift,
                             )
                         } else {
                             (
-                                format!("{alt_prefix}{shift_prefix}{summary} (locked)"),
+                                format!("{alt_prefix}{shift_prefix}{summary} (locked){click_suffix}"),
                                 ChipTone::LockedExact,
                             )
                         }
                     } else {
-                        (format!("{alt_prefix}{shift_prefix}{summary}"), ChipTone::Neutral)
+                        (
+                            format!("{alt_prefix}{shift_prefix}{summary}{click_suffix}"),
+                            ChipTone::Neutral,
+                        )
                     }
                 })
             }
@@ -2837,13 +3774,13 @@ fn draw_measurement_chip(
                 let detail = match current {
                     ShapeGeometry::Circle { r, .. } => {
                         format!(
-                            "{alt_prefix}R {} · {}",
+                            "{alt_prefix}Click radius · R {} · {} (Esc cancel)",
                             format_length_compact(*r, settings.unit),
                             format_area_compact(current.area(), settings.unit)
                         )
                     }
                     _ => format!(
-                        "{alt_prefix}{} · {}",
+                        "{alt_prefix}Click 2nd corner · {} · {} (Esc cancel)",
                         current.dims_readout_compact(settings.unit),
                         format_area_compact(current.area(), settings.unit)
                     ),
@@ -2944,11 +3881,12 @@ fn draw_measurement_chip(
     let x = (cx + 16.0).min((bounds_size.width - w - 8.0).max(4.0));
     let y = (cy - 30.0).max(8.0);
 
+    let p = theme::palette();
     let (bg, border, fg) = match tone {
-        ChipTone::Neutral => (theme::BG_CHROME, theme::BORDER_HAIRLINE, theme::TEXT_PRIMARY),
-        ChipTone::LockedExact => (theme::LOCK_GREEN, theme::LOCK_GREEN_LIGHT, Color::WHITE),
-        ChipTone::Drift => (theme::DRIFT_AMBER, theme::DRIFT_AMBER_LIGHT, Color::WHITE),
-        ChipTone::Danger => (theme::DANGER_RED, theme::DANGER_RED_LIGHT, Color::WHITE),
+        ChipTone::Neutral => (p.bg_chrome, p.border_hairline, p.text_primary),
+        ChipTone::LockedExact => (theme::LOCK_GREEN, p.lock_green_text, Color::WHITE),
+        ChipTone::Drift => (theme::DRIFT_AMBER, p.drift_amber_text, Color::WHITE),
+        ChipTone::Danger => (theme::DANGER_RED, p.danger_text, Color::WHITE),
     };
 
     let rect = Path::rectangle(Point::new(x, y), Size::new(w, h));

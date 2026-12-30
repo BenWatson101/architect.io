@@ -2051,8 +2051,8 @@ mod tests {
     }
 
     #[test]
-    fn autocad_directional_box_selection_left_to_right_window_vs_right_to_left_crossing() {
-        let mut proj = Project::new_empty("AutoCadMarqueeTest");
+    fn directional_box_selection_left_to_right_window_vs_right_to_left_crossing() {
+        let mut proj = Project::new_empty("DirectionalMarqueeTest");
         let r1 = Footprint::new(
             "Room A",
             ShapeGeometry::Rect {
@@ -3416,17 +3416,34 @@ mod tests {
         assert_eq!(ed.project.footprint(&id_tri).unwrap().geometry, orig_tri);
         ed.pointer_up();
 
-        // Now area-lock Triangle and drag vertex 0 along the rail -> MUST block with locked-area warning!
+        // Now area-lock Triangle: with its unglued apex v2 Unlocked, dragging v0 along the glued
+        // rail smoothly compensates v2 while keeping edge 0 strictly glued & area exact!
         ed.toggle_area_lock(&id_tri, true);
+        let tri_area = orig_tri.area();
         let (tx_along, ty_along) = ed.viewport().w2s(Vec2::new(hv0.pos.x - 1.5, hv0.pos.y - 0.8));
         ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
         ed.pointer_move(f64::from(tx_along), f64::from(ty_along), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        ed.pointer_up();
+        assert!((ed.project.footprint(&id_tri).unwrap().geometry.area() - tri_area).abs() < AREA_EPS);
+        {
+            let ea = ed.project.footprint(&id_tri).unwrap().geometry.wall_edge(0).unwrap();
+            let eb = ed.project.footprint(&id_base).unwrap().geometry.wall_edge(0).unwrap();
+            let (cross, dist) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+            assert!(cross < 1e-6 && dist < 1e-6, "Tri base must stay glued during area compensation");
+        }
+        ed.undo();
+        assert_eq!(ed.project.footprint(&id_tri).unwrap().geometry, orig_tri);
+
+        // Now lock v1 AND apex v2 Fixed so NO free compensator exists -> dragging v0 along the
+        // glued rail MUST block with a clear warning and leave the triangle untouched!
+        ed.set_vertex_lock(&id_tri, 1, crate::model::VertexLock::Fixed);
+        ed.set_vertex_lock(&id_tri, 2, crate::model::VertexLock::Fixed);
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_move(f64::from(tx_along), f64::from(ty_along), &settings);
         assert!(
-            ed.glue_drag_warning
-                .as_deref()
-                .is_some_and(|w| w.contains("Locked area") && w.contains("Tri Wing")),
-            "Expected locked-area conflict on glued triangle vertex, got {:?}",
-            ed.glue_drag_warning
+            ed.glue_drag_warning.is_some(),
+            "Expected locked-area conflict on over-constrained glued triangle vertex"
         );
         assert_eq!(ed.project.footprint(&id_tri).unwrap().geometry, orig_tri);
         ed.pointer_up();
@@ -4376,7 +4393,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_paste_rooms_and_annotations_revit_outline_and_snapping() {
+    fn copy_paste_rooms_and_annotations_ghost_outline_and_snapping() {
         use crate::editor::ClipboardContent;
         use crate::model::{Annotation, AnnotationKind, ArrowEnd, LeaderTextAttachment, WallRef};
 
@@ -4739,7 +4756,7 @@ mod tests {
     }
 
     #[test]
-    fn multiline_text_leader_spacing_revit_attachment_and_legacy_compat() {
+    fn multiline_text_leader_spacing_vertical_attachment_and_legacy_compat() {
         use crate::export::{render_pdf, render_svg, ExportOptions};
         use crate::geometry::{compute_leader_elbow_box, multiline_text_metrics, text_lines};
         use crate::model::{
@@ -4772,7 +4789,7 @@ mod tests {
             panic!("Expected Text annotation");
         }
 
-        // Update leader spacing & Revit vertical attachment
+        // Update leader spacing & vertical attachment
         ed.set_selected_annotations_text_leader_gap(24.0);
         ed.set_selected_annotations_text_leader_attach(LeaderTextAttachment::Top);
         if let AnnotationKind::Text {
@@ -4863,7 +4880,7 @@ mod tests {
         );
         assert!(
             start_top_6.1 < start_mid.1 && start_mid.1 < start_bot.1,
-            "Revit attachment must align Top ({}) < Middle ({}) < Bottom ({})",
+            "Vertical attachment must align Top ({}) < Middle ({}) < Bottom ({})",
             start_top_6.1,
             start_mid.1,
             start_bot.1
@@ -7164,12 +7181,12 @@ mod tests {
     }
 
     #[test]
-    fn revit_three_click_rotate_tool_pivot_ray_live_angle_45_snap_glued_cluster_and_esc() {
+    fn three_click_rotate_tool_pivot_ray_live_angle_45_snap_glued_cluster_and_esc() {
         use crate::editor::RotateToolStage;
         use crate::geometry::walls_collinearity_error;
         use crate::model::WallRef;
 
-        let mut proj = Project::new_empty("RevitRotateToolTest");
+        let mut proj = Project::new_empty("ThreeClickRotateToolTest");
         let r1 = Footprint::new(
             "Room A",
             ShapeGeometry::Rect {
@@ -7314,11 +7331,11 @@ mod tests {
     }
 
     #[test]
-    fn autocad_osnap_options_and_perpendicular_parallel_edge_highlighting() {
+    fn osnap_options_and_perpendicular_parallel_edge_highlighting() {
         use crate::model::{SnapOptionKind, SnapOptions};
         use crate::snap::SnapKind;
 
-        let mut proj = Project::new_empty("AutoCadOsnapTest");
+        let mut proj = Project::new_empty("OsnapOptionsTest");
         // 35°-rotated guide rectangle in clear open space
         let rot35 = 35.0_f64.to_radians();
         let guide = Footprint::new(
@@ -7532,7 +7549,7 @@ mod tests {
         use crate::model::edge_case_showcase_projects;
 
         let projects = edge_case_showcase_projects();
-        assert_eq!(projects.len(), 3);
+        assert_eq!(projects.len(), 4);
         let settings = AppSettings::default();
         let opts = ExportOptions::default();
 
@@ -8063,7 +8080,7 @@ mod tests {
         ed.alt_held = false;
         ed.cancel_gesture();
 
-        // --- PART B: Revit 3-Click Rotate Tool (`Tool::Rotate`) ---
+        // --- PART B: 3-Click Rotate Tool (`Tool::Rotate`) ---
         ed.select_presence(&pr_studio_id, false);
         ed.set_tool(Tool::Rotate);
         // Click 1: pivot = Studio top-left (0, 6)
@@ -8279,6 +8296,2080 @@ mod tests {
             serde_json::from_str(r#"{"snap":true,"snap_options":{"vertex":true,"midpoint":false}}"#).unwrap();
         assert!(legacy.snap_options.intersection, "Legacy settings should default intersection=true");
         assert!(!legacy.snap_options.midpoint);
+    }
+
+    #[test]
+    fn neighbor_mutations_refresh_stationary_poly_and_tri_auto_locks_preserving_manual() {
+        use crate::model::VertexLock;
+
+        let mut proj = Project::new_empty("NeighborAutoLockRefresh");
+        // Stationary Free-Draw room at x=4..8, y=2..6
+        let poly = Footprint::new(
+            "Stationary Poly",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(4.0, 2.0),
+                    Vec2::new(8.0, 2.0),
+                    Vec2::new(8.0, 6.0),
+                    Vec2::new(4.0, 6.0),
+                ],
+            },
+        );
+        // Neighbor starting AWAY from Poly at x=12..15, y=2..6
+        let neighbor = Footprint::new(
+            "Neighbor Rect",
+            ShapeGeometry::Rect {
+                x: 12.0,
+                y: 2.0,
+                w: 3.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let poly_id = poly.id.clone();
+        let nb_id = neighbor.id.clone();
+        let pr_nb = Presence::new(&nb_id, PresenceRole::Occupied);
+        let pr_nb_id = pr_nb.id.clone();
+        proj.floors[0].rooms.extend([
+            Presence::new(&poly_id, PresenceRole::Occupied),
+            pr_nb,
+        ]);
+        proj.footprints.extend([poly, neighbor]);
+
+        let mut ed = EditorState::open(proj);
+        // Manually lock vertex 0 (4,2) to AxisX — MUST NEVER be overwritten by neighbor changes!
+        ed.set_vertex_lock(&poly_id, 0, VertexLock::AxisX);
+        assert_eq!(ed.project.footprint(&poly_id).unwrap().vertex_lock(0), VertexLock::AxisX);
+        assert_eq!(ed.project.footprint(&poly_id).unwrap().vertex_lock(1), VertexLock::Unlocked);
+        assert_eq!(ed.project.footprint(&poly_id).unwrap().vertex_lock(2), VertexLock::Unlocked);
+
+        // 1. Move neighbor flush against Poly's East edge (x=8, y=1..7 — touches interior of East wall,
+        //    so Poly corners (8,2) and (8,6) lie strictly on Neighbor's West vertical wall -> auto AxisY!)
+        ed.select_presence(&pr_nb_id, false);
+        ed.apply_geometry_numeric(&nb_id, crate::editor::GeometryNumericEdit::RectX(8.0))
+            .unwrap();
+        ed.apply_geometry_numeric(&nb_id, crate::editor::GeometryNumericEdit::RectY(1.0))
+            .unwrap();
+        ed.apply_geometry_numeric(&nb_id, crate::editor::GeometryNumericEdit::RectH(6.0))
+            .unwrap();
+
+        let fp_after_attach = ed.project.footprint(&poly_id).unwrap();
+        assert_eq!(fp_after_attach.vertex_lock(0), VertexLock::AxisX, "Manual lock must stay untouched");
+        assert!(fp_after_attach.is_vertex_lock_manual(0));
+        assert_eq!(
+            fp_after_attach.vertex_lock(1),
+            VertexLock::AxisY,
+            "Stationary Poly vertex 1 touching neighbor vertical wall must auto-lock AxisY"
+        );
+        assert_eq!(
+            fp_after_attach.vertex_lock(2),
+            VertexLock::AxisY,
+            "Stationary Poly vertex 2 touching neighbor vertical wall must auto-lock AxisY"
+        );
+        assert!(!fp_after_attach.is_vertex_lock_manual(1));
+
+        // 2. Delete the neighbor -> stationary Poly's auto locks MUST revert to Unlocked while manual lock stays!
+        ed.select_presence(&pr_nb_id, false);
+        ed.delete_selected();
+        let fp_after_del = ed.project.footprint(&poly_id).unwrap();
+        assert_eq!(fp_after_del.vertex_lock(0), VertexLock::AxisX, "Manual lock survives neighbor deletion");
+        assert_eq!(fp_after_del.vertex_lock(1), VertexLock::Unlocked, "Auto lock clears when neighbor deleted");
+        assert_eq!(fp_after_del.vertex_lock(2), VertexLock::Unlocked, "Auto lock clears when neighbor deleted");
+
+        // 3. Edge Case 11/12/13: Deterministic, layer-order-independent multi-neighbor inference
+        let mut p_det = Project::new_empty("DeterministicLockInference");
+        let tri = Footprint::new(
+            "Center Tri",
+            ShapeGeometry::Tri {
+                v: [Vec2::new(5.0, 5.0), Vec2::new(9.0, 5.0), Vec2::new(5.0, 9.0)],
+            },
+        );
+        let wall_h = Footprint::new(
+            "WallH",
+            ShapeGeometry::Rect { x: 2.0, y: 2.0, w: 6.0, h: 3.0, rotation: 0.0 },
+        );
+        let wall_v = Footprint::new(
+            "WallV",
+            ShapeGeometry::Rect { x: 2.0, y: 2.0, w: 3.0, h: 6.0, rotation: 0.0 },
+        );
+        let tri_id = tri.id.clone();
+        let pr_t = Presence::new(&tri_id, PresenceRole::Occupied);
+        let pr_h = Presence::new(&wall_h.id, PresenceRole::Occupied);
+        let pr_v = Presence::new(&wall_v.id, PresenceRole::Occupied);
+        p_det.floors[0].rooms.extend([pr_t.clone(), pr_h.clone(), pr_v.clone()]);
+        p_det.footprints.extend([tri, wall_h, wall_v]);
+
+        let mut ed_a = EditorState::open(p_det.clone());
+        ed_a.refresh_active_floor_auto_vertex_locks();
+        let locks_a = ed_a.project.footprint(&tri_id).unwrap().vertex_locks.clone();
+
+        // Reverse floor room order -> inferred locks MUST be 100% identical!
+        p_det.floors[0].rooms.reverse();
+        let mut ed_b = EditorState::open(p_det);
+        ed_b.refresh_active_floor_auto_vertex_locks();
+        let locks_b = ed_b.project.footprint(&tri_id).unwrap().vertex_locks.clone();
+        assert_eq!(locks_a, locks_b, "Auto vertex lock inference must be layer-order independent");
+        // Vertex 0 at (5,5) lies on BOTH WallH bottom (horizontal) and WallV right (vertical) -> Fixed!
+        assert_eq!(locks_a[0], VertexLock::Fixed);
+    }
+
+    #[test]
+    fn free_draw_shift_right_click_snap_overrides_and_mid_between_two_points() {
+        use crate::editor::FreeDrawSnapOverride;
+        use crate::model::{SnapOptionKind, SnapOptions};
+
+        let mut proj = Project::new_empty("FreeDrawOverridesM2P");
+        let room_a = Footprint::new(
+            "Room A",
+            ShapeGeometry::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0, rotation: 0.0 },
+        );
+        let room_b = Footprint::new(
+            "Room B",
+            ShapeGeometry::Rect { x: 10.0, y: 0.0, w: 4.0, h: 4.0, rotation: 0.0 },
+        );
+        proj.floors[0].rooms.extend([
+            Presence::new(&room_a.id, PresenceRole::Occupied),
+            Presence::new(&room_b.id, PresenceRole::Occupied),
+        ]);
+        proj.footprints.extend([room_a, room_b]);
+
+        let settings = AppSettings {
+            snap: true,
+            grid: false,
+            snap_options: SnapOptions::all(),
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.canvas_size = Some((1200.0, 800.0));
+        ed.viewport_mut().pan_x = 80.0;
+        ed.viewport_mut().pan_y = 80.0;
+        ed.viewport_mut().zoom = 40.0;
+        ed.set_tool(Tool::FreeDraw);
+
+        // 1. Place vertex 0 using `MidBetweenTwoPoints` between Room A NE (4,0) and Room B NW (10,0)
+        //    -> MUST land at exact midpoint (7.0, 0.0) and auto-clear override!
+        ed.set_free_draw_snap_override(Some(FreeDrawSnapOverride::MidBetweenTwoPoints {
+            first_pt: None,
+            preview_pt: Vec2::ZERO,
+        }));
+        let (p1x, p1y) = ed.viewport().w2s(Vec2::new(4.03, 0.02));
+        ed.pointer_move(f64::from(p1x), f64::from(p1y), &settings);
+        ed.pointer_down(f64::from(p1x), f64::from(p1y), false, false, &settings);
+        assert!(ed.free_draw_draft.is_none(), "First M2P click records P1, does not place vertex yet");
+        assert!(matches!(
+            ed.free_draw_snap_override,
+            Some(FreeDrawSnapOverride::MidBetweenTwoPoints { first_pt: Some(_), .. })
+        ));
+
+        let (p2x, p2y) = ed.viewport().w2s(Vec2::new(9.98, 0.03));
+        ed.pointer_move(f64::from(p2x), f64::from(p2y), &settings);
+        ed.pointer_down(f64::from(p2x), f64::from(p2y), false, false, &settings);
+        assert!(ed.free_draw_snap_override.is_none(), "Override must auto-clear after vertex placement");
+        let pts0 = &ed.free_draw_draft.as_ref().unwrap().pts;
+        assert_eq!(pts0.len(), 1);
+        assert!(
+            pts0[0].dist(Vec2::new(7.0, 0.0)) < 1e-6,
+            "M2P vertex must be placed at exact (4+10)/2 = (7,0), got {:?}",
+            pts0[0]
+        );
+
+        // 2. Place vertex 1 using `Only(Midpoint)` near Room B West midpoint (10.0, 2.0) -> exact (10,2)
+        ed.set_free_draw_snap_override(Some(FreeDrawSnapOverride::Only(SnapOptionKind::Midpoint)));
+        let (mx, my) = ed.viewport().w2s(Vec2::new(10.04, 2.05));
+        ed.pointer_move(f64::from(mx), f64::from(my), &settings);
+        ed.pointer_down(f64::from(mx), f64::from(my), false, false, &settings);
+        assert!(ed.free_draw_snap_override.is_none());
+        let pts1 = &ed.free_draw_draft.as_ref().unwrap().pts;
+        assert!(pts1[1].dist(Vec2::new(10.0, 2.0)) < 1e-6);
+
+        // 3. Place vertex 2 using `None` right near Room A SE (4.05, 4.05) -> MUST NOT snap to (4,4)!
+        ed.set_free_draw_snap_override(Some(FreeDrawSnapOverride::None));
+        let (nx, ny) = ed.viewport().w2s(Vec2::new(4.08, 4.07));
+        ed.pointer_move(f64::from(nx), f64::from(ny), &settings);
+        ed.pointer_down(f64::from(nx), f64::from(ny), false, false, &settings);
+        assert!(ed.free_draw_snap_override.is_none());
+        let pts2 = &ed.free_draw_draft.as_ref().unwrap().pts;
+        assert!(
+            pts2[2].dist(Vec2::new(4.08, 4.07)) < 1e-3 && pts2[2].dist(Vec2::new(4.0, 4.0)) > 0.05,
+            "None override must bypass all snaps for this single vertex"
+        );
+
+        // 4. Activate M2P then clear override (as Esc does) -> sketch vertices MUST remain intact!
+        ed.set_free_draw_snap_override(Some(FreeDrawSnapOverride::MidBetweenTwoPoints {
+            first_pt: None,
+            preview_pt: Vec2::ZERO,
+        }));
+        ed.free_draw_snap_override = None;
+        assert_eq!(ed.free_draw_draft.as_ref().unwrap().pts.len(), 3);
+    }
+
+    #[test]
+    fn poly_and_tri_constrained_vertex_drag_perpendicular_parallel_and_right_angle_snapping() {
+        use crate::model::{SnapOptions, VertexLock};
+        use crate::snap::SnapKind;
+
+        // Reproduces user's exact screenshot: Room 44 right triangle with angled hypotenuse (~41.6°)
+        // and area-locked Room 45 polygon with v0 (top-left) Shift-locked along Custom(42°) and
+        // adjacent v4 sliding along Room 44's hypotenuse (Custom(42°)) while area stays exact!
+        let mut proj = Project::new_empty("ConstrainedPolyPerpSnap");
+        let tri_a = Vec2::new(0.0, 0.0);
+        let tri_b = Vec2::new(0.0, 2.83);
+        let tri_c = Vec2::new(3.19, 2.83);
+        let hyp_dir = Vec2::new(tri_c.x - tri_a.x, tri_c.y - tri_a.y);
+        let hyp_len = hyp_dir.x.hypot(hyp_dir.y);
+        let hyp_u = Vec2::new(hyp_dir.x / hyp_len, hyp_dir.y / hyp_len);
+        let hyp_angle = hyp_u.y.atan2(hyp_u.x);
+        let hyp_normal = Vec2::new(hyp_u.y, -hyp_u.x); // points NE (into Room 45)
+
+        let room44 = Footprint::new(
+            "Room 44",
+            ShapeGeometry::Tri {
+                v: [tri_a, tri_b, tri_c],
+            },
+        );
+        // Point on hypotenuse at t = 0.45 and t = 0.90
+        let v4 = Vec2::new(tri_a.x + hyp_dir.x * 0.45, tri_a.y + hyp_dir.y * 0.45);
+        let v3 = Vec2::new(tri_a.x + hyp_dir.x * 0.90, tri_a.y + hyp_dir.y * 0.90);
+        // Place v0 slightly off perpendicular from v4 along hyp_u so dragging v0 along hyp_u sweeps
+        // right through exact perpendicularity `(v0 - v4) ⊥ hyp_u`!
+        let v0 = Vec2::new(
+            v4.x + hyp_normal.x * 1.15 + hyp_u.x * 0.40,
+            v4.y + hyp_normal.y * 1.15 + hyp_u.y * 0.40,
+        );
+        let v1 = Vec2::new(3.8, 1.3);
+        let v2 = Vec2::new(6.2, 1.3);
+        let v2b = Vec2::new(6.2, 2.83);
+        let mut room45 = Footprint::new(
+            "Room 45",
+            ShapeGeometry::Poly {
+                pts: vec![v0, v1, v2, v2b, v3, v4],
+            },
+        );
+        let target_area = room45.geometry.area();
+        room45.area_lock = true;
+        room45.area_target = Some(target_area);
+        let r45_id = room45.id.clone();
+        let pr45 = Presence::new(&r45_id, PresenceRole::Occupied);
+        let pr45_id = pr45.id.clone();
+        proj.floors[0].rooms.extend([
+            Presence::new(&room44.id, PresenceRole::Occupied),
+            pr45,
+        ]);
+        proj.footprints.extend([room44, room45]);
+
+        let mut opts = SnapOptions::none();
+        opts.perpendicular = true;
+        opts.parallel = true;
+        let settings = AppSettings {
+            snap: true,
+            grid: false,
+            snap_options: opts,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.canvas_size = Some((1200.0, 800.0));
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 140.0;
+        ed.viewport_mut().zoom = 80.0;
+
+        // Lock v1, v2, v2b, v3 Fixed; v0 & v4 AxisCustom(hyp_angle) just like the screenshot!
+        ed.set_vertex_lock(&r45_id, 0, VertexLock::AxisCustom { angle_rad: hyp_angle });
+        ed.set_vertex_lock(&r45_id, 1, VertexLock::Fixed);
+        ed.set_vertex_lock(&r45_id, 2, VertexLock::Fixed);
+        ed.set_vertex_lock(&r45_id, 3, VertexLock::Fixed);
+        ed.set_vertex_lock(&r45_id, 4, VertexLock::Fixed);
+        ed.set_vertex_lock(&r45_id, 5, VertexLock::AxisCustom { angle_rad: hyp_angle });
+
+        ed.select_presence(&pr45_id, false);
+        ed.enter_poly_vertex_edit(&r45_id);
+        ed.shift_held = true;
+
+        let (sx0, sy0) = ed.viewport().w2s(v0);
+        ed.pointer_down(f64::from(sx0), f64::from(sy0), false, false, &settings);
+
+        // Sweep v0 along Custom(hyp_angle) near where edge (v0 - v5_post_solve) is perpendicular to Room 44's hypotenuse!
+        let mut snapped_perp = false;
+        for step in -25..=25 {
+            let s = step as f64 * 0.04;
+            let cursor_w = Vec2::new(v0.x + hyp_u.x * s, v0.y + hyp_u.y * s);
+            let (mx, my) = ed.viewport().w2s(cursor_w);
+            ed.pointer_move(f64::from(mx), f64::from(my), &settings);
+            if let Some(hit) = ed.active_snaps.first()
+                && hit.kind == SnapKind::Perpendicular
+                && let Some((ea, eb)) = hit.highlight_edge
+            {
+                let is_hyp = (ea.dist(tri_a) < 1e-4 && eb.dist(tri_c) < 1e-4)
+                    || (ea.dist(tri_c) < 1e-4 && eb.dist(tri_a) < 1e-4);
+                if !is_hyp {
+                    continue;
+                }
+                let fp = ed.project.footprint(&r45_id).unwrap();
+                assert!(
+                    (fp.geometry.area() - target_area).abs() < AREA_EPS,
+                    "Locked area must stay exact on perpendicular snap"
+                );
+                if let ShapeGeometry::Poly { pts } = &fp.geometry {
+                    let seg = Vec2::new(pts[0].x - pts[5].x, pts[0].y - pts[5].y);
+                    let slen = seg.x.hypot(seg.y);
+                    let cos_ang = (seg.x * hyp_u.x + seg.y * hyp_u.y).abs() / slen.max(1e-9);
+                    assert!(
+                        cos_ang < 1e-3,
+                        "Edge v0-v5 must be strictly perpendicular to Room 44 hypotenuse (|cos|={cos_ang})"
+                    );
+                    snapped_perp = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            snapped_perp,
+            "Dragging Shift-constrained Poly vertex next to angled Triangle must snap Perpendicular to hypotenuse"
+        );
+        ed.pointer_up();
+        ed.shift_held = false;
+    }
+
+    #[test]
+    fn imported_media_annotation_lifecycle_edge_selection_scale_opacity_order_and_export() {
+        use crate::editor::MediaOrderAction;
+        use crate::export::{render_pdf, render_png, render_svg, ExportOptions};
+        use crate::model::{Annotation, AnnotationKind};
+        use base64::Engine;
+
+        // Build a valid tiny 4x4 RGBA PNG in memory
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let px = [220u8, 80, 60, 255].repeat(16);
+            w.write_image_data(&px).unwrap();
+        }
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+
+        let mut proj = Project::new_empty("MediaAnnotationE2E");
+        let room = Footprint::new(
+            "Room 1",
+            ShapeGeometry::Rect { x: 2.0, y: 2.0, w: 4.0, h: 3.0, rotation: 0.0 },
+        );
+        let r_id = room.id.clone();
+        proj.floors[0].rooms.push(Presence::new(&r_id, PresenceRole::Occupied));
+        proj.footprints.push(room);
+
+        let settings = AppSettings {
+            show_annotations: true,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.canvas_size = Some((1000.0, 800.0));
+        ed.viewport_mut().pan_x = 100.0;
+        ed.viewport_mut().pan_y = 100.0;
+        ed.viewport_mut().zoom = 50.0;
+
+        // 1. Viewport-scaled outline placement preview -> Left-click commits Media annotation!
+        ed.begin_media_placement("site-plan.pdf (p. 2)".into(), png_b64.clone(), 400, 200);
+        assert!(ed.media_place_preview.is_some());
+        let (pw, ph) = {
+            let p = ed.media_place_preview.as_ref().unwrap();
+            (p.w_m, p.h_m)
+        };
+        assert!((pw / ph - 2.0).abs() < 1e-6, "Media outline must preserve 400:200 aspect ratio");
+        let (cx, cy) = ed.viewport().w2s(Vec2::new(5.0, 4.0));
+        ed.pointer_move(f64::from(cx), f64::from(cy), &settings);
+        let toast = ed.pointer_down(f64::from(cx), f64::from(cy), false, false, &settings);
+        assert!(toast.is_some());
+        assert!(ed.media_place_preview.is_none());
+        let media_id = ed.anchor_annotation_id().expect("Placed media should be selected").to_string();
+
+        // Extract placed rect
+        let (mx, my, mw, mh) = match &ed.selected_annotation().unwrap().kind {
+            AnnotationKind::Media { x, y, w, h, .. } => (*x, *y, *w, *h),
+            _ => panic!("Expected Media annotation"),
+        };
+
+        // 2. Edge-ONLY selection: clicking center MUST NOT select media; clicking border DOES!
+        assert!(
+            ed.hit_test_annotation(Vec2::new(mx + mw * 0.5, my + mh * 0.5), true).is_none(),
+            "Media interior must NOT be selectable"
+        );
+        assert_eq!(
+            ed.hit_test_annotation(Vec2::new(mx, my + mh * 0.5), true).as_deref(),
+            Some(media_id.as_str()),
+            "Media outer edge MUST be selectable"
+        );
+
+        // 3. 2-Point real-world Scale calibration (pick two points 1.0m apart -> set to 2.5m => 2.5x scale!)
+        ed.begin_media_scale(&media_id);
+        let p1 = Vec2::new(mx + 1.0, my + 1.0);
+        let p2 = Vec2::new(mx + 2.0, my + 1.0);
+        let (s1x, s1y) = ed.viewport().w2s(p1);
+        let (s2x, s2y) = ed.viewport().w2s(p2);
+        ed.pointer_down(f64::from(s1x), f64::from(s1y), false, false, &settings);
+        ed.pointer_down(f64::from(s2x), f64::from(s2y), false, false, &settings);
+        assert!(ed.media_scale_draft.as_ref().is_some_and(|d| d.p1.is_some() && d.p2.is_some()));
+        ed.apply_media_scale_distance(2.5).unwrap();
+        assert!(ed.media_scale_draft.is_none());
+        if let AnnotationKind::Media { w, h, .. } = &ed.selected_annotation().unwrap().kind {
+            assert!((*w - mw * 2.5).abs() < 1e-6);
+            assert!((*h - mh * 2.5).abs() < 1e-6);
+        }
+
+        // 4. Transparency & Render Order (stepping across the room layer!)
+        ed.set_media_opacity(&media_id, 0.40);
+        let note = Annotation::new(
+            "#DC2626",
+            2.0,
+            AnnotationKind::Text {
+                pos: Vec2::new(1.0, 1.0),
+                content: "Front Note".into(),
+                font_size: 14.0,
+                bold: false,
+                has_leader: false,
+                leader_tip: None,
+                leader_attach: None,
+                leader_arrow: crate::model::ArrowEnd::None,
+                leader_gap: 6.0,
+                leader_text_attach: crate::model::LeaderTextAttachment::Middle,
+            },
+        );
+        ed.project.floors[0].annotations.push(note);
+
+        // Starts above rooms -> MoveBack steps behind rooms -> MoveFront steps above rooms ->
+        // Top moves to end above Front Note -> Bottom moves behind rooms at index 0!
+        assert!(!ed.selected_annotation().unwrap().is_background_media());
+        ed.reorder_media(&media_id, MediaOrderAction::MoveBack);
+        assert!(ed.selected_annotation().unwrap().is_background_media());
+        ed.reorder_media(&media_id, MediaOrderAction::MoveFront);
+        assert!(!ed.selected_annotation().unwrap().is_background_media());
+        ed.reorder_media(&media_id, MediaOrderAction::Top);
+        assert_eq!(ed.project.floors[0].annotations.last().unwrap().id, media_id);
+        ed.reorder_media(&media_id, MediaOrderAction::Bottom);
+        assert!(ed.selected_annotation().unwrap().is_background_media());
+        assert_eq!(ed.project.floors[0].annotations.first().unwrap().id, media_id);
+
+        // 5. Export round-trip: SVG, PNG, and PDF all render cleanly with embedded Media!
+        let opts = ExportOptions {
+            include_annotations: true,
+            ..ExportOptions::default()
+        };
+        let fl_id = ed.active_floor_id.clone();
+        let svg = render_svg(&ed.project, &fl_id, &settings, &opts).unwrap();
+        assert!(svg.contains("data:image/png;base64,"), "SVG must embed imported media");
+        let png_out = render_png(&ed.project, &fl_id, &settings, &opts).unwrap();
+        assert!(png_out.starts_with(b"\x89PNG"));
+        let pdf_out = render_pdf(&ed.project, &fl_id, &settings, &opts).unwrap();
+        assert!(pdf_out.starts_with(b"%PDF-1.4"));
+        let pdf_str = String::from_utf8_lossy(&pdf_out);
+        assert!(pdf_str.contains("/Subtype /Image"), "PDF must emit Image XObject for imported media");
+    }
+
+    #[test]
+    fn ctrl_drag_duplicates_rooms_and_annotations_while_ctrl_click_preserves_multiselect() {
+        use crate::model::{Annotation, AnnotationKind, WallRef};
+
+        let mut proj = Project::new_empty("CtrlDragDuplicateTest");
+        let r1 = Footprint::new(
+            "Room A",
+            ShapeGeometry::Rect { x: 0.0, y: 0.0, w: 3.0, h: 3.0, rotation: 0.0 },
+        );
+        let r2 = Footprint::new(
+            "Room B",
+            ShapeGeometry::Rect { x: 3.0, y: 0.0, w: 3.0, h: 3.0, rotation: 0.0 },
+        );
+        let id1 = r1.id.clone();
+        let id2 = r2.id.clone();
+        let pr1 = Presence::new(&id1, PresenceRole::Occupied);
+        let pr2 = Presence::new(&id2, PresenceRole::Occupied);
+        let pr1_id = pr1.id.clone();
+        let pr2_id = pr2.id.clone();
+        proj.floors[0].rooms.extend([pr1, pr2]);
+        proj.footprints.extend([r1, r2]);
+        let note = Annotation::new(
+            "#111827",
+            2.0,
+            AnnotationKind::Text {
+                pos: Vec2::new(1.0, 6.0),
+                content: "Stamp".into(),
+                font_size: 14.0,
+                bold: false,
+                has_leader: false,
+                leader_tip: None,
+                leader_attach: None,
+                leader_arrow: crate::model::ArrowEnd::None,
+                leader_gap: 6.0,
+                leader_text_attach: crate::model::LeaderTextAttachment::Middle,
+            },
+        );
+        let note_id = note.id.clone();
+        proj.floors[0].annotations.push(note);
+
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            show_annotations: true,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 80.0;
+        ed.viewport_mut().pan_y = 80.0;
+        ed.viewport_mut().zoom = 40.0;
+        ed.glue_walls(
+            WallRef { fp_id: id1.clone(), edge_index: 1 },
+            WallRef { fp_id: id2.clone(), edge_index: 3 },
+        )
+        .unwrap();
+
+        // 1. Ctrl + Click (no drag) on Room A then Room B -> multi-selects BOTH without duplicating!
+        let (a1x, a1y) = ed.viewport().w2s(Vec2::new(1.5, 1.5));
+        ed.pointer_down(f64::from(a1x), f64::from(a1y), false, false, &settings);
+        ed.pointer_up();
+        let (b1x, b1y) = ed.viewport().w2s(Vec2::new(4.5, 1.5));
+        ed.pointer_down(f64::from(b1x), f64::from(b1y), true, false, &settings);
+        ed.pointer_up();
+        assert_eq!(ed.selection.len(), 2, "Ctrl+Click without drag must add Room B to multi-selection");
+        assert_eq!(ed.project.footprints.len(), 2, "Ctrl+Click must NOT duplicate");
+
+        // 2. Ctrl + Drag Room A+B down by +5m -> duplicates BOTH rooms + internal glue, originals stay put!
+        let (dx, dy) = ed.viewport().w2s(Vec2::new(1.5, 6.5));
+        ed.pointer_down(f64::from(a1x), f64::from(a1y), true, false, &settings);
+        ed.pointer_move(f64::from(dx), f64::from(dy), &settings);
+        ed.pointer_up();
+        assert_eq!(ed.project.footprints.len(), 4, "Ctrl+Drag must create 2 fresh duplicates");
+        assert_eq!(ed.project.glues.len(), 2, "Ctrl+Drag must preserve internal wall glue on duplicates");
+        // Originals remain untouched at y = 0.0
+        assert!((ed.project.footprint(&id1).unwrap().geometry.bbox().y - 0.0).abs() < 1e-6);
+        assert!((ed.project.footprint(&id2).unwrap().geometry.bbox().y - 0.0).abs() < 1e-6);
+        // Undo removes both duplicates in 1 atomic step!
+        ed.undo();
+        assert_eq!(ed.project.footprints.len(), 2);
+        assert_eq!(ed.project.glues.len(), 1);
+        assert!(ed.project.footprint(&id1).is_some() && ed.project.footprint(&id2).is_some());
+        let _ = (&pr1_id, &pr2_id);
+
+        // 3. Ctrl + Drag annotation -> clones annotation while leaving original untouched!
+        let (nx0, ny0) = ed.viewport().w2s(Vec2::new(1.0, 6.0));
+        let (nx1, ny1) = ed.viewport().w2s(Vec2::new(5.0, 6.0));
+        ed.pointer_down(f64::from(nx0), f64::from(ny0), true, false, &settings);
+        ed.pointer_move(f64::from(nx1), f64::from(ny1), &settings);
+        ed.pointer_up();
+        assert_eq!(ed.project.floors[0].annotations.len(), 2);
+        let orig_note = ed.project.floors[0].annotations.iter().find(|a| a.id == note_id).unwrap();
+        if let AnnotationKind::Text { pos, .. } = orig_note.kind {
+            assert!(pos.dist(Vec2::new(1.0, 6.0)) < 1e-6, "Original annotation must not move");
+        }
+    }
+
+    #[test]
+    fn edge_cases_1_3_4_5_6_7_9_10_14_16_17_19_20_comprehensive_e2e() {
+        use crate::geometry::{
+            signed_polygon_area, solve_polygon_area_lock, walls_collinearity_error, NoSnap,
+            SnapProvider, MIN_POLY_AREA,
+        };
+        use crate::model::{
+            Annotation, AnnotationKind, ArrowEnd, LeaderAnchorMode, LeaderAttachment,
+            LeaderTextAttachment, SnapOptions, VertexLock, WallGlue, WallRef,
+        };
+        use crate::snap::{SnapContext, SnapKind};
+
+        // --- Edge Case 1: delete_room_everywhere prunes dangling glues ---
+        {
+            let mut p = Project::new_empty("EC1");
+            let a = Footprint::new("A", ShapeGeometry::Rect { x: 0.0, y: 0.0, w: 3.0, h: 3.0, rotation: 0.0 });
+            let b = Footprint::new("B", ShapeGeometry::Rect { x: 3.0, y: 0.0, w: 3.0, h: 3.0, rotation: 0.0 });
+            let (aid, bid) = (a.id.clone(), b.id.clone());
+            p.floors[0].rooms.extend([
+                Presence::new(&aid, PresenceRole::Occupied),
+                Presence::new(&bid, PresenceRole::Occupied),
+            ]);
+            p.footprints.extend([a, b]);
+            let mut ed = EditorState::open(p);
+            ed.glue_walls(WallRef { fp_id: aid.clone(), edge_index: 1 }, WallRef { fp_id: bid, edge_index: 3 }).unwrap();
+            assert_eq!(ed.project.glues.len(), 1);
+            ed.delete_room_everywhere(&aid);
+            assert!(ed.project.glues.is_empty(), "EC1: glues referencing deleted footprint must be pruned");
+        }
+
+        // --- Edge Case 3: committed_project() never leaks live Move or 3-click Rotate previews ---
+        {
+            let mut p = Project::new_empty("EC3");
+            let r = Footprint::new("R", ShapeGeometry::Rect { x: 0.0, y: 0.0, w: 4.0, h: 3.0, rotation: 0.0 });
+            let rid = r.id.clone();
+            let pr = Presence::new(&rid, PresenceRole::Occupied);
+            let prid = pr.id.clone();
+            p.floors[0].rooms.push(pr);
+            p.footprints.push(r);
+            let settings = AppSettings { snap: false, grid: false, ..AppSettings::default() };
+            let mut ed = EditorState::open(p);
+            ed.viewport_mut().zoom = 40.0;
+            ed.select_presence(&prid, false);
+            ed.set_tool(Tool::Rotate);
+            let (p1x, p1y) = ed.viewport().w2s(Vec2::new(0.0, 0.0));
+            let (p2x, p2y) = ed.viewport().w2s(Vec2::new(4.0, 0.0));
+            let (p3x, p3y) = ed.viewport().w2s(Vec2::new(0.0, 4.0));
+            ed.pointer_down(f64::from(p1x), f64::from(p1y), false, false, &settings);
+            ed.pointer_up();
+            ed.pointer_down(f64::from(p2x), f64::from(p2y), false, false, &settings);
+            ed.pointer_up();
+            ed.pointer_move(f64::from(p3x), f64::from(p3y), &settings);
+            assert!(ed.is_mutating_drag(), "EC3: active Rotate preview must count as mutating drag");
+            assert!(
+                ed.committed_project().footprint(&rid).unwrap().geometry.rotation().abs() < 1e-9,
+                "EC3: committed_project() must stay at 0° during live 3-click rotation preview"
+            );
+            assert!(ed.project.footprint(&rid).unwrap().geometry.rotation().abs() > 0.5);
+            ed.cancel_rotate_tool();
+        }
+
+        // --- Edge Case 4: LeaderAttachment remapping on Poly vertex insert/remove + no modulo wrap ---
+        {
+            let mut p = Project::new_empty("EC4");
+            let poly = Footprint::new(
+                "Poly",
+                ShapeGeometry::Poly {
+                    pts: vec![
+                        Vec2::new(0.0, 0.0),
+                        Vec2::new(4.0, 0.0),
+                        Vec2::new(4.0, 4.0),
+                        Vec2::new(0.0, 4.0),
+                    ],
+                },
+            );
+            let pid = poly.id.clone();
+            p.floors[0].rooms.push(Presence::new(&pid, PresenceRole::Occupied));
+            p.footprints.push(poly);
+            let att = LeaderAttachment {
+                fp_id: pid.clone(),
+                mode: LeaderAnchorMode::Vertex { index: 2 }, // (4,4)
+            };
+            p.floors[0].annotations.push(Annotation::new(
+                "#111",
+                2.0,
+                AnnotationKind::Text {
+                    pos: Vec2::new(6.0, 6.0),
+                    content: "Corner".into(),
+                    font_size: 12.0,
+                    bold: false,
+                    has_leader: true,
+                    leader_tip: Some(Vec2::new(4.0, 4.0)),
+                    leader_attach: Some(att),
+                    leader_arrow: ArrowEnd::FilledArrow,
+                    leader_gap: 6.0,
+                    leader_text_attach: LeaderTextAttachment::Middle,
+                },
+            ));
+            let mut ed = EditorState::open(p);
+            // Insert vertex after index 0 -> vertex 2 shifts to index 3!
+            ed.insert_poly_vertex(&pid, 0, Vec2::new(2.0, -0.5)).unwrap();
+            let tip = ed.project.floors[0].annotations[0]
+                .resolved_leader_tip(&ed.project, &ed.active_floor_id)
+                .unwrap();
+            assert!(tip.dist(Vec2::new(4.0, 4.0)) < 1e-6, "EC4: leader must track (4,4) after insert");
+            // Out-of-bounds index MUST resolve to None (never modulo wrap!)
+            let oob = LeaderAttachment {
+                fp_id: pid.clone(),
+                mode: LeaderAnchorMode::Vertex { index: 99 },
+            };
+            assert!(oob.resolve(&ed.project, &ed.active_floor_id).is_none());
+        }
+
+        // --- Edge Case 5: Cross-floor glue rejected & floor switch clears pending_glue_wall ---
+        {
+            let mut p = Project::new_empty("EC5");
+            let r1 = Footprint::new("G1", ShapeGeometry::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0, rotation: 0.0 });
+            let r2 = Footprint::new("U1", ShapeGeometry::Rect { x: 4.0, y: 0.0, w: 4.0, h: 4.0, rotation: 0.0 });
+            let (id1, id2) = (r1.id.clone(), r2.id.clone());
+            p.floors[0].rooms.push(Presence::new(&id1, PresenceRole::Occupied));
+            p.footprints.extend([r1, r2]);
+            let mut ed = EditorState::open(p);
+            ed.add_floor();
+            let f1 = ed.active_floor_id.clone();
+            ed.project.floor_mut(&f1).unwrap().rooms.push(Presence::new(&id2, PresenceRole::Occupied));
+            ed.pending_glue_wall = Some(WallRef { fp_id: id2.clone(), edge_index: 3 });
+            assert!(
+                ed.glue_walls(WallRef { fp_id: id1, edge_index: 1 }, WallRef { fp_id: id2, edge_index: 3 }).is_err(),
+                "EC5: rooms on different floors must not glue"
+            );
+            let f0 = ed.project.floors[0].id.clone();
+            ed.switch_floor(&f0);
+            assert!(ed.pending_glue_wall.is_none(), "EC5: switch_floor must clear pending_glue_wall");
+        }
+
+        // --- Edge Case 6: Stage 3 general quadratic 2-vertex area solver ---
+        {
+            // Non-convex pentagon where two adjacent unlocked vertices share a strong quadratic c_ij term
+            let pts = vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(4.0, 0.0),
+                Vec2::new(4.0, 3.0),
+                Vec2::new(2.0, 1.8),
+                Vec2::new(0.0, 3.0),
+            ];
+            let locks = vec![
+                VertexLock::Fixed,
+                VertexLock::Fixed,
+                VertexLock::AxisX,
+                VertexLock::AxisY,
+                VertexLock::Fixed,
+            ];
+            let res = solve_polygon_area_lock(&pts, &pts, &[false; 5], &locks, 15.5, MIN_POLY_AREA);
+            assert!(
+                res.exact,
+                "EC6: Stage 3 quadratic solver must reach target area 15.5 m², err={:?}",
+                res.failure_reason
+            );
+            let area = signed_polygon_area(&res.pts).abs();
+            assert!((area - 15.5).abs() < AREA_EPS, "EC6: expected 15.5 m², got {area}");
+        }
+
+        // --- Edge Case 7 & 9: Shift lock conflict message & exact iso-area intersection ---
+        {
+            // Triangle with Fixed base (0,0)-(4,0) and top vertex (2,3) locked AxisX (strictly parallel
+            // to chord, so g_i · u == 0!). With drifted target area 8.0 != 6.0, Shift-locked AxisX
+            // cannot reach target area -> emits clear Shift conflict message (NOT false collinearity)!
+            let tri_geom = ShapeGeometry::Tri {
+                v: [Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(2.0, 3.0)],
+            };
+            let locks_x = vec![VertexLock::Fixed, VertexLock::Fixed, VertexLock::AxisX];
+            let mut no_snap = NoSnap;
+            let res_conflict = ShapeGeometry::drag_handle_with_constraints(
+                &tri_geom,
+                HandleId::Vertex(2),
+                Vec2::new(5.0, 3.0),
+                Vec2::new(2.0, 3.0),
+                true,
+                8.0,
+                &mut no_snap,
+                &locks_x,
+                0,
+                true,
+            );
+            let err = res_conflict
+                .reject_reason
+                .expect("EC9: Shift axis parallel to iso-area line with nonzero area deficit must reject clearly");
+            assert!(
+                err.contains("Shift lock axis conflicts"),
+                "EC9: expected clear Shift conflict message, got: {err}"
+            );
+            // Meanwhile, with AxisY (g_i · u != 0) and area = 6.0, dragging pins cleanly at (2, 3) with exact 6.0 m²!
+            let locks_y = vec![VertexLock::Fixed, VertexLock::Fixed, VertexLock::AxisY];
+            let res_ok = ShapeGeometry::drag_handle_with_constraints(
+                &tri_geom,
+                HandleId::Vertex(2),
+                Vec2::new(2.0, 4.5),
+                Vec2::new(2.0, 3.0),
+                true,
+                6.0,
+                &mut no_snap,
+                &locks_y,
+                0,
+                true,
+            );
+            assert!(!res_ok.rejected && (res_ok.geometry.area() - 6.0).abs() < AREA_EPS);
+        }
+
+        // --- Edge Case 10: Far-from-origin UTM coordinates maintain full f64 area precision ---
+        {
+            let ox = 500_000.0;
+            let oy = 4_800_000.0;
+            let pts = vec![
+                Vec2::new(ox, oy),
+                Vec2::new(ox + 5.0, oy),
+                Vec2::new(ox + 5.0, oy + 4.0),
+                Vec2::new(ox, oy + 4.0),
+            ];
+            let a = signed_polygon_area(&pts).abs();
+            assert!((a - 20.0).abs() < 1e-9, "EC10: UTM polygon area lost precision: {a}");
+        }
+
+        // --- Edge Case 14: 1 mm coincidence threshold in snap_along_axis ---
+        {
+            let mut p = Project::new_empty("EC14");
+            let guide = Footprint::new(
+                "Guide",
+                ShapeGeometry::Rect { x: 4.0, y: 0.004, w: 3.0, h: 3.0, rotation: 0.0 },
+            );
+            p.floors[0].rooms.push(Presence::new(&guide.id, PresenceRole::Occupied));
+            p.footprints.push(guide);
+            let fl = p.floors[0].id.clone();
+            let mut ctx = SnapContext::build_full(
+                &p,
+                &fl,
+                &[],
+                true,
+                false,
+                0.5,
+                40.0,
+                true,
+                None,
+                SnapOptions::all(),
+            );
+            // Slide strictly along y = 0.0 toward x = 4.0; Guide's corner is 4 mm off-line at (4.0, 0.004)
+            let snapped_dist = ctx.snap_along_axis(
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                4.02,
+                0.0,
+                -100.0,
+                100.0,
+            );
+            assert!((snapped_dist - 4.0).abs() < 1e-6);
+            let hit = ctx.take_hits().into_iter().next().unwrap();
+            assert_ne!(
+                hit.kind,
+                SnapKind::Vertex,
+                "EC14: vertex 4 mm off constrained line must emit Align guide, NOT false Vertex contact"
+            );
+        }
+
+        // --- Edge Case 16 & 17: Zero-overlap glued seam hidden & 1° 20m walls rejected ---
+        {
+            let mut p = Project::new_empty("EC16_17");
+            let a = Footprint::new("LongA", ShapeGeometry::Rect { x: 0.0, y: 0.0, w: 20.0, h: 2.0, rotation: 0.0 });
+            let b = Footprint::new(
+                "AngledB",
+                ShapeGeometry::Rect { x: 0.0, y: 2.0, w: 20.0, h: 2.0, rotation: 1.0_f64.to_radians() },
+            );
+            let c = Footprint::new("FarC", ShapeGeometry::Rect { x: 30.0, y: 0.0, w: 4.0, h: 2.0, rotation: 0.0 });
+            let (aid, bid, cid) = (a.id.clone(), b.id.clone(), c.id.clone());
+            p.floors[0].rooms.extend([
+                Presence::new(&aid, PresenceRole::Occupied),
+                Presence::new(&bid, PresenceRole::Occupied),
+                Presence::new(&cid, PresenceRole::Occupied),
+            ]);
+            p.footprints.extend([a, b, c]);
+            let mut ed = EditorState::open(p);
+            assert!(
+                ed.glue_walls(WallRef { fp_id: aid.clone(), edge_index: 2 }, WallRef { fp_id: bid, edge_index: 0 }).is_err(),
+                "EC17: 20 m walls angled 1° apart must NOT glue"
+            );
+            // Manually inject zero-overlap collinear glue between LongA top (x=0..20, y=0) & FarC top (x=30..34, y=0)
+            ed.project.glues.push(WallGlue::new(
+                WallRef { fp_id: aid, edge_index: 0 },
+                WallRef { fp_id: cid, edge_index: 0 },
+            ));
+            let seams = ed.active_floor_glue_seams();
+            assert_eq!(
+                seams.len(),
+                1,
+                "Separated collinear glued walls must emit a dashed vertex-to-vertex connector"
+            );
+            assert!(seams[0].separated);
+            assert!(seams[0].seg_a.dist(Vec2::new(20.0, 0.0)) < 1e-6);
+            assert!(seams[0].seg_b.dist(Vec2::new(30.0, 0.0)) < 1e-6);
+        }
+
+        // --- Edge Case 19: Duplicate preserves Opening role + deleting_floor_orphans_openings ---
+        {
+            let mut p = Project::new_empty("EC19");
+            let shaft = Footprint::new("Atrium", ShapeGeometry::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0, rotation: 0.0 });
+            let sid = shaft.id.clone();
+            p.floors[0].rooms.push(Presence::new(&sid, PresenceRole::Occupied));
+            p.footprints.push(shaft);
+            let mut ed = EditorState::open(p);
+            ed.add_floor();
+            let f0 = ed.project.floors[0].id.clone();
+            let f1 = ed.project.floors[1].id.clone();
+            let pr_open = Presence::new(&sid, PresenceRole::OpenToBelow);
+            let pr_open_id = pr_open.id.clone();
+            ed.project.floor_mut(&f1).unwrap().rooms.push(pr_open);
+            // Deleting Ground floor would orphan Atrium's opening on Floor 2!
+            assert_eq!(ed.deleting_floor_orphans_openings(&f0), vec!["Atrium".to_string()]);
+            // Duplicating an Opening preserves PresenceRole::OpenToBelow!
+            ed.select_presence(&pr_open_id, false);
+            ed.duplicate_selection();
+            let f1_rooms = &ed.project.floor(&f1).unwrap().rooms;
+            assert_eq!(f1_rooms.len(), 2);
+            assert_eq!(f1_rooms[1].role, PresenceRole::OpenToBelow, "EC19: duplicate must preserve OpenToBelow role");
+        }
+
+        // --- Edge Case 20: 2x2 locked glued rectangle loop (move/rotate rigid + edge drag blocked) ---
+        {
+            let mut p = Project::new_empty("EC20");
+            let mk = |name: &str, x: f64, y: f64| {
+                let mut f = Footprint::new(name, ShapeGeometry::Rect { x, y, w: 4.0, h: 3.0, rotation: 0.0 });
+                f.area_lock = true;
+                f.area_target = Some(12.0);
+                f
+            };
+            let tl = mk("TL", 0.0, 0.0);
+            let tr = mk("TR", 4.0, 0.0);
+            let bl = mk("BL", 0.0, 3.0);
+            let br = mk("BR", 4.0, 3.0);
+            let (id_tl, id_tr, id_bl, id_br) = (tl.id.clone(), tr.id.clone(), bl.id.clone(), br.id.clone());
+            let pr_tl = Presence::new(&id_tl, PresenceRole::Occupied);
+            let pr_tl_id = pr_tl.id.clone();
+            p.floors[0].rooms.extend([
+                pr_tl,
+                Presence::new(&id_tr, PresenceRole::Occupied),
+                Presence::new(&id_bl, PresenceRole::Occupied),
+                Presence::new(&id_br, PresenceRole::Occupied),
+            ]);
+            p.footprints.extend([tl, tr, bl, br]);
+            let settings = AppSettings { snap: false, grid: false, ..AppSettings::default() };
+            let mut ed = EditorState::open(p);
+            ed.viewport_mut().zoom = 40.0;
+            // Glue full 2x2 loop: TL-E<->TR-W, TR-S<->BR-N, BL-E<->BR-W, TL-S<->BL-N
+            ed.glue_walls(WallRef { fp_id: id_tl.clone(), edge_index: 1 }, WallRef { fp_id: id_tr.clone(), edge_index: 3 }).unwrap();
+            ed.glue_walls(WallRef { fp_id: id_tr.clone(), edge_index: 2 }, WallRef { fp_id: id_br.clone(), edge_index: 0 }).unwrap();
+            ed.glue_walls(WallRef { fp_id: id_bl.clone(), edge_index: 1 }, WallRef { fp_id: id_br.clone(), edge_index: 3 }).unwrap();
+            ed.glue_walls(WallRef { fp_id: id_tl.clone(), edge_index: 2 }, WallRef { fp_id: id_bl.clone(), edge_index: 0 }).unwrap();
+
+            // Rigid move of TL moves entire 2x2 glued cluster preserving every glue collinearity!
+            let (m0x, m0y) = ed.viewport().w2s(Vec2::new(2.0, 1.5));
+            let (m1x, m1y) = ed.viewport().w2s(Vec2::new(5.0, 3.5));
+            ed.select_presence(&pr_tl_id, false);
+            ed.pointer_down(f64::from(m0x), f64::from(m0y), false, false, &settings);
+            ed.pointer_move(f64::from(m1x), f64::from(m1y), &settings);
+            ed.pointer_up();
+            assert!((ed.project.footprint(&id_br).unwrap().geometry.bbox().x - 7.0).abs() < 1e-6);
+            for g in &ed.project.glues {
+                let ea = ed.project.footprint(&g.a.fp_id).unwrap().geometry.wall_edge(g.a.edge_index).unwrap();
+                let eb = ed.project.footprint(&g.b.fp_id).unwrap().geometry.wall_edge(g.b.edge_index).unwrap();
+                let (c, d) = walls_collinearity_error(ea.0, ea.1, eb.0, eb.1).unwrap();
+                assert!(c < 1e-6 && d < 1e-6, "EC20: 2x2 loop glue must stay exact after rigid move");
+            }
+            ed.undo();
+            assert!((ed.project.footprint(&id_br).unwrap().geometry.bbox().x - 4.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn mixed_room_and_annotation_ctrl_click_multiselect_move_duplicate_nudge_copypaste_delete() {
+        use crate::editor::ClipboardContent;
+        use crate::model::{Annotation, AnnotationKind, ArrowEnd, LeaderTextAttachment};
+
+        let mut proj = Project::new_empty("MixedMultiselectE2E");
+        let r1 = Footprint::new(
+            "Room A",
+            ShapeGeometry::Rect { x: 0.0, y: 0.0, w: 3.0, h: 3.0, rotation: 0.0 },
+        );
+        let r2 = Footprint::new(
+            "Room B",
+            ShapeGeometry::Rect { x: 5.0, y: 0.0, w: 3.0, h: 3.0, rotation: 0.0 },
+        );
+        let (id1, id2) = (r1.id.clone(), r2.id.clone());
+        let pr1 = Presence::new(&id1, PresenceRole::Occupied);
+        let pr2 = Presence::new(&id2, PresenceRole::Occupied);
+        let (pr1_id, pr2_id) = (pr1.id.clone(), pr2.id.clone());
+        proj.floors[0].rooms.extend([pr1, pr2]);
+        proj.footprints.extend([r1, r2]);
+
+        let note = Annotation::new(
+            "#111827",
+            2.0,
+            AnnotationKind::Text {
+                pos: Vec2::new(1.5, 5.0),
+                content: "Note".into(),
+                font_size: 14.0,
+                bold: false,
+                has_leader: false,
+                leader_tip: None,
+                leader_attach: None,
+                leader_arrow: ArrowEnd::None,
+                leader_gap: 6.0,
+                leader_text_attach: LeaderTextAttachment::Middle,
+            },
+        );
+        let note_id = note.id.clone();
+        proj.floors[0].annotations.push(note);
+
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            show_annotations: true,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 80.0;
+        ed.viewport_mut().pan_y = 80.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // 1. Select Room A -> Ctrl+Click Note -> mixed selection!
+        let (ra_x, ra_y) = ed.viewport().w2s(Vec2::new(1.5, 1.5));
+        ed.pointer_down(f64::from(ra_x), f64::from(ra_y), false, false, &settings);
+        ed.pointer_up();
+        assert_eq!(ed.selection, vec![pr1_id.clone()]);
+        assert!(ed.selected_annotations.is_empty());
+
+        let (nt_x, nt_y) = ed.viewport().w2s(Vec2::new(1.5, 5.0));
+        ed.pointer_down(f64::from(nt_x), f64::from(nt_y), true, false, &settings);
+        ed.pointer_up();
+        assert!(ed.is_mixed_selection(), "Ctrl+Click on annotation must keep Room A selected");
+        assert_eq!(ed.selection, vec![pr1_id.clone()]);
+        assert_eq!(ed.selected_annotations, vec![note_id.clone()]);
+        assert!(ed.active_handles().is_empty() && ed.active_annot_handles().is_empty());
+
+        // Ctrl+Click Room B -> 2 rooms + 1 annotation selected!
+        let (rb_x, rb_y) = ed.viewport().w2s(Vec2::new(6.5, 1.5));
+        ed.pointer_down(f64::from(rb_x), f64::from(rb_y), true, false, &settings);
+        ed.pointer_up();
+        assert_eq!(ed.selection, vec![pr1_id.clone(), pr2_id.clone()]);
+        assert_eq!(ed.selected_annotations, vec![note_id.clone()]);
+
+        // 2. Dragging Room A moves ALL selected rooms AND the co-selected annotation by (+2, +1)!
+        let (mv_x, mv_y) = ed.viewport().w2s(Vec2::new(3.5, 2.5));
+        ed.pointer_down(f64::from(ra_x), f64::from(ra_y), false, false, &settings);
+        ed.pointer_move(f64::from(mv_x), f64::from(mv_y), &settings);
+        ed.pointer_up();
+        assert!((ed.project.footprint(&id1).unwrap().geometry.bbox().x - 2.0).abs() < 1e-6);
+        assert!((ed.project.footprint(&id2).unwrap().geometry.bbox().x - 7.0).abs() < 1e-6);
+        if let AnnotationKind::Text { pos, .. } = ed.project.floors[0].annotations[0].kind {
+            assert!(pos.dist(Vec2::new(3.5, 6.0)) < 1e-6, "Annotation must move with mixed selection");
+        }
+
+        // 3. Arrow-key nudge moves BOTH rooms & annotation together!
+        ed.nudge_selection(1.0, 0.0);
+        assert!((ed.project.footprint(&id1).unwrap().geometry.bbox().x - 3.0).abs() < 1e-6);
+        if let AnnotationKind::Text { pos, .. } = ed.project.floors[0].annotations[0].kind {
+            assert!(pos.dist(Vec2::new(4.5, 6.0)) < 1e-6);
+        }
+
+        // 4. Ctrl+Drag duplicates ALL selected rooms AND annotations together!
+        let (d0x, d0y) = ed.viewport().w2s(Vec2::new(4.5, 2.5));
+        let (d1x, d1y) = ed.viewport().w2s(Vec2::new(4.5, 10.5));
+        ed.pointer_down(f64::from(d0x), f64::from(d0y), true, false, &settings);
+        ed.pointer_move(f64::from(d1x), f64::from(d1y), &settings);
+        let dup_toast = ed.pointer_up();
+        assert!(dup_toast.is_some());
+        assert_eq!(ed.project.footprints.len(), 4);
+        assert_eq!(ed.project.floors[0].annotations.len(), 2);
+        ed.undo();
+        assert_eq!(ed.project.footprints.len(), 2);
+        assert_eq!(ed.project.floors[0].annotations.len(), 1);
+
+        // 5. Copy & Paste mixed selection via ClipboardContent::Mixed!
+        ed.selection = vec![pr1_id.clone()];
+        ed.selected_annotations = vec![note_id.clone()];
+        ed.copy_selection();
+        assert!(matches!(ed.clipboard, Some(ClipboardContent::Mixed { .. })));
+        ed.begin_paste(&settings);
+        ed.update_paste_preview(Vec2::new(15.0, 10.0), &settings);
+        assert!(ed.commit_paste().is_some());
+        assert_eq!(ed.project.footprints.len(), 3);
+        assert_eq!(ed.project.floors[0].annotations.len(), 2);
+
+        // 6. Delete mixed selection removes BOTH rooms and annotations in ONE atomic step!
+        ed.delete_selected();
+        assert_eq!(ed.project.footprints.len(), 2);
+        assert_eq!(ed.project.floors[0].annotations.len(), 1);
+        ed.undo();
+        assert_eq!(ed.project.footprints.len(), 3);
+        assert_eq!(ed.project.floors[0].annotations.len(), 2);
+    }
+
+    #[test]
+    fn edge_case_18_option_b_cross_floor_intersection_auto_locks() {
+        use crate::model::{edge_case_showcase_projects, VertexLock};
+
+        let ec18 = edge_case_showcase_projects().into_iter().nth(3).unwrap();
+        let mut ed = EditorState::open(ec18);
+        let atrium_id = ed
+            .project
+            .footprints
+            .iter()
+            .find(|f| f.label == "Shared Atrium (Poly)")
+            .unwrap()
+            .id
+            .clone();
+        let f1_id = ed.project.floors[0].id.clone();
+        let f2_id = ed.project.floors[1].id.clone();
+
+        // Option B: Corner P (4,2) touches Horizontal wall on F1 AND Vertical wall on F2 ->
+        // Cross-Floor Intersection infers Fixed on BOTH Floor 1 and Floor 2!
+        ed.switch_floor(&f1_id);
+        ed.refresh_active_floor_auto_vertex_locks();
+        assert_eq!(
+            ed.project.footprint(&atrium_id).unwrap().vertex_lock(0),
+            VertexLock::Fixed,
+            "EC18 Option B: Floor 1 refresh must intersect Floor 2 vertical wall -> Fixed"
+        );
+        ed.switch_floor(&f2_id);
+        ed.refresh_active_floor_auto_vertex_locks();
+        assert_eq!(
+            ed.project.footprint(&atrium_id).unwrap().vertex_lock(0),
+            VertexLock::Fixed,
+            "EC18 Option B: Floor 2 refresh must intersect Floor 1 horizontal wall -> Fixed"
+        );
+
+        // Delete Floor 2's Upper Wing -> Corner P now only touches Floor 1's horizontal wall ->
+        // relaxes automatically to AxisX across both floors!
+        let f2_wing_pr = ed
+            .project
+            .floor(&f2_id)
+            .unwrap()
+            .rooms
+            .iter()
+            .find(|r| r.fp_id != atrium_id)
+            .unwrap()
+            .id
+            .clone();
+        ed.select_presence(&f2_wing_pr, false);
+        ed.delete_selected();
+        assert_eq!(
+            ed.project.footprint(&atrium_id).unwrap().vertex_lock(0),
+            VertexLock::AxisX,
+            "EC18 Option B: removing Floor 2 neighbor relaxes Corner P to Floor 1's AxisX"
+        );
+
+        // Undo restores Upper Wing -> Corner P returns to Fixed!
+        ed.undo();
+        assert_eq!(
+            ed.project.footprint(&atrium_id).unwrap().vertex_lock(0),
+            VertexLock::Fixed
+        );
+    }
+
+    #[test]
+    fn click_to_form_all_room_shapes_rect_circle_tri_l_and_esc_cancel() {
+        let proj = Project::new_empty("ClickToFormRoomsTest");
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 80.0;
+        ed.viewport_mut().pan_y = 80.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        for (idx, tool) in [Tool::Rect, Tool::Circle, Tool::Tri, Tool::L]
+            .into_iter()
+            .enumerate()
+        {
+            ed.set_tool(tool);
+            let p1 = Vec2::new(idx as f64 * 6.0, 0.0);
+            let p2 = Vec2::new(idx as f64 * 6.0 + 4.0, 3.0);
+            let (x1, y1) = ed.viewport().w2s(p1);
+            let (x2, y2) = ed.viewport().w2s(p2);
+
+            // Click 1 + mouse release MUST keep Draw active (not finish on release!)
+            ed.pointer_down(f64::from(x1), f64::from(y1), false, false, &settings);
+            ed.pointer_up();
+            assert!(
+                ed.is_dragging(),
+                "{tool:?}: releasing after Click 1 must keep Draw preview active"
+            );
+            assert_eq!(ed.project.footprints.len(), idx);
+
+            // Move cursor freely without holding button -> live preview updates!
+            ed.pointer_move(f64::from(x2), f64::from(y2), &settings);
+            assert!(ed.is_dragging());
+
+            // Click 2 commits the room and returns to Select!
+            let toast = ed.pointer_down(f64::from(x2), f64::from(y2), false, false, &settings);
+            ed.pointer_up();
+            assert!(toast.is_some());
+            assert!(!ed.is_dragging());
+            assert_eq!(ed.tool, Tool::Select);
+            assert_eq!(ed.project.footprints.len(), idx + 1);
+        }
+
+        // Verify Esc (`cancel_gesture`) cancels cleanly after Click 1 without creating a room!
+        ed.set_tool(Tool::Rect);
+        let (sx, sy) = ed.viewport().w2s(Vec2::new(0.0, 10.0));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.is_dragging());
+        assert!(ed.cancel_gesture());
+        assert!(!ed.is_dragging());
+        assert_eq!(ed.project.footprints.len(), 4);
+    }
+
+    #[test]
+    fn click_to_move_vertices_alongside_drag_to_move_on_freedraw_and_triangle() {
+        let mut proj = Project::new_empty("ClickOrDragVertexTest");
+        let poly = Footprint::new(
+            "PolyRoom",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(4.0, 0.0),
+                    Vec2::new(4.0, 4.0),
+                    Vec2::new(0.0, 4.0),
+                ],
+            },
+        );
+        let tri = Footprint::new(
+            "TriRoom",
+            ShapeGeometry::Tri {
+                v: [Vec2::new(8.0, 4.0), Vec2::new(12.0, 4.0), Vec2::new(8.0, 0.0)],
+            },
+        );
+        let (pid, tid) = (poly.id.clone(), tri.id.clone());
+        let pr_p = Presence::new(&pid, PresenceRole::Occupied);
+        let pr_t = Presence::new(&tid, PresenceRole::Occupied);
+        let (pr_p_id, pr_t_id) = (pr_p.id.clone(), pr_t.id.clone());
+        proj.floors[0].rooms.extend([pr_p, pr_t]);
+        proj.footprints.extend([poly, tri]);
+
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 80.0;
+        ed.viewport_mut().pan_y = 80.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // 1. Click-to-Move on Free-Draw Poly vertex 1 (4,0) -> follows mouse -> Click 2 drops at (5, -1)!
+        ed.select_presence(&pr_p_id, false);
+        ed.enter_poly_vertex_edit(&pid);
+        let (v1x, v1y) = ed.viewport().w2s(Vec2::new(4.0, 0.0));
+        let (d1x, d1y) = ed.viewport().w2s(Vec2::new(5.0, -1.0));
+        ed.pointer_down(f64::from(v1x), f64::from(v1y), false, false, &settings);
+        ed.pointer_up(); // Release without dragging -> arms click_move!
+        assert!(ed.is_click_moving_vertex(), "Clicking vertex must arm click-to-move");
+        ed.pointer_move(f64::from(d1x), f64::from(d1y), &settings);
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&pid).unwrap().geometry {
+            assert!(pts[1].dist(Vec2::new(5.0, -1.0)) < 1e-6);
+        }
+        // Second click drops & commits!
+        ed.pointer_down(f64::from(d1x), f64::from(d1y), false, false, &settings);
+        ed.pointer_up();
+        assert!(!ed.is_click_moving_vertex() && !ed.is_dragging());
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&pid).unwrap().geometry {
+            assert!(pts[1].dist(Vec2::new(5.0, -1.0)) < 1e-6);
+        }
+
+        // 2. Classic Drag-to-Move on Poly vertex 1 STILL works immediately on release!
+        let (d2x, d2y) = ed.viewport().w2s(Vec2::new(6.0, 0.0));
+        ed.pointer_down(f64::from(d1x), f64::from(d1y), false, false, &settings);
+        ed.pointer_move(f64::from(d2x), f64::from(d2y), &settings);
+        ed.pointer_up();
+        assert!(!ed.is_click_moving_vertex() && !ed.is_dragging());
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&pid).unwrap().geometry {
+            assert!(pts[1].dist(Vec2::new(6.0, 0.0)) < 1e-6);
+        }
+
+        // 3. Click-to-Move + Esc cancel on Triangle apex v2 (8,0) restores cleanly!
+        ed.exit_poly_vertex_edit();
+        ed.select_presence(&pr_t_id, false);
+        let (t2x, t2y) = ed.viewport().w2s(Vec2::new(8.0, 0.0));
+        let (tm_x, tm_y) = ed.viewport().w2s(Vec2::new(10.0, -2.0));
+        ed.pointer_down(f64::from(t2x), f64::from(t2y), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.is_click_moving_vertex());
+        ed.pointer_move(f64::from(tm_x), f64::from(tm_y), &settings);
+        assert!(ed.cancel_gesture());
+        if let ShapeGeometry::Tri { v } = ed.project.footprint(&tid).unwrap().geometry {
+            assert!(v[2].dist(Vec2::new(8.0, 0.0)) < 1e-6, "Esc during click-move must restore vertex");
+        }
+    }
+
+    #[test]
+    fn click_to_move_and_drag_all_room_sides_rect_circle_l_and_glued_wall() {
+        use crate::model::{WallGlue, WallRef};
+        let mut proj = Project::new_empty("ClickOrDragAllSidesTest");
+        let rect = Footprint::new(
+            "RectRoom",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        let glued_b = Footprint::new(
+            "GluedRight",
+            ShapeGeometry::Rect {
+                x: 4.0,
+                y: 0.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        let circle = Footprint::new(
+            "CircleRoom",
+            ShapeGeometry::Circle {
+                cx: 12.0,
+                cy: 2.0,
+                r: 2.0,
+            },
+        );
+        let l_room = Footprint::new(
+            "LRoom",
+            ShapeGeometry::L {
+                x: 0.0,
+                y: 6.0,
+                w: 5.0,
+                h: 4.0,
+                leg_w: 2.0,
+                leg_h: 1.5,
+                rotation: 0.0,
+            },
+        );
+        let (rid, bid, cid, lid) = (
+            rect.id.clone(),
+            glued_b.id.clone(),
+            circle.id.clone(),
+            l_room.id.clone(),
+        );
+        let pr_r = Presence::new(&rid, PresenceRole::Occupied);
+        let pr_b = Presence::new(&bid, PresenceRole::Occupied);
+        let pr_c = Presence::new(&cid, PresenceRole::Occupied);
+        let pr_l = Presence::new(&lid, PresenceRole::Occupied);
+        let (pr_r_id, pr_c_id, pr_l_id) = (pr_r.id.clone(), pr_c.id.clone(), pr_l.id.clone());
+        proj.floors[0].rooms.extend([pr_r, pr_b, pr_c, pr_l]);
+        proj.footprints.extend([rect, glued_b, circle, l_room]);
+        // Glue RectRoom's East wall (edge 1) to GluedRight's West wall (edge 3)
+        proj.glues.push(WallGlue::new(
+            WallRef {
+                fp_id: rid.clone(),
+                edge_index: 1,
+            },
+            WallRef {
+                fp_id: bid.clone(),
+                edge_index: 3,
+            },
+        ));
+
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 80.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // 1. Click-to-move Rectangle South side (midpoint at (2.0, 3.0)) -> move to y = 5.0 -> click to place!
+        ed.select_presence(&pr_r_id, false);
+        let (sx, sy) = ed.viewport().w2s(Vec2::new(2.0, 3.0));
+        let (dx, dy) = ed.viewport().w2s(Vec2::new(2.0, 5.0));
+        ed.pointer_down(f64::from(sx), f64::from(sy), false, false, &settings);
+        ed.pointer_up();
+        assert!(
+            ed.is_click_moving_vertex(),
+            "Clicking Rect side without dragging must arm click-move"
+        );
+        ed.pointer_move(f64::from(dx), f64::from(dy), &settings);
+        ed.pointer_down(f64::from(dx), f64::from(dy), false, false, &settings);
+        ed.pointer_up();
+        assert!(!ed.is_dragging());
+        if let ShapeGeometry::Rect { h, .. } = ed.project.footprint(&rid).unwrap().geometry {
+            assert!((h - 5.0).abs() < 1e-6, "Rect height should be 5.0, got {h}");
+        }
+
+        // 2. Classic drag on Rect South side STILL commits immediately on release!
+        let (d2x, d2y) = ed.viewport().w2s(Vec2::new(2.0, 3.0));
+        ed.pointer_down(f64::from(dx), f64::from(dy), false, false, &settings);
+        ed.pointer_move(f64::from(d2x), f64::from(d2y), &settings);
+        ed.pointer_up();
+        assert!(!ed.is_dragging());
+        if let ShapeGeometry::Rect { h, .. } = ed.project.footprint(&rid).unwrap().geometry {
+            assert!((h - 3.0).abs() < 1e-6, "Rect drag back to 3.0, got {h}");
+        }
+
+        // 3. Click-to-move Circle Radius handle at (14.0, 2.0) -> move to (15.5, 2.0) -> click to commit!
+        ed.select_presence(&pr_c_id, false);
+        let (cx0, cy0) = ed.viewport().w2s(Vec2::new(14.0, 2.0));
+        let (cx1, cy1) = ed.viewport().w2s(Vec2::new(15.5, 2.0));
+        ed.pointer_down(f64::from(cx0), f64::from(cy0), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.is_click_moving_vertex(), "Clicking Circle radius handle must arm click-move");
+        ed.pointer_move(f64::from(cx1), f64::from(cy1), &settings);
+        ed.pointer_down(f64::from(cx1), f64::from(cy1), false, false, &settings);
+        ed.pointer_up();
+        if let ShapeGeometry::Circle { r, .. } = ed.project.footprint(&cid).unwrap().geometry {
+            assert!((r - 3.5).abs() < 1e-6, "Circle radius should be 3.5, got {r}");
+        }
+
+        // 4. Click-to-move L-Room outer South side midpoint at (2.5, 10.0) -> move to y = 12.0 -> click!
+        ed.select_presence(&pr_l_id, false);
+        let (lx0, ly0) = ed.viewport().w2s(Vec2::new(2.5, 10.0));
+        let (lx1, ly1) = ed.viewport().w2s(Vec2::new(2.5, 12.0));
+        ed.pointer_down(f64::from(lx0), f64::from(ly0), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.is_click_moving_vertex(), "Clicking L-Room side must arm click-move");
+        ed.pointer_move(f64::from(lx1), f64::from(ly1), &settings);
+        ed.pointer_down(f64::from(lx1), f64::from(ly1), false, false, &settings);
+        ed.pointer_up();
+        if let ShapeGeometry::L { h, .. } = ed.project.footprint(&lid).unwrap().geometry {
+            assert!((h - 6.0).abs() < 1e-6, "L-Room height should be 6.0, got {h}");
+        }
+
+        // 5. Click-to-move Glued Wall Seam directly at (4.0, 1.5) -> move to x = 5.0 -> click!
+        ed.clear_selection();
+        let (gx0, gy0) = ed.viewport().w2s(Vec2::new(4.0, 1.5));
+        let (gx1, gy1) = ed.viewport().w2s(Vec2::new(5.0, 1.5));
+        ed.pointer_down(f64::from(gx0), f64::from(gy0), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.is_click_moving_vertex(), "Clicking glued seam must arm click-move");
+        ed.pointer_move(f64::from(gx1), f64::from(gy1), &settings);
+        ed.pointer_down(f64::from(gx1), f64::from(gy1), false, false, &settings);
+        ed.pointer_up();
+        if let ShapeGeometry::Rect { w, .. } = ed.project.footprint(&rid).unwrap().geometry {
+            assert!((w - 5.0).abs() < 1e-6, "Left glued rect must grow to 5.0, got {w}");
+        }
+        if let ShapeGeometry::Rect { x, w, .. } = ed.project.footprint(&bid).unwrap().geometry {
+            assert!((x - 5.0).abs() < 1e-6 && (w - 3.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn snap_override_coverage_across_all_shapes_resize_click_move_and_drag_promoted() {
+        use crate::editor::FreeDrawSnapOverride;
+        use crate::model::SnapOptionKind;
+
+        let mut proj = Project::new_empty("SnapOverrideAllShapesTest");
+        // Reference target room: x=10..14 (midpoint X = 12.0), y=10..14 (midpoint Y = 12.0)
+        let target = Footprint::new(
+            "TargetRoom",
+            ShapeGeometry::Rect {
+                x: 10.0,
+                y: 10.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let rect = Footprint::new(
+            "RectA",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            },
+        );
+        let circle = Footprint::new(
+            "CircleA",
+            ShapeGeometry::Circle {
+                cx: 6.0,
+                cy: 2.0,
+                r: 1.5,
+            },
+        );
+        let l_room = Footprint::new(
+            "LRoomA",
+            ShapeGeometry::L {
+                x: 0.0,
+                y: 5.0,
+                w: 8.0,
+                h: 4.0,
+                leg_w: 3.0,
+                leg_h: 1.5,
+                rotation: 0.0,
+            },
+        );
+        let tri = Footprint::new(
+            "TriA",
+            ShapeGeometry::Tri {
+                v: [Vec2::new(16.0, 4.0), Vec2::new(20.0, 4.0), Vec2::new(16.0, 0.0)],
+            },
+        );
+
+        let (rid, cid, lid, tid) = (
+            rect.id.clone(),
+            circle.id.clone(),
+            l_room.id.clone(),
+            tri.id.clone(),
+        );
+        let pr_t = Presence::new(&target.id, PresenceRole::Occupied);
+        let pr_r = Presence::new(&rid, PresenceRole::Occupied);
+        let pr_c = Presence::new(&cid, PresenceRole::Occupied);
+        let pr_l = Presence::new(&lid, PresenceRole::Occupied);
+        let pr_tri = Presence::new(&tid, PresenceRole::Occupied);
+        let (pr_r_id, pr_c_id, pr_l_id, pr_tri_id) =
+            (pr_r.id.clone(), pr_c.id.clone(), pr_l.id.clone(), pr_tri.id.clone());
+        proj.floors[0]
+            .rooms
+            .extend([pr_t, pr_r, pr_c, pr_l, pr_tri]);
+        proj.footprints.extend([target, rect, circle, l_room, tri]);
+
+        let settings = AppSettings {
+            snap: true,
+            grid: true,
+            grid_step_m: 0.5,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.set_canvas_size(1400.0, 900.0);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 80.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // 1. Rectangle East side click-move + Only(Midpoint) hovering TargetRoom's top midpoint (12.0, 10.0)
+        ed.select_presence(&pr_r_id, false);
+        let (ex, ey) = ed.viewport().w2s(Vec2::new(4.0, 1.5));
+        ed.pointer_down(f64::from(ex), f64::from(ey), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.supports_snap_override());
+        ed.set_free_draw_snap_override(Some(FreeDrawSnapOverride::Only(SnapOptionKind::Midpoint)));
+        let (mx, my) = ed.viewport().w2s(Vec2::new(12.08, 10.06));
+        ed.pointer_move(f64::from(mx), f64::from(my), &settings);
+        ed.pointer_down(f64::from(mx), f64::from(my), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.free_draw_snap_override.is_none(), "Override must clear after commit");
+        if let ShapeGeometry::Rect { w, .. } = ed.project.footprint(&rid).unwrap().geometry {
+            assert!((w - 12.0).abs() < 1e-6, "Rect East side should snap to midpoint X=12.0, got {w}");
+        }
+
+        // 2. Circle Radius hold-drag -> Shift+Right-Click promotes to click-move -> Only(Vertex) snaps to TargetRoom corner (10.0, 10.0)!
+        ed.select_presence(&pr_c_id, false);
+        let (crx, cry) = ed.viewport().w2s(Vec2::new(7.5, 2.0));
+        let (drag_x, drag_y) = ed.viewport().w2s(Vec2::new(8.5, 2.0));
+        ed.pointer_down(f64::from(crx), f64::from(cry), false, false, &settings);
+        ed.pointer_move(f64::from(drag_x), f64::from(drag_y), &settings);
+        assert!(ed.supports_snap_override());
+        ed.promote_active_drag_to_click_move();
+        ed.pointer_up(); // Releasing LMB after Shift+Right-Click must NOT end resize!
+        assert!(ed.is_click_moving_vertex());
+        ed.set_free_draw_snap_override(Some(FreeDrawSnapOverride::Only(SnapOptionKind::Vertex)));
+        let (vx, vy) = ed.viewport().w2s(Vec2::new(10.05, 10.05));
+        ed.pointer_move(f64::from(vx), f64::from(vy), &settings);
+        ed.pointer_down(f64::from(vx), f64::from(vy), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.free_draw_snap_override.is_none());
+        let expected_r = Vec2::new(6.0, 2.0).dist(Vec2::new(10.0, 10.0));
+        if let ShapeGeometry::Circle { r, .. } = ed.project.footprint(&cid).unwrap().geometry {
+            assert!(
+                (r - expected_r).abs() < 1e-5,
+                "Circle radius should pass through snapped vertex (10,10): expected {expected_r}, got {r}"
+            );
+        }
+
+        // 3. L-Room LInnerV side click-move + Only(Center) hovering CircleA center (6.0, 2.0) -> leg_w snaps to 6.0!
+        ed.select_presence(&pr_l_id, false);
+        let (lvx, lvy) = ed.viewport().w2s(Vec2::new(3.0, 6.25));
+        ed.pointer_down(f64::from(lvx), f64::from(lvy), false, false, &settings);
+        ed.pointer_up();
+        ed.set_free_draw_snap_override(Some(FreeDrawSnapOverride::Only(SnapOptionKind::Center)));
+        let (ccx, ccy) = ed.viewport().w2s(Vec2::new(6.04, 2.05));
+        ed.pointer_move(f64::from(ccx), f64::from(ccy), &settings);
+        ed.pointer_down(f64::from(ccx), f64::from(ccy), false, false, &settings);
+        ed.pointer_up();
+        if let ShapeGeometry::L { leg_w, .. } = ed.project.footprint(&lid).unwrap().geometry {
+            assert!((leg_w - 6.0).abs() < 1e-6, "L-Room inner vertical wall should snap to Circle center X=6.0, got {leg_w}");
+        }
+
+        // 4. Triangle vertex click-move + Mid Between 2 Points between (10,10) and (14,14) -> exact (12,12)!
+        ed.select_presence(&pr_tri_id, false);
+        let (tvx, tvy) = ed.viewport().w2s(Vec2::new(16.0, 0.0));
+        ed.pointer_down(f64::from(tvx), f64::from(tvy), false, false, &settings);
+        ed.pointer_up();
+        ed.set_free_draw_snap_override(Some(FreeDrawSnapOverride::MidBetweenTwoPoints {
+            first_pt: None,
+            preview_pt: Vec2::ZERO,
+        }));
+        let (p1x, p1y) = ed.viewport().w2s(Vec2::new(10.04, 10.04));
+        ed.pointer_down(f64::from(p1x), f64::from(p1y), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.is_click_moving_vertex(), "M2P 1st click must keep resize active");
+        let (p2x, p2y) = ed.viewport().w2s(Vec2::new(14.03, 14.02));
+        ed.pointer_move(f64::from(p2x), f64::from(p2y), &settings);
+        ed.pointer_down(f64::from(p2x), f64::from(p2y), false, false, &settings);
+        ed.pointer_up();
+        assert!(!ed.is_dragging() && ed.free_draw_snap_override.is_none());
+        if let ShapeGeometry::Tri { v } = ed.project.footprint(&tid).unwrap().geometry {
+            assert!(
+                v[2].dist(Vec2::new(12.0, 12.0)) < 1e-5,
+                "Triangle vertex must land at exact M2P (12,12), got {:?}",
+                v[2]
+            );
+        }
+    }
+
+    #[test]
+    fn settings_autosave_theme_canvas_bg_and_keybinds_roundtrip() {
+        use crate::model::{AutosaveInterval, Keybind, ShortcutAction, UiTheme};
+
+        // 1. Legacy settings JSON without new fields deserializes cleanly with defaults
+        let legacy_json = r#"{"unit":"meters","snap":true,"grid":true,"grid_step_m":0.5}"#;
+        let mut s: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        s.sanitize();
+        assert!(s.autosave_enabled);
+        assert_eq!(s.autosave_interval, AutosaveInterval::Instant);
+        assert_eq!(s.ui_theme, UiTheme::Dark);
+        assert_eq!(s.canvas_bg_hex, "#F7F6F1");
+        assert_eq!(
+            s.keybinds.match_key(true, false, false, "s"),
+            Some(ShortcutAction::Save)
+        );
+
+        // 2. Custom autosave clamping, canvas hex normalization, and theme persistence
+        s.autosave_enabled = false;
+        s.autosave_interval = AutosaveInterval::Custom { seconds: 9999 };
+        s.ui_theme = UiTheme::Light;
+        s.canvas_bg_hex = "#16324f".into();
+        s.sanitize();
+        assert_eq!(s.autosave_interval, AutosaveInterval::Custom { seconds: 3600 });
+        assert_eq!(s.canvas_bg_hex, "#16324F");
+        assert_eq!(s.autosave_interval.delay_ms(), 3_600_000);
+
+        s.canvas_bg_hex = "not-a-color".into();
+        s.sanitize();
+        assert_eq!(s.canvas_bg_hex, "#F7F6F1");
+
+        // 3. Keybind assign, conflict moving, 2-key sequence matching, remove, & reset
+        let moved = s
+            .keybinds
+            .assign(ShortcutAction::ToolRotate, Keybind::single("R"));
+        assert_eq!(moved, vec![ShortcutAction::ToolRect]);
+        assert_eq!(
+            s.keybinds.match_key(false, false, false, "R"),
+            Some(ShortcutAction::ToolRotate)
+        );
+        assert!(s.keybinds.bindings_for(ShortcutAction::ToolRect).is_empty());
+
+        // Assign 2-key sequence "DR" to Draw Rectangle
+        let seq_kb = Keybind::parse("dr").unwrap();
+        assert!(seq_kb.is_two_key_sequence());
+        s.keybinds.assign(ShortcutAction::ToolRect, seq_kb.clone());
+        assert!(s.keybinds.has_sequence_prefix('D'));
+        assert_eq!(
+            s.keybinds.match_sequence('d', 'r'),
+            Some(ShortcutAction::ToolRect)
+        );
+
+        // JSON round-trip preserves everything cleanly
+        let raw = serde_json::to_string_pretty(&s).unwrap();
+        let mut loaded: AppSettings = serde_json::from_str(&raw).unwrap();
+        loaded.sanitize();
+        assert!(!loaded.autosave_enabled);
+        assert_eq!(loaded.ui_theme, UiTheme::Light);
+        assert_eq!(
+            loaded.keybinds.match_sequence('D', 'R'),
+            Some(ShortcutAction::ToolRect)
+        );
+
+        // Remove & Reset All
+        assert!(loaded.keybinds.remove(ShortcutAction::ToolRect, &seq_kb));
+        assert_eq!(loaded.keybinds.match_sequence('D', 'R'), None);
+        loaded.keybinds.reset_all();
+        assert_eq!(
+            loaded.keybinds.match_key(false, false, false, "R"),
+            Some(ShortcutAction::ToolRect)
+        );
+        assert_eq!(
+            loaded.keybinds.match_key(true, true, false, "Z"),
+            Some(ShortcutAction::Redo)
+        );
+    }
+
+    #[test]
+    fn separated_glued_walls_show_dashed_vertex_connector_and_remain_draggable_and_unglueable() {
+        use crate::model::{WallGlue, WallRef};
+
+        let mut proj = Project::new_empty("InvisibleGlueTest");
+        // Two rectangles initially sharing their East/West plane at x = 4.0:
+        // Room A: x=0..4, y=0..4 ; Room B: x=4..8, y=0..4
+        let ra = Footprint::new(
+            "Room A",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let rb = Footprint::new(
+            "Room B",
+            ShapeGeometry::Rect {
+                x: 4.0,
+                y: 0.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let (aid, bid) = (ra.id.clone(), rb.id.clone());
+        let pr_a = Presence::new(&aid, PresenceRole::Occupied);
+        let pr_b = Presence::new(&bid, PresenceRole::Occupied);
+        let pr_b_id = pr_b.id.clone();
+        proj.floors[0].rooms.extend([pr_a, pr_b]);
+        proj.footprints.extend([ra, rb]);
+        proj.glues.push(WallGlue::new(
+            WallRef {
+                fp_id: aid.clone(),
+                edge_index: 1, // East of Room A (x=4)
+            },
+            WallRef {
+                fp_id: bid.clone(),
+                edge_index: 3, // West of Room B (x=4)
+            },
+        ));
+
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 80.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // Initially overlapping -> solid seam (`separated == false`) from (4,0) to (4,4)
+        let s0 = ed.active_floor_glue_seams();
+        assert_eq!(s0.len(), 1);
+        assert!(!s0[0].separated);
+
+        // Shrink Room B's North wall down to y = 6..10 (move Room B's y via resizing or sliding apart on same x=4 plane)
+        if let Some(fp) = ed.project.footprint_mut(&bid) {
+            fp.geometry = ShapeGeometry::Rect {
+                x: 4.0,
+                y: 7.0,
+                w: 4.0,
+                h: 3.0,
+                rotation: 0.0,
+            };
+        }
+
+        // Now separated! Must emit dashed connector from Room A's SE corner (4,4) to Room B's NW corner (4,7)
+        let s1 = ed.active_floor_glue_seams();
+        assert_eq!(s1.len(), 1);
+        assert!(s1[0].separated, "Separated glued walls must be flagged separated=true");
+        assert!(s1[0].seg_a.dist(Vec2::new(4.0, 4.0)) < 1e-6);
+        assert!(s1[0].seg_b.dist(Vec2::new(4.0, 7.0)) < 1e-6);
+
+        // Dragging the midpoint of the dashed connector at (4, 5.5) moves BOTH glued walls to x = 5.5!
+        let _ = pr_b_id;
+        let (mx, my) = ed.viewport().w2s(Vec2::new(4.0, 5.5));
+        let (tx, ty) = ed.viewport().w2s(Vec2::new(5.5, 5.5));
+        ed.pointer_down(f64::from(mx), f64::from(my), false, false, &settings);
+        ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+        ed.pointer_up();
+        if let ShapeGeometry::Rect { w, .. } = ed.project.footprint(&aid).unwrap().geometry {
+            assert!((w - 5.5).abs() < 1e-5, "Room A East wall should move to 5.5, got {w}");
+        }
+        if let ShapeGeometry::Rect { x, w, .. } = ed.project.footprint(&bid).unwrap().geometry {
+            assert!(
+                (x - 5.5).abs() < 1e-5 && (w - 2.5).abs() < 1e-5,
+                "Room B West wall should move to 5.5 (w=2.5), got x={x} w={w}"
+            );
+        }
+
+        // Clicking the dashed connector midpoint with Tool::Glue cleanly unglues it!
+        ed.set_tool(Tool::Glue);
+        let (ux, uy) = ed.viewport().w2s(Vec2::new(5.5, 5.5));
+        ed.pointer_down(f64::from(ux), f64::from(uy), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.project.glues.is_empty(), "Clicking dashed glue connector with Glue tool must unglue");
+    }
+
+    #[test]
+    fn polygon_and_triangle_draggable_midpoints_normal_length_preserved_vs_shift_conforms_to_locks() {
+        use crate::geometry::HandleId;
+        use crate::model::VertexLock;
+
+        // 1. Trapezoid polygon: top edge 0->1 has length 4.0:
+        //    v0=(0,0) [AxisY], v1=(4,0) [AxisCustom along (4,0)->(5,4)], v2=(5,4) [Unlocked], v3=(0,4) [Unlocked]
+        let mut proj = Project::new_empty("PolyMidpointsTest");
+        let mut poly = Footprint::new(
+            "Trapezoid",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(4.0, 0.0),
+                    Vec2::new(5.0, 4.0),
+                    Vec2::new(0.0, 4.0),
+                ],
+            },
+        );
+        poly.set_vertex_lock(0, VertexLock::AxisY);
+        poly.set_vertex_lock(
+            1,
+            VertexLock::AxisCustom {
+                angle_rad: (4.0_f64).atan2(1.0),
+            },
+        );
+        let poly_area0 = poly.geometry.area();
+        let pid = poly.id.clone();
+
+        let mut tri = Footprint::new(
+            "TriMid",
+            ShapeGeometry::Tri {
+                v: [Vec2::new(10.0, 0.0), Vec2::new(14.0, 0.0), Vec2::new(10.0, 3.0)],
+            },
+        );
+        tri.area_lock = true;
+        tri.area_target = Some(6.0);
+        tri.set_vertex_lock(2, VertexLock::Fixed); // Apex (10,3) is Fixed; edge 0->1 is base length 4.0
+        let tid = tri.id.clone();
+
+        let pr_p = Presence::new(&pid, PresenceRole::Occupied);
+        let pr_t = Presence::new(&tid, PresenceRole::Occupied);
+        let (pr_p_id, pr_t_id) = (pr_p.id.clone(), pr_t.id.clone());
+        proj.floors[0].rooms.extend([pr_p, pr_t]);
+        proj.footprints.extend([poly, tri]);
+
+        let settings = AppSettings {
+            snap: false,
+            grid: false,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.viewport_mut().pan_x = 120.0;
+        ed.viewport_mut().pan_y = 120.0;
+        ed.viewport_mut().zoom = 40.0;
+
+        // Verify Poly vertex-edit mode exposes PolyMid handles alongside Vertex handles
+        ed.select_presence(&pr_p_id, false);
+        ed.enter_poly_vertex_edit(&pid);
+        let hs = ed.active_handles_scaled(&settings);
+        assert!(hs.iter().any(|h| h.id == HandleId::PolyMid(0)));
+        assert!(hs.iter().any(|h| h.id == HandleId::Vertex(0)));
+
+        // A. Normal midpoint drag (NO Shift, Area Unlocked) on edge 0->1 (midpoint (2,0)) to (2.5, -1.0):
+        //    Side length MUST stay strictly 4.0!
+        let (m0x, m0y) = ed.viewport().w2s(Vec2::new(2.0, 0.0));
+        let (t1x, t1y) = ed.viewport().w2s(Vec2::new(2.5, -1.0));
+        ed.pointer_down(f64::from(m0x), f64::from(m0y), false, false, &settings);
+        ed.pointer_move(f64::from(t1x), f64::from(t1y), &settings);
+        ed.pointer_up();
+        if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&pid).unwrap().geometry {
+            assert!(
+                (pts[0].dist(pts[1]) - 4.0).abs() < 1e-6,
+                "Normal midpoint drag must preserve edge length 4.0, got {}",
+                pts[0].dist(pts[1])
+            );
+            assert!(pts[0].dist(Vec2::new(0.5, -1.0)) < 1e-6);
+            assert!(pts[1].dist(Vec2::new(4.5, -1.0)) < 1e-6);
+        }
+        ed.undo();
+
+        // B. Normal midpoint CLICK-MOVE with Area LOCKED -> side length STILL stays 4.0 AND area stays exact!
+        ed.toggle_area_lock(&pid, true);
+        let (t2x, t2y) = ed.viewport().w2s(Vec2::new(2.0, -1.0));
+        ed.pointer_down(f64::from(m0x), f64::from(m0y), false, false, &settings);
+        ed.pointer_up(); // Click-move armed!
+        assert!(ed.is_click_moving_vertex());
+        ed.pointer_move(f64::from(t2x), f64::from(t2y), &settings);
+        ed.pointer_down(f64::from(t2x), f64::from(t2y), false, false, &settings);
+        ed.pointer_up();
+        let fp_after = ed.project.footprint(&pid).unwrap();
+        assert!(
+            (fp_after.geometry.area() - poly_area0).abs() < 1e-4,
+            "Locked area must stay {poly_area0}, got {}",
+            fp_after.geometry.area()
+        );
+        if let ShapeGeometry::Poly { pts } = &fp_after.geometry {
+            assert!(
+                (pts[0].dist(pts[1]) - 4.0).abs() < 1e-6,
+                "Area-locked normal midpoint drag must still preserve edge length 4.0, got {}",
+                pts[0].dist(pts[1])
+            );
+        }
+        ed.undo();
+
+        // C. SHIFT + Midpoint CLICK-MOVE (Area LOCKED):
+        //    Drag top midpoint (2,0) down to y = 2.0 while holding Shift:
+        //    v0 slides down AxisY to (0, 2.0); v1 slides along slanted AxisCustom (dx/dy = 1/4) to (4.5, 2.0)!
+        //    Wall length changes from 4.0 to 4.5, conforming to vertex locks, AND area stays exact!
+        let (t3x, t3y) = ed.viewport().w2s(Vec2::new(2.0, 2.0));
+        ed.shift_held = true;
+        ed.pointer_down(f64::from(m0x), f64::from(m0y), false, false, &settings);
+        ed.pointer_up();
+        assert!(ed.is_click_moving_vertex());
+        ed.pointer_move(f64::from(t3x), f64::from(t3y), &settings);
+        ed.pointer_down(f64::from(t3x), f64::from(t3y), false, false, &settings);
+        ed.pointer_up();
+        ed.shift_held = false;
+        let fp_shift = ed.project.footprint(&pid).unwrap();
+        assert!(
+            (fp_shift.geometry.area() - poly_area0).abs() < 1e-4,
+            "Shift midpoint drag under area lock must preserve area {poly_area0}, got {}",
+            fp_shift.geometry.area()
+        );
+        if let ShapeGeometry::Poly { pts } = &fp_shift.geometry {
+            assert!(
+                pts[0].dist(Vec2::new(0.0, 2.0)) < 1e-5,
+                "v0 must stay on AxisY -> (0, 2), got {:?}",
+                pts[0]
+            );
+            assert!(
+                pts[1].dist(Vec2::new(4.5, 2.0)) < 1e-5,
+                "v1 must slide along slanted custom axis -> (4.5, 2), got {:?}",
+                pts[1]
+            );
+            assert!(
+                (pts[0].dist(pts[1]) - 4.5).abs() < 1e-5,
+                "Shift midpoint drag must conform wall length to 4.5, got {}",
+                pts[0].dist(pts[1])
+            );
+        }
+
+        // D. Triangle midpoint drag (Area LOCKED, opposite apex Fixed):
+        //    Base edge 0->1 ((10,0)->(14,0), length 4.0) glides along its rigid iso-area rail!
+        ed.exit_poly_vertex_edit();
+        ed.select_presence(&pr_t_id, false);
+        let (tm0x, tm0y) = ed.viewport().w2s(Vec2::new(12.0, 0.0));
+        let (tm1x, tm1y) = ed.viewport().w2s(Vec2::new(13.5, 2.0));
+        ed.pointer_down(f64::from(tm0x), f64::from(tm0y), false, false, &settings);
+        ed.pointer_move(f64::from(tm1x), f64::from(tm1y), &settings);
+        ed.pointer_up();
+        let tri_after = ed.project.footprint(&tid).unwrap();
+        assert!(
+            (tri_after.geometry.area() - 6.0).abs() < 1e-5,
+            "Triangle locked area must stay 6.0, got {}",
+            tri_after.geometry.area()
+        );
+        if let ShapeGeometry::Tri { v } = tri_after.geometry {
+            assert!(
+                (v[0].dist(v[1]) - 4.0).abs() < 1e-5,
+                "Triangle midpoint drag must preserve base length 4.0, got {}",
+                v[0].dist(v[1])
+            );
+            assert!(v[2].dist(Vec2::new(10.0, 3.0)) < 1e-5, "Fixed apex must not move");
+            assert!((v[0].x - 11.5).abs() < 1e-5 && (v[0].y).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn shift_on_fixed_vertex_of_area_locked_polygon_never_moves_or_snaps_perp() {
+        use crate::model::VertexLock;
+
+        // Reproduces exact bug: area-locked polygon with vertex 0 set to Free lock (Fixed) and
+        // other vertices Unlocked, plus a slanted neighbor room nearby with Perpendicular snap ON!
+        let mut proj = Project::new_empty("ShiftFixedVertexBugTest");
+        let neighbor = Footprint::new(
+            "SlantedNeighbor",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(-12.0, -2.0),
+                    Vec2::new(-4.0, -6.0),
+                    Vec2::new(-2.0, 2.0),
+                    Vec2::new(-10.0, 4.0),
+                ],
+            },
+        );
+        let orig_pts = vec![
+            Vec2::new(2.0, 0.0),
+            Vec2::new(6.0, 4.0),
+            Vec2::new(4.0, 10.0),
+            Vec2::new(-2.0, 9.0),
+        ];
+        let mut poly = Footprint::new(
+            "LockedPoly",
+            ShapeGeometry::Poly {
+                pts: orig_pts.clone(),
+            },
+        );
+        let orig_area = poly.geometry.area();
+        poly.area_lock = true;
+        poly.area_target = Some(orig_area);
+        poly.set_vertex_lock(0, VertexLock::Fixed); // Free lock!
+        let pid = poly.id.clone();
+
+        let pr_n = Presence::new(&neighbor.id, PresenceRole::Occupied);
+        let pr_p = Presence::new(&pid, PresenceRole::Occupied);
+        let pr_p_id = pr_p.id.clone();
+        proj.floors[0].rooms.extend([pr_n, pr_p]);
+        proj.footprints.extend([neighbor, poly]);
+
+        let settings = AppSettings {
+            snap: true,
+            grid: true,
+            ..AppSettings::default()
+        };
+        let mut ed = EditorState::open(proj);
+        ed.set_canvas_size(1200.0, 800.0);
+        ed.viewport_mut().pan_x = 500.0;
+        ed.viewport_mut().pan_y = 260.0;
+        ed.viewport_mut().zoom = 25.0;
+
+        ed.select_presence(&pr_p_id, false);
+        ed.enter_poly_vertex_edit(&pid);
+        ed.shift_held = true;
+
+        let (v0x, v0y) = ed.viewport().w2s(orig_pts[0]);
+        ed.pointer_down(f64::from(v0x), f64::from(v0y), false, false, &settings);
+        // Sweep cursor across several positions including directly along neighbor perpendicular lines!
+        for target in [
+            Vec2::new(2.1, -0.3),
+            Vec2::new(1.8, -0.4),
+            Vec2::new(3.0, 1.5),
+            Vec2::new(0.0, -2.0),
+        ] {
+            let (tx, ty) = ed.viewport().w2s(target);
+            ed.pointer_move(f64::from(tx), f64::from(ty), &settings);
+            assert!(
+                ed.active_snaps.is_empty(),
+                "Pinned Fixed vertex under Shift must not trigger stray Perp/Parallel snaps"
+            );
+            if let ShapeGeometry::Poly { pts } = &ed.project.footprint(&pid).unwrap().geometry {
+                for (idx, (&a, &b)) in pts.iter().zip(orig_pts.iter()).enumerate() {
+                    assert!(
+                        a.dist(b) < 1e-9,
+                        "Vertex {idx} glitched under Shift on Fixed vertex! Expected {b:?}, got {a:?}"
+                    );
+                }
+            }
+        }
+        ed.pointer_up();
+    }
+
+    #[test]
+    fn vertex_lock_automatic_option_restores_auto_inference_and_tracks_neighbors() {
+        use crate::model::VertexLock;
+
+        let mut proj = Project::new_empty("AutoLockOptionTest");
+        // Neighbor rect with corner at (4, 0)
+        let neighbor = Footprint::new(
+            "Neighbor",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        // Triangle touching neighbor corner (4, 0) at vertex 0
+        let tri = Footprint::new(
+            "TriAuto",
+            ShapeGeometry::Tri {
+                v: [Vec2::new(4.0, 0.0), Vec2::new(8.0, 0.0), Vec2::new(4.0, 4.0)],
+            },
+        );
+        let (nid, tid) = (neighbor.id.clone(), tri.id.clone());
+        let pr_n = Presence::new(&nid, PresenceRole::Occupied);
+        let pr_t = Presence::new(&tid, PresenceRole::Occupied);
+        let pr_n_id = pr_n.id.clone();
+        proj.floors[0].rooms.extend([pr_n, pr_t]);
+        proj.footprints.extend([neighbor, tri]);
+
+        let mut ed = EditorState::open(proj);
+        ed.refresh_active_floor_auto_vertex_locks();
+
+        // Initially automatic -> detects Fixed at vertex 0 (touching neighbor corner (4,0))
+        assert_eq!(ed.project.footprint(&tid).unwrap().vertex_lock(0), VertexLock::Fixed);
+        assert!(!ed.project.footprint(&tid).unwrap().is_vertex_lock_manual(0));
+
+        // User manually overrides vertex 0 to AxisX -> stays manual even across refreshes
+        ed.set_vertex_lock(&tid, 0, VertexLock::AxisX);
+        ed.refresh_active_floor_auto_vertex_locks();
+        assert_eq!(ed.project.footprint(&tid).unwrap().vertex_lock(0), VertexLock::AxisX);
+        assert!(ed.project.footprint(&tid).unwrap().is_vertex_lock_manual(0));
+
+        // Preview shows Automatic would detect Fixed
+        assert_eq!(ed.preview_auto_vertex_lock(&tid, 0), VertexLock::Fixed);
+
+        // User selects "Automatic" in dropdown -> restores non-manual state & immediately applies Fixed!
+        ed.set_vertex_lock_automatic(&tid, 0);
+        assert!(!ed.project.footprint(&tid).unwrap().is_vertex_lock_manual(0));
+        assert_eq!(ed.project.footprint(&tid).unwrap().vertex_lock(0), VertexLock::Fixed);
+
+        // Deleting neighbor dynamically updates vertex 0 to Unlocked because it's back in Automatic mode!
+        ed.select_presence(&pr_n_id, false);
+        ed.delete_selected();
+        assert_eq!(ed.project.footprint(&tid).unwrap().vertex_lock(0), VertexLock::Unlocked);
+        assert!(!ed.project.footprint(&tid).unwrap().is_vertex_lock_manual(0));
+
+        // Undo restores neighbor & Fixed; second undo restores manual AxisX!
+        ed.undo();
+        assert_eq!(ed.project.footprint(&tid).unwrap().vertex_lock(0), VertexLock::Fixed);
+        ed.undo();
+        assert_eq!(ed.project.footprint(&tid).unwrap().vertex_lock(0), VertexLock::AxisX);
+        assert!(ed.project.footprint(&tid).unwrap().is_vertex_lock_manual(0));
     }
 
     #[test]

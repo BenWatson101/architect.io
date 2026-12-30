@@ -8,43 +8,51 @@ mod color_picker;
 mod export_preview;
 mod icons;
 mod inspector_view;
+mod media_import;
 mod messages;
 mod register_view;
+mod settings_view;
 mod theme;
 mod thumbnail;
 
 use architect_core::color::{
     hex_to_rgb, hsv_to_rgb, is_low_contrast_against_ink, is_low_contrast_hysteresis,
-    normalize_hex, rgb_to_hex, rgb_to_hsv,
+    normalize_hex, rgb_to_hex, rgb_to_hsv, PAPER_HEX,
 };
-use architect_core::editor::{EditorState, GeometryNumericEdit, Toast, Tool};
+use architect_core::editor::{EditorState, FreeDrawSnapOverride, GeometryNumericEdit, Toast, Tool};
 use architect_core::export::{
     analyze_export_layout, export_separate_files_to_dir, export_to_file, parse_scale_denominator,
     ExportOptions, ExportScale, ExportScope, PageSizePreset,
 };
 use architect_core::model::{
-    AnnotationKind, AppSettings, PresenceRole, Project, ShapeGeometry, Vec2, TEXT_SIZE_STEPS,
+    AnnotationKind, AppSettings, AutosaveInterval, Keybind, PresenceRole, Project, ShapeGeometry,
+    ShortcutAction, Vec2, TEXT_SIZE_STEPS,
 };
 use architect_core::storage::LocalStore;
 use architect_core::units::{format_length_input, parse_area, parse_length};
-use canvas_view::DraftingCanvas;
+use canvas_view::{DraftingCanvas, DraftingOverlayCanvas, DraftingUnderlayCanvas};
 use chrome_views::{
-    view_custom_axis_banner, view_empty_floor_card, view_export_modal, view_header,
-    view_help_modal, view_inline_annot_text, view_inline_canvas_rename, view_poly_context_menu,
-    view_poly_edit_banner, view_snap_menu_dropup, view_status_bar, view_toast, view_tool_rail,
-    ExportUiState, HeaderUiState, PolyContextAction, SavePillState,
+    view_custom_axis_banner, view_delete_floor_orphan_modal, view_empty_floor_card,
+    view_export_modal, view_free_draw_snap_override_menu, view_header, view_help_modal,
+    view_inline_annot_text, view_inline_canvas_rename, view_media_import_modal,
+    view_media_scale_modal, view_poly_context_menu, view_poly_edit_banner, view_snap_menu_dropup,
+    view_status_bar, view_toast, view_tool_rail, view_unsaved_leave_modal, ExportUiState,
+    HeaderUiState, PolyContextAction, SavePillState,
 };
 use export_preview::{view_export_preview_modal, ExportPreviewState};
 use iced::keyboard::{self, key::Named, Key};
-use iced::widget::{canvas, column, container, operation, row, space, stack, text_editor, Id};
+use iced::widget::{canvas, column, container, image, operation, row, space, stack, text_editor, Id};
 use iced::{event, time, window, Element, Length, Size, Subscription, Task, Theme};
 use inspector_view::{view_inspector, InspectorUiState};
+use media_import::MediaImportModalState;
 use messages::{ExportScaleChoice, GeomFieldKey, GridChoice, Message};
 use register_view::{view_register, RegisterUiState};
+use settings_view::{view_settings_modal, SettingsUiState};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-const AUTOSAVE_DEBOUNCE_MS: u64 = 600;
 const TOAST_TTL_SECS: u64 = 4;
+const KEY_SEQ_WINDOW_MS: u64 = 400;
 
 pub fn main() -> iced::Result {
     iced::application(ArchitectApp::boot, ArchitectApp::update, ArchitectApp::view)
@@ -100,6 +108,12 @@ struct PolyContextMenu {
     action: PolyContextAction,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum LeaveTarget {
+    Register,
+    CloseWindow(window::Id),
+}
+
 struct ArchitectApp {
     store: LocalStore,
     storage_dir_display: String,
@@ -113,17 +127,31 @@ struct ArchitectApp {
     inline_rename: Option<InlineCanvasRename>,
     inline_annot_text: Option<InlineAnnotText>,
     poly_context_menu: Option<PolyContextMenu>,
+    free_draw_snap_menu: Option<(f32, f32)>,
     snap_menu_open: bool,
     help_open: bool,
+    settings_open: bool,
+    settings_ui: SettingsUiState,
     export_open: bool,
     export_busy: bool,
     export_opts: ExportOptions,
     export_ui: ExportUiState,
     export_preview: ExportPreviewState,
 
+    // Imported PDF/PNG/JPG media handles + modal/calibration UI state
+    media_handles: HashMap<String, image::Handle>,
+    media_import_modal: Option<MediaImportModalState>,
+    media_scale_buf: String,
+    media_scale_err: Option<String>,
+
+    // Safety confirmation modals (Save error or manual unsaved changes, & Floor-orphan confirm)
+    unsaved_leave_prompt: Option<(LeaveTarget, Option<String>)>,
+    pending_delete_floor_orphan: Option<(String, String, Vec<String>)>,
+
     canvas_size: (f64, f64),
     ctrl_held: bool,
     shift_held: bool,
+    key_seq_buf: Option<(char, Instant)>,
 
     // Debounced autosave tracking
     last_saved_revision: u64,
@@ -139,6 +167,10 @@ impl ArchitectApp {
         let store = LocalStore::default_location();
         let storage_dir_display = store.root_dir().display().to_string();
         let (projects, settings, warnings) = store.load_or_seed();
+
+        theme::set_active_theme(settings.ui_theme);
+        let mut settings_ui = SettingsUiState::default();
+        settings_ui.sync_from_settings(&settings);
 
         let toast = warnings
             .first()
@@ -157,16 +189,26 @@ impl ArchitectApp {
                 inline_rename: None,
                 inline_annot_text: None,
                 poly_context_menu: None,
+                free_draw_snap_menu: None,
                 snap_menu_open: false,
                 help_open: false,
+                settings_open: false,
+                settings_ui,
                 export_open: false,
                 export_busy: false,
                 export_opts: ExportOptions::default(),
                 export_ui: ExportUiState::default(),
                 export_preview: ExportPreviewState::default(),
+                media_handles: HashMap::new(),
+                media_import_modal: None,
+                media_scale_buf: String::new(),
+                media_scale_err: None,
+                unsaved_leave_prompt: None,
+                pending_delete_floor_orphan: None,
                 canvas_size: (920.0, 720.0),
                 ctrl_held: false,
                 shift_held: false,
+                key_seq_buf: None,
                 last_saved_revision: 0,
                 last_saved_label: "ready".into(),
                 pending_save_since: None,
@@ -184,7 +226,7 @@ impl ArchitectApp {
     }
 
     fn theme(&self) -> Theme {
-        theme::drafting_desk_theme()
+        theme::iced_theme(self.settings.ui_theme)
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -198,7 +240,9 @@ impl ArchitectApp {
 
         let close_req = window::close_requests().map(Message::WindowCloseRequested);
 
-        let needs_tick = self.pending_save_since.is_some() || self.toast.is_some();
+        let needs_tick = (self.settings.autosave_enabled && self.pending_save_since.is_some())
+            || self.toast.is_some()
+            || self.key_seq_buf.is_some();
         let ticker = if needs_tick {
             time::every(Duration::from_millis(150)).map(|_| Message::Tick)
         } else {
@@ -224,16 +268,58 @@ impl ArchitectApp {
         }
     }
 
+    fn sync_media_handles(&mut self) {
+        let Screen::Editor(ed) = &self.screen else {
+            self.media_handles.clear();
+            return;
+        };
+        let mut live_ids: HashSet<String> = HashSet::new();
+        for fl in &ed.project.floors {
+            for an in &fl.annotations {
+                if let AnnotationKind::Media { png_base64, .. } = &an.kind {
+                    live_ids.insert(an.id.clone());
+                    if !self.media_handles.contains_key(&an.id)
+                        && let Some(h) = media_import::decode_png_base64_to_handle(png_base64)
+                    {
+                        self.media_handles.insert(an.id.clone(), h);
+                    }
+                }
+            }
+        }
+        self.media_handles.retain(|id, _| live_ids.contains(id));
+    }
+
+    fn has_unsaved_edits(&self) -> bool {
+        matches!(
+            &self.screen,
+            Screen::Editor(ed) if ed.revision != self.last_saved_revision || ed.dirty
+        )
+    }
+
     fn sync_editor_after_mutation(&mut self, resync_inspector: bool) {
+        self.sync_media_handles();
         let Screen::Editor(ed) = &self.screen else {
             return;
         };
         if ed.is_mutating_drag() {
             self.header_ui.save_pill = SavePillState::Editing;
         } else if ed.revision != self.last_saved_revision {
-            self.pending_save_since = Some(Instant::now());
-            self.header_ui.save_pill = SavePillState::Saving;
-        } else if matches!(self.header_ui.save_pill, SavePillState::Editing) {
+            if self.settings.autosave_enabled {
+                if self.settings.autosave_interval.is_instant() {
+                    self.pending_save_since = Some(Instant::now());
+                    self.header_ui.save_pill = SavePillState::Saving;
+                } else {
+                    self.pending_save_since.get_or_insert_with(Instant::now);
+                    self.header_ui.save_pill = SavePillState::Unsaved;
+                }
+            } else {
+                self.pending_save_since = None;
+                self.header_ui.save_pill = SavePillState::Unsaved;
+            }
+        } else if matches!(
+            self.header_ui.save_pill,
+            SavePillState::Editing | SavePillState::Unsaved | SavePillState::Saving
+        ) {
             self.header_ui.save_pill = SavePillState::Saved(self.last_saved_label.clone());
         }
         if resync_inspector {
@@ -241,30 +327,37 @@ impl ArchitectApp {
         }
     }
 
-    fn flush_active_project_save(&mut self) -> bool {
+    fn flush_active_project_save(&mut self) -> Result<(), String> {
         let Screen::Editor(ed) = &mut self.screen else {
-            return true;
+            return Ok(());
         };
         if ed.revision == self.last_saved_revision && !ed.dirty {
             self.pending_save_since = None;
-            return true;
+            return Ok(());
         }
 
-        match self.store.save_project(&ed.project) {
+        // Edge Case 3: Always persist `committed_project()` so an active drag or 3-click
+        // rotation preview is NEVER serialized mid-gesture to disk.
+        let snapshot = ed.committed_project().clone();
+        match self.store.save_project(&snapshot) {
             Ok(()) => {
                 ed.dirty = false;
                 self.last_saved_revision = ed.revision;
                 self.pending_save_since = None;
                 self.last_saved_label = current_hhmm();
-                self.header_ui.save_pill = SavePillState::Saved(self.last_saved_label.clone());
-                upsert_project(&mut self.projects, ed.project.clone());
-                true
+                self.header_ui.save_pill = if ed.is_mutating_drag() {
+                    SavePillState::Editing
+                } else {
+                    SavePillState::Saved(self.last_saved_label.clone())
+                };
+                upsert_project(&mut self.projects, snapshot);
+                Ok(())
             }
             Err(e) => {
                 self.pending_save_since = None;
                 self.header_ui.save_pill = SavePillState::Error(e.clone());
                 self.show_toast(Toast::error(format!("Save failed: {e}")));
-                false
+                Err(e)
             }
         }
     }
@@ -285,10 +378,35 @@ impl ArchitectApp {
         self.inline_rename = None;
         self.inline_annot_text = None;
         self.poly_context_menu = None;
+        self.free_draw_snap_menu = None;
+        self.media_import_modal = None;
+        self.media_scale_buf.clear();
+        self.media_scale_err = None;
+        self.unsaved_leave_prompt = None;
+        self.pending_delete_floor_orphan = None;
         self.help_open = false;
         self.export_open = false;
         self.export_busy = false;
         self.screen = Screen::Editor(Box::new(ed));
+        self.sync_media_handles();
+    }
+
+    fn finish_leave_to_register(&mut self) {
+        self.inline_rename = None;
+        self.inline_annot_text = None;
+        self.poly_context_menu = None;
+        self.free_draw_snap_menu = None;
+        self.snap_menu_open = false;
+        self.help_open = false;
+        self.export_open = false;
+        self.export_preview.open = false;
+        self.media_import_modal = None;
+        self.media_handles.clear();
+        self.media_scale_buf.clear();
+        self.media_scale_err = None;
+        self.unsaved_leave_prompt = None;
+        self.pending_delete_floor_orphan = None;
+        self.screen = Screen::Register;
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -458,18 +576,29 @@ impl ArchitectApp {
             // =================================================================
             Message::BackToRegister => {
                 self.apply_inspector_changes(false);
-                self.flush_active_project_save();
-                self.inline_rename = None;
-                self.inline_annot_text = None;
-                self.poly_context_menu = None;
-                self.snap_menu_open = false;
-                self.help_open = false;
-                self.export_open = false;
-                self.screen = Screen::Register;
+                if !self.settings.autosave_enabled && self.has_unsaved_edits() {
+                    self.unsaved_leave_prompt = Some((LeaveTarget::Register, None));
+                    return Task::none();
+                }
+                match self.flush_active_project_save() {
+                    Ok(()) => self.finish_leave_to_register(),
+                    Err(err) => {
+                        self.unsaved_leave_prompt = Some((LeaveTarget::Register, Some(err)));
+                    }
+                }
+                Task::none()
+            }
+            Message::ManualSave => {
+                self.apply_inspector_changes(false);
+                if matches!(self.screen, Screen::Editor(_))
+                    && self.flush_active_project_save().is_ok()
+                {
+                    self.show_toast(Toast::success("Saved"));
+                }
                 Task::none()
             }
             Message::RetrySave => {
-                if self.flush_active_project_save() {
+                if self.flush_active_project_save().is_ok() {
                     self.show_toast(Toast::success("Project saved"));
                 }
                 Task::none()
@@ -478,7 +607,7 @@ impl ArchitectApp {
                 let Screen::Editor(ed) = &self.screen else {
                     return Task::none();
                 };
-                let proj = ed.project.clone();
+                let proj = ed.committed_project().clone();
                 let suggested = format!(
                     "{}.arch.json",
                     proj.name
@@ -611,6 +740,25 @@ impl ArchitectApp {
             }
             Message::ConfirmDeleteFloor => {
                 self.inspector_ui.confirming_delete_floor = false;
+                let orphan_check = if let Screen::Editor(ed) = &self.screen {
+                    let fl = ed.active_floor_id.clone();
+                    let orphans = ed.deleting_floor_orphans_openings(&fl);
+                    if !orphans.is_empty() && ed.project.floors.len() > 1 {
+                        let name = ed
+                            .active_floor()
+                            .map(|f| f.name.clone())
+                            .unwrap_or_else(|| "Floor".into());
+                        Some((fl, name, orphans))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(info) = orphan_check {
+                    self.pending_delete_floor_orphan = Some(info);
+                    return Task::none();
+                }
                 let res = if let Screen::Editor(ed) = &mut self.screen {
                     let fl = ed.active_floor_id.clone();
                     Some(ed.delete_floor(&fl))
@@ -682,7 +830,259 @@ impl ArchitectApp {
                 self.help_open = open;
                 if open {
                     self.export_open = false;
+                    self.settings_open = false;
                 }
+                Task::none()
+            }
+            Message::ToggleSettingsModal(open) => {
+                self.settings_open = open;
+                self.settings_ui.capturing_keybind = false;
+                self.settings_ui.pending_keybind = None;
+                if open {
+                    self.help_open = false;
+                    self.export_open = false;
+                    self.snap_menu_open = false;
+                    self.free_draw_snap_menu = None;
+                    self.poly_context_menu = None;
+                    self.settings_ui.sync_from_settings(&self.settings);
+                }
+                Task::none()
+            }
+            Message::SelectSettingsTab(tab) => {
+                self.settings_ui.tab = tab;
+                self.settings_ui.capturing_keybind = false;
+                self.settings_ui.pending_keybind = None;
+                Task::none()
+            }
+            Message::ToggleAutosave(enabled) => {
+                self.settings.autosave_enabled = enabled;
+                self.save_settings();
+                if enabled {
+                    if self.has_unsaved_edits() {
+                        self.pending_save_since = Some(Instant::now());
+                        self.header_ui.save_pill = if self.settings.autosave_interval.is_instant() {
+                            SavePillState::Saving
+                        } else {
+                            SavePillState::Unsaved
+                        };
+                    }
+                    self.show_toast(Toast::info(format!(
+                        "Auto-save enabled ({})",
+                        self.settings.autosave_interval.label()
+                    )));
+                } else {
+                    self.pending_save_since = None;
+                    if self.has_unsaved_edits() {
+                        self.header_ui.save_pill = SavePillState::Unsaved;
+                    }
+                    let save_sc = self.settings.keybinds.primary_label(ShortcutAction::Save);
+                    let hint = if save_sc.is_empty() {
+                        "Auto-save off — use the Save button in the top bar".into()
+                    } else {
+                        format!("Auto-save off — use Save or {save_sc}")
+                    };
+                    self.show_toast(Toast::info(hint));
+                }
+                Task::none()
+            }
+            Message::SetAutosaveInterval(mut interval) => {
+                interval.sanitize();
+                self.settings.autosave_interval = interval;
+                if let AutosaveInterval::Custom { seconds } = interval {
+                    self.settings_ui.custom_autosave_buf = seconds.to_string();
+                    self.settings_ui.custom_autosave_invalid = false;
+                }
+                self.save_settings();
+                if self.settings.autosave_enabled && self.has_unsaved_edits() {
+                    self.pending_save_since = Some(Instant::now());
+                    self.header_ui.save_pill = if interval.is_instant() {
+                        SavePillState::Saving
+                    } else {
+                        SavePillState::Unsaved
+                    };
+                }
+                Task::none()
+            }
+            Message::CustomAutosaveSecsChanged(s) => {
+                self.settings_ui.custom_autosave_buf = s;
+                self.settings_ui.custom_autosave_invalid = false;
+                Task::none()
+            }
+            Message::CommitCustomAutosaveSecs => {
+                match self.settings_ui.custom_autosave_buf.trim().parse::<u64>() {
+                    Ok(secs) if (1..=3600).contains(&secs) => {
+                        self.settings_ui.custom_autosave_invalid = false;
+                        let interval = AutosaveInterval::Custom { seconds: secs };
+                        self.settings.autosave_interval = interval;
+                        self.save_settings();
+                        if self.settings.autosave_enabled && self.has_unsaved_edits() {
+                            self.pending_save_since = Some(Instant::now());
+                            self.header_ui.save_pill = SavePillState::Unsaved;
+                        }
+                        self.show_toast(Toast::info(format!(
+                            "Auto-save interval set to {}",
+                            interval.label()
+                        )));
+                    }
+                    _ => {
+                        self.settings_ui.custom_autosave_invalid = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::SetUiTheme(ui_theme) => {
+                self.settings.ui_theme = ui_theme;
+                theme::set_active_theme(ui_theme);
+                self.save_settings();
+                Task::none()
+            }
+            Message::SetCanvasBgPreset(hex) => {
+                if let Some(norm) = normalize_hex(&hex) {
+                    self.settings.canvas_bg_hex = norm.clone();
+                    self.settings_ui.canvas_hex_buf = norm;
+                    self.settings_ui.canvas_hex_invalid = false;
+                    self.save_settings();
+                }
+                Task::none()
+            }
+            Message::CanvasBgHexChanged(raw) => {
+                self.settings_ui.canvas_hex_buf = raw.clone();
+                if let Some(norm) = normalize_hex(&raw) {
+                    self.settings.canvas_bg_hex = norm;
+                    self.settings_ui.canvas_hex_invalid = false;
+                    self.save_settings();
+                } else {
+                    self.settings_ui.canvas_hex_invalid = !raw.trim().is_empty();
+                }
+                Task::none()
+            }
+            Message::ResetCanvasBg => {
+                self.settings.canvas_bg_hex = PAPER_HEX.to_string();
+                self.settings_ui.canvas_hex_buf = PAPER_HEX.to_string();
+                self.settings_ui.canvas_hex_invalid = false;
+                self.save_settings();
+                Task::none()
+            }
+            Message::KeybindSearchChanged(s) => {
+                self.settings_ui.keybind_search = s;
+                Task::none()
+            }
+            Message::KeybindFilterChanged(f) => {
+                self.settings_ui.keybind_filter = f;
+                Task::none()
+            }
+            Message::SelectKeybindAction(action) => {
+                self.settings_ui.selected_action = action;
+                self.settings_ui.selected_chip = self
+                    .settings
+                    .keybinds
+                    .bindings_for(action)
+                    .first()
+                    .cloned();
+                self.settings_ui.capturing_keybind = false;
+                self.settings_ui.pending_keybind = None;
+                Task::none()
+            }
+            Message::SelectKeybindChip(kb) => {
+                self.settings_ui.selected_chip = Some(kb);
+                Task::none()
+            }
+            Message::ToggleKeybindCapture => {
+                self.settings_ui.capturing_keybind = !self.settings_ui.capturing_keybind;
+                if self.settings_ui.capturing_keybind {
+                    self.settings_ui.pending_keybind = None;
+                }
+                Task::none()
+            }
+            Message::ClearCapturedKeybind => {
+                self.settings_ui.pending_keybind = None;
+                self.settings_ui.capturing_keybind = false;
+                Task::none()
+            }
+            Message::AssignCapturedKeybind => {
+                if let Some(kb) = self.settings_ui.pending_keybind.take()
+                    && kb.is_valid()
+                {
+                    let action = self.settings_ui.selected_action;
+                    let moved = self.settings.keybinds.assign(action, kb.clone());
+                    self.settings_ui.selected_chip = Some(kb.clone());
+                    self.settings_ui.capturing_keybind = false;
+                    self.save_settings();
+                    if moved.is_empty() {
+                        self.show_toast(Toast::success(format!(
+                            "Assigned {} to {}",
+                            kb.display(),
+                            action.label()
+                        )));
+                    } else {
+                        let old_names: Vec<&str> = moved.iter().map(|a| a.label()).collect();
+                        self.show_toast(Toast::info(format!(
+                            "Moved {} from {} to {}",
+                            kb.display(),
+                            old_names.join(", "),
+                            action.label()
+                        )));
+                    }
+                }
+                Task::none()
+            }
+            Message::RemoveSelectedKeybind => {
+                let action = self.settings_ui.selected_action;
+                let target = self.settings_ui.selected_chip.clone().or_else(|| {
+                    self.settings
+                        .keybinds
+                        .bindings_for(action)
+                        .last()
+                        .cloned()
+                });
+                if let Some(kb) = target
+                    && self.settings.keybinds.remove(action, &kb)
+                {
+                    self.settings_ui.selected_chip = self
+                        .settings
+                        .keybinds
+                        .bindings_for(action)
+                        .first()
+                        .cloned();
+                    self.save_settings();
+                    self.show_toast(Toast::info(format!(
+                        "Removed {} from {}",
+                        kb.display(),
+                        action.label()
+                    )));
+                }
+                Task::none()
+            }
+            Message::ResetSelectedKeybind => {
+                let action = self.settings_ui.selected_action;
+                self.settings.keybinds.reset_action(action);
+                self.settings_ui.selected_chip = self
+                    .settings
+                    .keybinds
+                    .bindings_for(action)
+                    .first()
+                    .cloned();
+                self.settings_ui.pending_keybind = None;
+                self.settings_ui.capturing_keybind = false;
+                self.save_settings();
+                self.show_toast(Toast::info(format!(
+                    "Reset shortcuts for {}",
+                    action.label()
+                )));
+                Task::none()
+            }
+            Message::ResetAllKeybinds => {
+                self.settings.keybinds.reset_all();
+                self.settings_ui.selected_chip = self
+                    .settings
+                    .keybinds
+                    .bindings_for(self.settings_ui.selected_action)
+                    .first()
+                    .cloned();
+                self.settings_ui.pending_keybind = None;
+                self.settings_ui.capturing_keybind = false;
+                self.save_settings();
+                self.show_toast(Toast::success("All keyboard shortcuts reset to defaults"));
                 Task::none()
             }
             Message::ToggleExportModal(open) => {
@@ -1012,6 +1412,7 @@ impl ArchitectApp {
                 self.inline_rename = None;
                 self.inline_annot_text = None;
                 self.poly_context_menu = None;
+                self.free_draw_snap_menu = None;
                 self.inspector_ui.close_transient_popovers();
                 if tool.is_annotation() && !self.settings.show_annotations {
                     self.settings.show_annotations = true;
@@ -1210,23 +1611,42 @@ impl ArchitectApp {
                 self.inline_rename = None;
                 self.inline_annot_text = None;
                 self.poly_context_menu = None;
+                self.free_draw_snap_menu = None;
                 self.inspector_ui.close_transient_popovers();
                 let mut open_text_at: Option<Vec2> = None;
                 let mut open_lock_menu: Option<PolyContextAction> = None;
+                let mut just_ready_media_scale = false;
                 let toast = if let Screen::Editor(ed) = &mut self.screen {
                     ed.set_canvas_size(self.canvas_size.0, self.canvas_size.1);
-                    if !middle && !ed.space_held && ed.pending_custom_axis_lock.is_some() {
+                    let was_scale_ready = ed
+                        .media_scale_draft
+                        .as_ref()
+                        .is_some_and(|d| d.p1.is_some() && d.p2.is_some());
+                    let out = if !middle && !ed.space_held && ed.pending_custom_axis_lock.is_some() {
                         ed.handle_custom_axis_pick_click(f64::from(x), f64::from(y))
                     } else if !middle
                         && !ed.space_held
+                        && ed.media_place_preview.is_none()
+                        && ed.media_scale_draft.is_none()
                         && let Some(badge) =
                             ed.hit_test_vertex_lock_badge(f64::from(x), f64::from(y))
                     {
+                        let can_remove_vertex = ed
+                            .project
+                            .footprint(&badge.fp_id)
+                            .and_then(|fp| match &fp.geometry {
+                                ShapeGeometry::Poly { pts } => Some(pts.len() > 3),
+                                _ => None,
+                            });
+                        let auto_detected =
+                            ed.preview_auto_vertex_lock(&badge.fp_id, badge.vertex_idx);
                         open_lock_menu = Some(PolyContextAction::VertexLockMenu {
                             fp_id: badge.fp_id,
                             vertex_idx: badge.vertex_idx,
                             current_lock: badge.lock,
-                            can_remove_vertex: None,
+                            is_manual: badge.is_manual,
+                            auto_detected,
+                            can_remove_vertex,
                         });
                         None
                     } else {
@@ -1239,12 +1659,23 @@ impl ArchitectApp {
                         );
                         open_text_at = ed.pending_text_placement.take();
                         t
-                    }
+                    };
+                    let is_scale_ready = ed
+                        .media_scale_draft
+                        .as_ref()
+                        .is_some_and(|d| d.p1.is_some() && d.p2.is_some());
+                    just_ready_media_scale = !was_scale_ready && is_scale_ready;
+                    out
                 } else {
                     None
                 };
                 self.maybe_toast(toast);
                 self.sync_editor_after_mutation(true);
+                if just_ready_media_scale {
+                    self.media_scale_buf.clear();
+                    self.media_scale_err = None;
+                    return operation::focus(Id::new("media-scale-dist-input"));
+                }
                 if let Some(action) = open_lock_menu {
                     self.poly_context_menu = Some(PolyContextMenu {
                         screen_x: x,
@@ -1334,7 +1765,7 @@ impl ArchitectApp {
                                 ed.enter_poly_vertex_edit(&fp.id);
                                 self.inspector_ui.sync_from_anchor(ed, &self.settings);
                                 self.show_toast(Toast::info(
-                                    "Vertex edit mode: drag vertices, right-click edge to add, right-click vertex to remove",
+                                    "Vertex edit mode: drag or click-move vertices, left-click lock icons to lock/remove, right-click edge to add",
                                 ));
                                 return Task::none();
                             }
@@ -1355,35 +1786,27 @@ impl ArchitectApp {
             Message::CanvasRightClick {
                 x,
                 y,
+                shift,
                 canvas_w,
                 canvas_h,
             } => {
                 self.canvas_size = (f64::from(canvas_w), f64::from(canvas_h));
                 self.poly_context_menu = None;
+                self.free_draw_snap_menu = None;
+                if (shift || self.shift_held)
+                    && let Screen::Editor(ed) = &mut self.screen
+                    && ed.supports_snap_override()
+                {
+                    ed.promote_active_drag_to_click_move();
+                    self.free_draw_snap_menu = Some((x, y));
+                    return Task::none();
+                }
                 if let Screen::Editor(ed) = &self.screen
                     && let Some(fp_id) = ed.editing_poly_fp_id.clone()
                 {
-                    if let Some(vi) = ed.hit_test_poly_vertex(f64::from(x), f64::from(y)) {
-                        let (can_remove, current_lock) = ed
-                            .project
-                            .footprint(&fp_id)
-                            .map(|fp| {
-                                (
-                                    matches!(&fp.geometry, ShapeGeometry::Poly { pts } if pts.len() > 3),
-                                    fp.vertex_lock(vi),
-                                )
-                            })
-                            .unwrap_or((false, architect_core::model::VertexLock::Unlocked));
-                        self.poly_context_menu = Some(PolyContextMenu {
-                            screen_x: x,
-                            screen_y: y,
-                            action: PolyContextAction::VertexLockMenu {
-                                fp_id,
-                                vertex_idx: vi,
-                                current_lock,
-                                can_remove_vertex: Some(can_remove),
-                            },
-                        });
+                    if ed.hit_test_poly_vertex(f64::from(x), f64::from(y)).is_some() {
+                        // Right-clicking a free-draw vertex intentionally does nothing;
+                        // left-click its lock badge icon to edit vertex locks or remove vertex.
                     } else if let Some((edge_i, proj_world)) =
                         ed.hit_test_poly_edge(f64::from(x), f64::from(y))
                     {
@@ -1399,22 +1822,9 @@ impl ArchitectApp {
                         });
                     }
                 } else if let Screen::Editor(ed) = &self.screen {
-                    if let Some((fp_id, vi)) = ed.hit_test_tri_vertex(f64::from(x), f64::from(y)) {
-                        let current_lock = ed
-                            .project
-                            .footprint(&fp_id)
-                            .map(|fp| fp.vertex_lock(vi))
-                            .unwrap_or_default();
-                        self.poly_context_menu = Some(PolyContextMenu {
-                            screen_x: x,
-                            screen_y: y,
-                            action: PolyContextAction::VertexLockMenu {
-                                fp_id,
-                                vertex_idx: vi,
-                                current_lock,
-                                can_remove_vertex: None,
-                            },
-                        });
+                    if ed.hit_test_tri_vertex(f64::from(x), f64::from(y)).is_some() {
+                        // Right-clicking a triangle vertex intentionally does nothing;
+                        // left-click its lock badge icon to edit vertex locks.
                     } else if let Some((annot_id, vi, can_remove)) =
                         ed.hit_test_selected_line_vertex(f64::from(x), f64::from(y))
                     {
@@ -1513,7 +1923,7 @@ impl ArchitectApp {
             }
 
             // =================================================================
-            // COPY & PASTE (REVIT-STYLE GHOST OUTLINE PLACEMENT)
+            // COPY & PASTE (GHOST OUTLINE PLACEMENT)
             // =================================================================
             Message::CopySelection => {
                 self.apply_inspector_changes(false);
@@ -1530,6 +1940,7 @@ impl ArchitectApp {
                 self.inline_rename = None;
                 self.inline_annot_text = None;
                 self.poly_context_menu = None;
+                self.free_draw_snap_menu = None;
                 self.inspector_ui.close_transient_popovers();
                 let toast = if let Screen::Editor(ed) = &mut self.screen {
                     ed.set_canvas_size(self.canvas_size.0, self.canvas_size.1);
@@ -1538,6 +1949,260 @@ impl ArchitectApp {
                     None
                 };
                 self.maybe_toast(toast);
+                Task::none()
+            }
+
+            // =================================================================
+            // SINGLE-VERTEX FREE-DRAW SNAP OVERRIDES (SHIFT + RIGHT-CLICK / M2P)
+            // =================================================================
+            Message::SelectFreeDrawSnapOverride(override_opt) => {
+                self.free_draw_snap_menu = None;
+                let toast = if let Screen::Editor(ed) = &mut self.screen {
+                    let seeded = match override_opt {
+                        Some(FreeDrawSnapOverride::MidBetweenTwoPoints { first_pt, .. }) => {
+                            let cur = ed.cursor_world.unwrap_or(Vec2::ZERO);
+                            Some(FreeDrawSnapOverride::MidBetweenTwoPoints {
+                                first_pt,
+                                preview_pt: cur,
+                            })
+                        }
+                        other => other,
+                    };
+                    let t = ed.set_free_draw_snap_override(seeded);
+                    ed.refresh_active_gesture(&self.settings);
+                    t
+                } else {
+                    None
+                };
+                self.maybe_toast(toast);
+                Task::none()
+            }
+            Message::CloseFreeDrawSnapMenu => {
+                self.free_draw_snap_menu = None;
+                Task::none()
+            }
+
+            // =================================================================
+            // IMPORTED MEDIA (PDF / PNG / JPG ANNOTATIONS)
+            // =================================================================
+            Message::OpenImportMedia => {
+                self.apply_inspector_changes(false);
+                if !matches!(self.screen, Screen::Editor(_)) {
+                    return Task::none();
+                }
+                let picked = rfd::FileDialog::new()
+                    .set_title("Import PDF, PNG, or JPG")
+                    .add_filter("PDF & Images", &["pdf", "png", "jpg", "jpeg"])
+                    .pick_file();
+                if let Some(path) = picked {
+                    match media_import::load_import_file(&path) {
+                        Ok(modal) => {
+                            self.help_open = false;
+                            self.export_open = false;
+                            self.export_preview.open = false;
+                            self.free_draw_snap_menu = None;
+                            self.poly_context_menu = None;
+                            self.media_import_modal = Some(modal);
+                        }
+                        Err(e) => self.show_toast(Toast::error(e)),
+                    }
+                }
+                Task::none()
+            }
+            Message::ImportMediaPrevPage => {
+                if let Some(modal) = &mut self.media_import_modal
+                    && let media_import::ImportSourceKind::Pdf { selected_page, .. } = modal.kind
+                    && selected_page > 0
+                {
+                    modal.select_pdf_page(selected_page - 1);
+                }
+                Task::none()
+            }
+            Message::ImportMediaNextPage => {
+                if let Some(modal) = &mut self.media_import_modal
+                    && let media_import::ImportSourceKind::Pdf {
+                        selected_page,
+                        page_count,
+                        ..
+                    } = modal.kind
+                    && selected_page + 1 < page_count
+                {
+                    modal.select_pdf_page(selected_page + 1);
+                }
+                Task::none()
+            }
+            Message::ImportMediaConfirm => {
+                if let Some(modal) = self.media_import_modal.take() {
+                    if !self.settings.show_annotations {
+                        self.settings.show_annotations = true;
+                        self.save_settings();
+                    }
+                    let name = modal.display_name();
+                    if let Screen::Editor(ed) = &mut self.screen {
+                        ed.set_canvas_size(self.canvas_size.0, self.canvas_size.1);
+                        ed.begin_media_placement(
+                            name,
+                            modal.preview.png_base64,
+                            modal.preview.px_w,
+                            modal.preview.px_h,
+                        );
+                    }
+                    self.show_toast(Toast::info(
+                        "Move cursor to position media, then left-click to place (Esc to cancel)",
+                    ));
+                }
+                Task::none()
+            }
+            Message::ImportMediaCancel => {
+                self.media_import_modal = None;
+                Task::none()
+            }
+            Message::SetMediaTransparency(transp_pct) => {
+                let opacity = (1.0 - transp_pct / 100.0).clamp(0.05, 1.0);
+                if let Screen::Editor(ed) = &mut self.screen
+                    && let Some(id) = ed.anchor_annotation_id().map(str::to_string)
+                {
+                    ed.set_media_opacity(&id, opacity);
+                }
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::ReorderMedia(action) => {
+                let toast = if let Screen::Editor(ed) = &mut self.screen {
+                    ed.anchor_annotation_id()
+                        .map(str::to_string)
+                        .and_then(|id| ed.reorder_media(&id, action))
+                } else {
+                    None
+                };
+                self.maybe_toast(toast);
+                self.sync_editor_after_mutation(false);
+                Task::none()
+            }
+            Message::BeginMediaScale => {
+                self.apply_inspector_changes(false);
+                self.media_scale_buf.clear();
+                self.media_scale_err = None;
+                let toast = if let Screen::Editor(ed) = &mut self.screen {
+                    ed.anchor_annotation_id()
+                        .map(str::to_string)
+                        .and_then(|id| ed.begin_media_scale(&id))
+                } else {
+                    None
+                };
+                self.maybe_toast(toast);
+                Task::none()
+            }
+            Message::MediaScaleDistChanged(s) => {
+                self.media_scale_buf = s;
+                self.media_scale_err = None;
+                Task::none()
+            }
+            Message::SubmitMediaScaleDist => {
+                let Some(meters) = parse_length(&self.media_scale_buf, self.settings.unit) else {
+                    self.media_scale_err =
+                        Some("Enter a valid length (e.g. 2m, 250cm, 8ft)".into());
+                    return operation::focus(Id::new("media-scale-dist-input"));
+                };
+                if meters <= 0.01 {
+                    self.media_scale_err = Some("Distance must be greater than 1 cm".into());
+                    return operation::focus(Id::new("media-scale-dist-input"));
+                }
+                let res = if let Screen::Editor(ed) = &mut self.screen {
+                    Some(ed.apply_media_scale_distance(meters))
+                } else {
+                    None
+                };
+                if let Some(r) = res {
+                    match r {
+                        Ok(t) => {
+                            self.media_scale_buf.clear();
+                            self.media_scale_err = None;
+                            self.show_toast(t);
+                            self.sync_editor_after_mutation(true);
+                        }
+                        Err(e) => {
+                            self.media_scale_err = Some(e);
+                            return operation::focus(Id::new("media-scale-dist-input"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::CancelMediaScale => {
+                self.media_scale_buf.clear();
+                self.media_scale_err = None;
+                if let Screen::Editor(ed) = &mut self.screen
+                    && ed.cancel_media_scale()
+                {
+                    self.show_toast(Toast::info("Media scale cancelled"));
+                }
+                Task::none()
+            }
+
+            // =================================================================
+            // SAVE-FAILURE LEAVE PROMPT (EDGE CASE 2) & FLOOR-ORPHAN CONFIRM (EDGE CASE 19)
+            // =================================================================
+            Message::UnsavedRetrySave => {
+                let Some((target, _)) = self.unsaved_leave_prompt.clone() else {
+                    return Task::none();
+                };
+                match self.flush_active_project_save() {
+                    Ok(()) => {
+                        self.unsaved_leave_prompt = None;
+                        match target {
+                            LeaveTarget::Register => {
+                                self.finish_leave_to_register();
+                                Task::none()
+                            }
+                            LeaveTarget::CloseWindow(id) => window::close(id),
+                        }
+                    }
+                    Err(err) => {
+                        self.unsaved_leave_prompt = Some((target, Some(err)));
+                        Task::none()
+                    }
+                }
+            }
+            Message::UnsavedSaveCopyAs => self.update(Message::SaveCopyDialog),
+            Message::UnsavedDiscardAndLeave => {
+                let Some((target, _)) = self.unsaved_leave_prompt.take() else {
+                    return Task::none();
+                };
+                match target {
+                    LeaveTarget::Register => {
+                        self.finish_leave_to_register();
+                        Task::none()
+                    }
+                    LeaveTarget::CloseWindow(id) => window::close(id),
+                }
+            }
+            Message::UnsavedCancelLeave => {
+                self.unsaved_leave_prompt = None;
+                Task::none()
+            }
+            Message::ConfirmDeleteFloorOrphan => {
+                let Some((fl_id, _, _)) = self.pending_delete_floor_orphan.take() else {
+                    return Task::none();
+                };
+                let res = if let Screen::Editor(ed) = &mut self.screen {
+                    Some(ed.delete_floor(&fl_id))
+                } else {
+                    None
+                };
+                if let Some(r) = res {
+                    match r {
+                        Ok(t) => {
+                            self.show_toast(t);
+                            self.sync_editor_after_mutation(true);
+                        }
+                        Err(e) => self.show_toast(Toast::error(e)),
+                    }
+                }
+                Task::none()
+            }
+            Message::CancelDeleteFloorOrphan => {
+                self.pending_delete_floor_orphan = None;
                 Task::none()
             }
 
@@ -1623,6 +2288,17 @@ impl ArchitectApp {
                 self.poly_context_menu = None;
                 let toast = if let Screen::Editor(ed) = &mut self.screen {
                     ed.set_vertex_lock(&fp_id, vertex_idx, lock)
+                } else {
+                    None
+                };
+                self.maybe_toast(toast);
+                self.sync_editor_after_mutation(true);
+                Task::none()
+            }
+            Message::SetVertexLockAutomatic { fp_id, vertex_idx } => {
+                self.poly_context_menu = None;
+                let toast = if let Screen::Editor(ed) = &mut self.screen {
+                    ed.set_vertex_lock_automatic(&fp_id, vertex_idx)
                 } else {
                     None
                 };
@@ -2334,20 +3010,46 @@ impl ArchitectApp {
             // =================================================================
             Message::KeyboardEvent { event, captured } => self.handle_keyboard(event, captured),
             Message::Tick => {
-                if let Some(since) = self.pending_save_since
-                    && since.elapsed() >= Duration::from_millis(AUTOSAVE_DEBOUNCE_MS) {
-                        self.flush_active_project_save();
+                if self.settings.autosave_enabled
+                    && let Some(since) = self.pending_save_since
+                    && since.elapsed()
+                        >= Duration::from_millis(self.settings.autosave_interval.delay_ms())
+                {
+                    let _ = self.flush_active_project_save();
+                }
+                if let Some((first_ch, pressed_at)) = self.key_seq_buf
+                    && pressed_at.elapsed() >= Duration::from_millis(KEY_SEQ_WINDOW_MS)
+                {
+                    self.key_seq_buf = None;
+                    let key_s = first_ch.to_string();
+                    if let Some(action) = self
+                        .settings
+                        .keybinds
+                        .match_key(false, false, false, &key_s)
+                    {
+                        return self.execute_shortcut_action(action);
                     }
+                }
                 if let Some((_, shown_at)) = &self.toast
-                    && shown_at.elapsed() >= Duration::from_secs(TOAST_TTL_SECS) {
-                        self.toast = None;
-                    }
+                    && shown_at.elapsed() >= Duration::from_secs(TOAST_TTL_SECS)
+                {
+                    self.toast = None;
+                }
                 Task::none()
             }
             Message::WindowCloseRequested(id) => {
                 self.apply_inspector_changes(false);
-                self.flush_active_project_save();
-                window::close(id)
+                if !self.settings.autosave_enabled && self.has_unsaved_edits() {
+                    self.unsaved_leave_prompt = Some((LeaveTarget::CloseWindow(id), None));
+                    return Task::none();
+                }
+                match self.flush_active_project_save() {
+                    Ok(()) => window::close(id),
+                    Err(err) => {
+                        self.unsaved_leave_prompt = Some((LeaveTarget::CloseWindow(id), Some(err)));
+                        Task::none()
+                    }
+                }
             }
         }
     }
@@ -2402,12 +3104,6 @@ impl ArchitectApp {
                 GeomFieldKey::CircleCx,
                 GeomFieldKey::CircleCy,
                 GeomFieldKey::CircleR,
-                GeomFieldKey::TriX(0),
-                GeomFieldKey::TriY(0),
-                GeomFieldKey::TriX(1),
-                GeomFieldKey::TriY(1),
-                GeomFieldKey::TriX(2),
-                GeomFieldKey::TriY(2),
                 GeomFieldKey::LX,
                 GeomFieldKey::LY,
                 GeomFieldKey::LW,
@@ -2416,6 +3112,76 @@ impl ArchitectApp {
                 GeomFieldKey::LLegH,
                 GeomFieldKey::RotationDeg,
             ];
+
+            // Edge Case 8: Batch Triangle (TriX(i), TriY(i)) into ONE atomic TriVertex edit
+            // per vertex so editing both coordinates together never transiently fails collinearity.
+            for i in 0..3 {
+                let kx = GeomFieldKey::TriX(i);
+                let ky = GeomFieldKey::TriY(i);
+                let dx = self.inspector_ui.geom_dirty.contains(&kx);
+                let dy = self.inspector_ui.geom_dirty.contains(&ky);
+                if !dx && !dy {
+                    continue;
+                }
+                let mut parse_ok = true;
+                let mut x_val = None;
+                let mut y_val = None;
+                if dx {
+                    let raw = self.inspector_ui.geom_bufs.get(&kx).cloned().unwrap_or_default();
+                    let was_inv = self.inspector_ui.geom_invalid.get(&kx).copied().unwrap_or(false);
+                    if let Some(m) = parse_length(&raw, self.settings.unit) {
+                        x_val = Some(m);
+                    } else {
+                        self.inspector_ui.geom_invalid.insert(kx, true);
+                        record_error("Enter a valid dimension".to_string(), was_inv);
+                        parse_ok = false;
+                    }
+                }
+                if dy {
+                    let raw = self.inspector_ui.geom_bufs.get(&ky).cloned().unwrap_or_default();
+                    let was_inv = self.inspector_ui.geom_invalid.get(&ky).copied().unwrap_or(false);
+                    if let Some(m) = parse_length(&raw, self.settings.unit) {
+                        y_val = Some(m);
+                    } else {
+                        self.inspector_ui.geom_invalid.insert(ky, true);
+                        record_error("Enter a valid dimension".to_string(), was_inv);
+                        parse_ok = false;
+                    }
+                }
+                if parse_ok {
+                    let edit = GeometryNumericEdit::TriVertex {
+                        index: i,
+                        x: x_val,
+                        y: y_val,
+                    };
+                    match ed.apply_geometry_numeric(&fp_id, edit) {
+                        Ok(opt_t) => {
+                            if dx {
+                                self.inspector_ui.geom_dirty.remove(&kx);
+                                self.inspector_ui.geom_invalid.insert(kx, false);
+                            }
+                            if dy {
+                                self.inspector_ui.geom_dirty.remove(&ky);
+                                self.inspector_ui.geom_invalid.insert(ky, false);
+                            }
+                            if let Some(t) = opt_t {
+                                info_toast = Some(t);
+                            }
+                        }
+                        Err(e) => {
+                            let was_inv = (dx && self.inspector_ui.geom_invalid.get(&kx).copied().unwrap_or(false))
+                                || (dy && self.inspector_ui.geom_invalid.get(&ky).copied().unwrap_or(false));
+                            if dx {
+                                self.inspector_ui.geom_invalid.insert(kx, true);
+                            }
+                            if dy {
+                                self.inspector_ui.geom_invalid.insert(ky, true);
+                            }
+                            record_error(e, was_inv);
+                        }
+                    }
+                }
+            }
 
             for &key in GEOM_ORDER {
                 if !self.inspector_ui.geom_dirty.contains(&key) {
@@ -2448,23 +3214,15 @@ impl ArchitectApp {
                         GeomFieldKey::CircleCx => GeometryNumericEdit::CircleCx(meters),
                         GeomFieldKey::CircleCy => GeometryNumericEdit::CircleCy(meters),
                         GeomFieldKey::CircleR => GeometryNumericEdit::CircleR(meters),
-                        GeomFieldKey::TriX(i) => GeometryNumericEdit::TriVertex {
-                            index: i,
-                            x: Some(meters),
-                            y: None,
-                        },
-                        GeomFieldKey::TriY(i) => GeometryNumericEdit::TriVertex {
-                            index: i,
-                            x: None,
-                            y: Some(meters),
-                        },
                         GeomFieldKey::LX => GeometryNumericEdit::LX(meters),
                         GeomFieldKey::LY => GeometryNumericEdit::LY(meters),
                         GeomFieldKey::LW => GeometryNumericEdit::LW(meters),
                         GeomFieldKey::LH => GeometryNumericEdit::LH(meters),
                         GeomFieldKey::LLegW => GeometryNumericEdit::LLegW(meters),
                         GeomFieldKey::LLegH => GeometryNumericEdit::LLegH(meters),
-                        GeomFieldKey::RotationDeg => unreachable!(),
+                        GeomFieldKey::TriX(_) | GeomFieldKey::TriY(_) | GeomFieldKey::RotationDeg => {
+                            unreachable!()
+                        }
                     })
                 } else {
                     Err("Enter a valid dimension".to_string())
@@ -2671,7 +3429,7 @@ impl ArchitectApp {
                 }
             }
 
-            // Text leader vertical attachment (Revit-style Top / Middle / Bottom)
+            // Text leader vertical attachment (Top / Middle / Bottom)
             if let Some(attach) = self.inspector_ui.pending_annot_leader_attach.take() {
                 if has_annot_sel {
                     ed.set_selected_annotations_text_leader_attach(attach);
@@ -2816,6 +3574,39 @@ impl ArchitectApp {
                     return self.handle_escape();
                 }
 
+                // Live keyboard shortcut capture inside Settings -> Keyboard Shortcuts!
+                if self.settings_open && self.settings_ui.capturing_keybind {
+                    if let Some(tok) = key_to_token(&key) {
+                        let plain_alnum = !ctrl
+                            && !modifiers.alt()
+                            && !modifiers.shift()
+                            && tok.len() == 1
+                            && tok.bytes().all(|b| b.is_ascii_alphanumeric());
+                        if plain_alnum {
+                            if let Some(prev) = &self.settings_ui.pending_keybind
+                                && !prev.ctrl
+                                && !prev.alt
+                                && !prev.shift
+                                && prev.key.len() == 1
+                                && prev.key.bytes().all(|b| b.is_ascii_alphanumeric())
+                            {
+                                let seq = format!("{}{}", prev.key, tok);
+                                self.settings_ui.pending_keybind = Some(Keybind::single(seq));
+                                self.settings_ui.capturing_keybind = false;
+                            } else {
+                                self.settings_ui.pending_keybind = Some(Keybind::single(tok));
+                            }
+                        } else {
+                            let kb = Keybind::new(ctrl, modifiers.shift(), modifiers.alt(), tok);
+                            if kb.is_valid() {
+                                self.settings_ui.pending_keybind = Some(kb);
+                                self.settings_ui.capturing_keybind = false;
+                            }
+                        }
+                    }
+                    return Task::none();
+                }
+
                 // Ctrl+Enter submits the floating multiline inline text annotation editor
                 // (while plain Enter inserts a newline inside the text_editor).
                 if self.inline_annot_text.is_some()
@@ -2865,103 +3656,208 @@ impl ArchitectApp {
                     return Task::none();
                 }
 
-                if self.help_open || self.export_open {
+                if self.help_open
+                    || self.settings_open
+                    || self.export_open
+                    || self.media_import_modal.is_some()
+                    || self.unsaved_leave_prompt.is_some()
+                    || self.pending_delete_floor_orphan.is_some()
+                {
                     return Task::none();
                 }
 
+                if let Screen::Editor(ed) = &self.screen
+                    && ed
+                        .media_scale_draft
+                        .as_ref()
+                        .is_some_and(|d| d.p1.is_some() && d.p2.is_some())
+                {
+                    return Task::none();
+                }
+
+                // Allow OpenSettings shortcut from Register screen too!
                 if !matches!(self.screen, Screen::Editor(_)) {
-                    return Task::none();
-                }
-
-                // Ctrl / Cmd shortcuts
-                if ctrl {
-                    if let Key::Character(ref ch) = key {
-                        match ch.to_ascii_lowercase().as_str() {
-                            "z" if modifiers.shift() => return self.update(Message::Redo),
-                            "z" => return self.update(Message::Undo),
-                            "y" => return self.update(Message::Redo),
-                            "a" => {
-                                if let Screen::Editor(ed) = &mut self.screen {
-                                    ed.select_all();
-                                    self.inspector_ui.sync_from_anchor(ed, &self.settings);
-                                }
-                                return Task::none();
-                            }
-                            "c" => return self.update(Message::CopySelection),
-                            "v" => return self.update(Message::StartPaste),
-                            "d" => return self.update(Message::DuplicateRoom),
-                            "e" => {
-                                self.apply_inspector_changes(false);
-                                return self.update(Message::ToggleExportModal(true));
-                            }
-                            "s" => {
-                                self.apply_inspector_changes(false);
-                                if self.flush_active_project_save() {
-                                    self.show_toast(Toast::success("Saved"));
-                                }
-                                return Task::none();
-                            }
-                            _ => {}
-                        }
+                    if let Some(tok) = key_to_token(&key)
+                        && self.settings.keybinds.match_key(
+                            ctrl,
+                            modifiers.shift(),
+                            modifiers.alt(),
+                            &tok,
+                        ) == Some(ShortcutAction::OpenSettings)
+                    {
+                        return self.update(Message::ToggleSettingsModal(true));
                     }
                     return Task::none();
                 }
 
-                // Non-modifier shortcuts on canvas
-                match key {
-                    Key::Named(Named::Space) => {
-                        if let Screen::Editor(ed) = &mut self.screen {
-                            ed.space_held = true;
+                // Always-on canvas navigation / nudge keys
+                if !ctrl && !modifiers.alt() {
+                    match key {
+                        Key::Named(Named::Space) => {
+                            if let Screen::Editor(ed) = &mut self.screen {
+                                ed.space_held = true;
+                            }
+                            return Task::none();
                         }
-                    }
-                    Key::Named(Named::Delete | Named::Backspace) => {
-                        let toast = if let Screen::Editor(ed) = &mut self.screen {
-                            ed.delete_selected()
-                        } else {
-                            None
-                        };
-                        self.maybe_toast(toast);
-                        self.sync_editor_after_mutation(true);
-                    }
-                    Key::Named(Named::ArrowLeft) => self.nudge(-1.0, 0.0),
-                    Key::Named(Named::ArrowRight) => self.nudge(1.0, 0.0),
-                    Key::Named(Named::ArrowUp) => self.nudge(0.0, -1.0),
-                    Key::Named(Named::ArrowDown) => self.nudge(0.0, 1.0),
-                    Key::Character(ref ch) => match ch.to_ascii_lowercase().as_str() {
-                        "v" => return self.update(Message::SelectTool(Tool::Select)),
-                        "r" => return self.update(Message::SelectTool(Tool::Rect)),
-                        "c" => return self.update(Message::SelectTool(Tool::Circle)),
-                        "t" => return self.update(Message::SelectTool(Tool::Tri)),
-                        "l" => return self.update(Message::SelectTool(Tool::L)),
-                        "p" => return self.update(Message::SelectTool(Tool::FreeDraw)),
-                        "g" => return self.update(Message::SelectTool(Tool::Glue)),
-                        "o" => return self.update(Message::SelectTool(Tool::Rotate)),
-                        "a" => return self.update(Message::SelectTool(Tool::AnnotLine)),
-                        "x" => return self.update(Message::SelectTool(Tool::AnnotText)),
-                        "b" => return self.update(Message::SelectTool(Tool::AnnotScribble)),
-                        "h" => return self.update(Message::SelectTool(Tool::AnnotHighlighter)),
-                        "s" => return self.update(Message::SelectTool(Tool::AnnotSymbol)),
-                        "f" => return self.update(Message::ZoomFit),
-                        "?" => return self.update(Message::ToggleHelp(true)),
+                        Key::Named(Named::ArrowLeft) => {
+                            self.nudge(-1.0, 0.0);
+                            return Task::none();
+                        }
+                        Key::Named(Named::ArrowRight) => {
+                            self.nudge(1.0, 0.0);
+                            return Task::none();
+                        }
+                        Key::Named(Named::ArrowUp) => {
+                            self.nudge(0.0, -1.0);
+                            return Task::none();
+                        }
+                        Key::Named(Named::ArrowDown) => {
+                            self.nudge(0.0, 1.0);
+                            return Task::none();
+                        }
                         _ => {}
-                    },
-                    _ => {}
+                    }
+                }
+
+                // Customizable keyboard shortcut dispatch (modifier combos, single keys, & 2-key sequences!)
+                if let Some(tok) = key_to_token(&key) {
+                    let plain_alnum = !ctrl
+                        && !modifiers.alt()
+                        && !modifiers.shift()
+                        && tok.len() == 1
+                        && tok.bytes().all(|b| b.is_ascii_alphanumeric());
+
+                    if plain_alnum && let Some(ch) = tok.chars().next() {
+                        if let Some((prev_ch, at)) = self.key_seq_buf.take()
+                            && at.elapsed() <= Duration::from_millis(850)
+                            && let Some(action) = self.settings.keybinds.match_sequence(prev_ch, ch)
+                        {
+                            return self.execute_shortcut_action(action);
+                        }
+                        if self.settings.keybinds.has_sequence_prefix(ch) {
+                            self.key_seq_buf = Some((ch, Instant::now()));
+                            return Task::none();
+                        }
+                    } else {
+                        self.key_seq_buf = None;
+                    }
+
+                    if let Some(action) = self.settings.keybinds.match_key(
+                        ctrl,
+                        modifiers.shift(),
+                        modifiers.alt(),
+                        &tok,
+                    ) {
+                        return self.execute_shortcut_action(action);
+                    }
                 }
             }
         }
         Task::none()
     }
 
+    fn execute_shortcut_action(&mut self, action: ShortcutAction) -> Task<Message> {
+        match action {
+            ShortcutAction::ToolSelect => self.update(Message::SelectTool(Tool::Select)),
+            ShortcutAction::ToolRect => self.update(Message::SelectTool(Tool::Rect)),
+            ShortcutAction::ToolCircle => self.update(Message::SelectTool(Tool::Circle)),
+            ShortcutAction::ToolTri => self.update(Message::SelectTool(Tool::Tri)),
+            ShortcutAction::ToolL => self.update(Message::SelectTool(Tool::L)),
+            ShortcutAction::ToolFreeDraw => self.update(Message::SelectTool(Tool::FreeDraw)),
+            ShortcutAction::ToolGlue => self.update(Message::SelectTool(Tool::Glue)),
+            ShortcutAction::ToolRotate => self.update(Message::SelectTool(Tool::Rotate)),
+            ShortcutAction::ToolAnnotLine => self.update(Message::SelectTool(Tool::AnnotLine)),
+            ShortcutAction::ToolAnnotText => self.update(Message::SelectTool(Tool::AnnotText)),
+            ShortcutAction::ToolAnnotScribble => {
+                self.update(Message::SelectTool(Tool::AnnotScribble))
+            }
+            ShortcutAction::ToolAnnotHighlighter => {
+                self.update(Message::SelectTool(Tool::AnnotHighlighter))
+            }
+            ShortcutAction::ToolAnnotSymbol => self.update(Message::SelectTool(Tool::AnnotSymbol)),
+            ShortcutAction::ToggleAnnotations => {
+                self.update(Message::ToggleAnnotations(!self.settings.show_annotations))
+            }
+            ShortcutAction::Undo => self.update(Message::Undo),
+            ShortcutAction::Redo => self.update(Message::Redo),
+            ShortcutAction::Copy => self.update(Message::CopySelection),
+            ShortcutAction::Paste => self.update(Message::StartPaste),
+            ShortcutAction::Duplicate => self.update(Message::DuplicateRoom),
+            ShortcutAction::SelectAll => {
+                if let Screen::Editor(ed) = &mut self.screen {
+                    ed.select_all();
+                    self.inspector_ui.sync_from_anchor(ed, &self.settings);
+                }
+                Task::none()
+            }
+            ShortcutAction::Delete => {
+                let toast = if let Screen::Editor(ed) = &mut self.screen {
+                    ed.delete_selected()
+                } else {
+                    None
+                };
+                self.maybe_toast(toast);
+                self.sync_editor_after_mutation(true);
+                Task::none()
+            }
+            ShortcutAction::Save => self.update(Message::ManualSave),
+            ShortcutAction::Export => {
+                self.apply_inspector_changes(false);
+                self.update(Message::ToggleExportModal(true))
+            }
+            ShortcutAction::ImportMedia => self.update(Message::OpenImportMedia),
+            ShortcutAction::OpenSettings => self.update(Message::ToggleSettingsModal(true)),
+            ShortcutAction::ZoomFit => self.update(Message::ZoomFit),
+            ShortcutAction::ZoomIn => self.update(Message::ZoomIn),
+            ShortcutAction::ZoomOut => self.update(Message::ZoomOut),
+            ShortcutAction::ToggleSnap => self.update(Message::ToggleSnap(!self.settings.snap)),
+            ShortcutAction::ToggleGrid => self.update(Message::ToggleGrid(!self.settings.grid)),
+            ShortcutAction::ToggleTraceBelow => {
+                let next = match &self.screen {
+                    Screen::Editor(ed) => !ed.trace_below,
+                    _ => false,
+                };
+                self.update(Message::ToggleTraceBelow(next))
+            }
+            ShortcutAction::IncreaseTextSize => self.update(Message::IncreaseTextSize),
+            ShortcutAction::DecreaseTextSize => self.update(Message::DecreaseTextSize),
+            ShortcutAction::ToggleHelp => self.update(Message::ToggleHelp(true)),
+        }
+    }
+
     fn nudge(&mut self, dir_x: f64, dir_y: f64) {
         let step = if self.shift_held { 1.0 } else { 0.1 };
         if let Screen::Editor(ed) = &mut self.screen
-            && !ed.selection.is_empty() {
-                ed.nudge_selection(dir_x * step, dir_y * step);
-                self.sync_editor_after_mutation(true);
-            }
+            && (!ed.selection.is_empty() || !ed.selected_annotations.is_empty())
+        {
+            ed.nudge_selection(dir_x * step, dir_y * step);
+            self.sync_editor_after_mutation(true);
+        }
     }
 
     fn handle_escape(&mut self) -> Task<Message> {
+        self.key_seq_buf = None;
+        if self.settings_open && self.settings_ui.capturing_keybind {
+            self.settings_ui.capturing_keybind = false;
+            return Task::none();
+        }
+        if self.settings_open {
+            self.settings_open = false;
+            self.settings_ui.pending_keybind = None;
+            return Task::none();
+        }
+        if self.unsaved_leave_prompt.take().is_some() {
+            return Task::none();
+        }
+        if self.pending_delete_floor_orphan.take().is_some() {
+            return Task::none();
+        }
+        if self.media_import_modal.take().is_some() {
+            return Task::none();
+        }
+        if self.free_draw_snap_menu.take().is_some() {
+            return Task::none();
+        }
         if self.help_open {
             self.help_open = false;
             return Task::none();
@@ -3013,12 +3909,29 @@ impl ArchitectApp {
         }
 
         if let Screen::Editor(ed) = &mut self.screen {
+            // 0-pre. Cancel active 2-point media scale calibration or media placement outline.
+            if ed.cancel_media_scale() {
+                self.media_scale_buf.clear();
+                self.media_scale_err = None;
+                self.show_toast(Toast::info("Media scale cancelled"));
+                return Task::none();
+            }
+            if ed.cancel_media_placement() {
+                self.show_toast(Toast::info("Media import placement cancelled"));
+                return Task::none();
+            }
+            // 0-ov. Cancel ONLY an active single-vertex snap override (e.g. M2P) without
+            // deleting the user's in-progress Free-Draw boundary sketch!
+            if ed.free_draw_snap_override.take().is_some() {
+                self.show_toast(Toast::info("Snap override cancelled"));
+                return Task::none();
+            }
             // 0. Cancel custom-axis reference wall picking cleanly on Esc.
             if ed.cancel_custom_axis_pick() {
                 self.show_toast(Toast::info("Custom axis selection cancelled"));
                 return Task::none();
             }
-            // 0a. Cancel active Revit-style paste outline preview on Esc.
+            // 0a. Cancel active paste outline preview on Esc.
             if ed.cancel_paste() {
                 self.show_toast(Toast::info("Paste cancelled"));
                 return Task::none();
@@ -3035,7 +3948,7 @@ impl ArchitectApp {
                 self.show_toast(Toast::info("Unclosed sketch discarded"));
                 return Task::none();
             }
-            // 1b. Cancel pending two-click wall glue selection or Revit 3-click Rotate tool on Esc.
+            // 1b. Cancel pending two-click wall glue selection or 3-click Rotate tool on Esc.
             if ed.cancel_rotate_tool() {
                 self.show_toast(Toast::info("Rotation cancelled"));
                 return Task::none();
@@ -3048,9 +3961,13 @@ impl ArchitectApp {
             if ed.cancel_gesture() {
                 self.inspector_ui.sync_from_anchor(ed, &self.settings);
                 self.header_ui.save_pill = if ed.revision == self.last_saved_revision {
-                    SavePillState::Saved(current_hhmm())
-                } else {
+                    SavePillState::Saved(self.last_saved_label.clone())
+                } else if self.settings.autosave_enabled
+                    && self.settings.autosave_interval.is_instant()
+                {
                     SavePillState::Saving
+                } else {
+                    SavePillState::Unsaved
                 };
                 return Task::none();
             }
@@ -3098,16 +4015,47 @@ impl ArchitectApp {
                 &self.storage_dir_display,
             ),
             Screen::Editor(ed) => {
-                let drafting = canvas(DraftingCanvas {
+                let media_scale_modal_open = ed
+                    .media_scale_draft
+                    .as_ref()
+                    .is_some_and(|d| d.p1.is_some() && d.p2.is_some());
+                let underlay = canvas(DraftingUnderlayCanvas {
                     editor: ed,
                     settings: &self.settings,
-                    ctrl_held: self.ctrl_held,
-                    modal_open: self.help_open || self.export_open || self.export_preview.open,
+                    media_handles: &self.media_handles,
                 })
                 .width(Length::Fill)
                 .height(Length::Fill);
 
-                let mut canvas_layers: Vec<Element<'_, Message>> = vec![drafting.into()];
+                let drafting = canvas(DraftingCanvas {
+                    editor: ed,
+                    settings: &self.settings,
+                    media_handles: &self.media_handles,
+                    ctrl_held: self.ctrl_held,
+                    shift_held: self.shift_held,
+                    modal_open: self.help_open
+                        || self.settings_open
+                        || self.export_open
+                        || self.export_preview.open
+                        || self.free_draw_snap_menu.is_some()
+                        || self.media_import_modal.is_some()
+                        || self.unsaved_leave_prompt.is_some()
+                        || self.pending_delete_floor_orphan.is_some()
+                        || media_scale_modal_open,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill);
+
+                let overlay = canvas(DraftingOverlayCanvas {
+                    editor: ed,
+                    settings: &self.settings,
+                    media_handles: &self.media_handles,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill);
+
+                let mut canvas_layers: Vec<Element<'_, Message>> =
+                    vec![underlay.into(), drafting.into(), overlay.into()];
 
                 // Empty floor invitation card (only when floor empty, select tool active, and not sketching)
                 let floor_empty = ed
@@ -3119,6 +4067,7 @@ impl ArchitectApp {
                     && ed.free_draw_draft.is_none()
                     && ed.annot_line_draft.is_none()
                     && ed.paste_preview.is_none()
+                    && ed.media_place_preview.is_none()
                     && ed.rotate_draft.is_none()
                 {
                     canvas_layers.push(
@@ -3161,12 +4110,21 @@ impl ArchitectApp {
                     ));
                 }
 
+                // Shift + Right-Click single-vertex snap override menu during Free-Draw
+                if let Some((sx, sy)) = self.free_draw_snap_menu {
+                    canvas_layers.push(view_free_draw_snap_override_menu(
+                        sx,
+                        sy,
+                        ed.free_draw_snap_override.as_ref(),
+                    ));
+                }
+
                 let canvas_area = stack(canvas_layers)
                     .width(Length::Fill)
                     .height(Length::Fill);
 
                 let workspace_row = row![
-                    view_tool_rail(ed.tool),
+                    view_tool_rail(ed.tool, &self.settings),
                     container(space::vertical())
                         .width(Length::Fixed(1.0))
                         .height(Length::Fill)
@@ -3208,7 +4166,10 @@ impl ArchitectApp {
             layers.push(view_toast(toast));
         }
         if self.help_open {
-            layers.push(view_help_modal());
+            layers.push(view_help_modal(&self.settings));
+        }
+        if self.settings_open {
+            layers.push(view_settings_modal(&self.settings, &self.settings_ui));
         }
         if self.export_open
             && let Screen::Editor(ed) = &self.screen
@@ -3230,10 +4191,75 @@ impl ArchitectApp {
                 &self.export_opts,
                 &self.export_preview,
                 self.export_busy,
+                &self.media_handles,
             ));
+        }
+        if let Some(modal) = &self.media_import_modal {
+            layers.push(view_media_import_modal(modal));
+        }
+        if let Screen::Editor(ed) = &self.screen
+            && let Some(draft) = &ed.media_scale_draft
+            && let (Some(p1), Some(p2)) = (draft.p1, draft.p2)
+        {
+            layers.push(view_media_scale_modal(
+                p1.dist(p2),
+                self.settings.unit,
+                &self.media_scale_buf,
+                self.media_scale_err.as_deref(),
+            ));
+        }
+        if let Some((_, ref floor_name, ref orphans)) = self.pending_delete_floor_orphan {
+            layers.push(view_delete_floor_orphan_modal(floor_name, orphans));
+        }
+        if let Some((target, ref err_msg)) = self.unsaved_leave_prompt {
+            let label = match target {
+                LeaveTarget::Register => "Leave Project",
+                LeaveTarget::CloseWindow(_) => "Close Window",
+            };
+            layers.push(view_unsaved_leave_modal(err_msg.as_deref(), label));
         }
 
         stack(layers).width(Length::Fill).height(Length::Fill).into()
+    }
+}
+
+fn key_to_token(key: &Key) -> Option<String> {
+    match key {
+        Key::Named(n) => match n {
+            Named::Delete => Some("DELETE".into()),
+            Named::Backspace => Some("BACKSPACE".into()),
+            Named::Enter => Some("ENTER".into()),
+            Named::Tab => Some("TAB".into()),
+            Named::Home => Some("HOME".into()),
+            Named::End => Some("END".into()),
+            Named::PageUp => Some("PAGEUP".into()),
+            Named::PageDown => Some("PAGEDOWN".into()),
+            Named::Insert => Some("INSERT".into()),
+            Named::F1 => Some("F1".into()),
+            Named::F2 => Some("F2".into()),
+            Named::F3 => Some("F3".into()),
+            Named::F4 => Some("F4".into()),
+            Named::F5 => Some("F5".into()),
+            Named::F6 => Some("F6".into()),
+            Named::F7 => Some("F7".into()),
+            Named::F8 => Some("F8".into()),
+            Named::F9 => Some("F9".into()),
+            Named::F10 => Some("F10".into()),
+            Named::F11 => Some("F11".into()),
+            Named::F12 => Some("F12".into()),
+            _ => None,
+        },
+        Key::Character(s) => {
+            let trimmed = s.trim();
+            if trimmed.chars().count() == 1 {
+                let ch = trimmed.chars().next()?;
+                if ch.is_ascii_graphic() {
+                    return Some(ch.to_ascii_uppercase().to_string());
+                }
+            }
+            None
+        }
+        Key::Unidentified => None,
     }
 }
 

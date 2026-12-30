@@ -5,7 +5,7 @@ use crate::color::{normalize_hex, PAPER_HEX};
 use crate::geometry::MIN_DIM;
 use crate::units::{UnitSystem, MAX_GRID_STEP_M, MIN_GRID_STEP_M};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -301,22 +301,23 @@ impl LeaderAttachment {
         match self.mode {
             LeaderAnchorMode::Vertex { index } => {
                 if let Some(poly) = fp.geometry.outline_polygon()
-                    && !poly.is_empty()
+                    && index < poly.len()
                 {
-                    return Some(poly[index % poly.len()]);
+                    return Some(poly[index]);
                 }
-                Some(fp.geometry.center())
+                None
             }
             LeaderAnchorMode::Edge { index, t } => {
                 if let Some(poly) = fp.geometry.outline_polygon()
                     && poly.len() >= 2
+                    && index < poly.len()
                 {
-                    let a = poly[index % poly.len()];
+                    let a = poly[index];
                     let b = poly[(index + 1) % poly.len()];
                     let tt = t.clamp(0.0, 1.0);
                     return Some(Vec2::new(a.x + (b.x - a.x) * tt, a.y + (b.y - a.y) * tt));
                 }
-                Some(fp.geometry.center())
+                None
             }
             LeaderAnchorMode::CirclePerimeter { angle_rad } => match fp.geometry {
                 ShapeGeometry::Circle { cx, cy, r } => Some(Vec2::new(
@@ -346,7 +347,7 @@ impl LeaderAttachment {
     }
 }
 
-/// Revit-style vertical attachment point where a leader connects to a (single- or multi-line) Text Note.
+/// Vertical attachment point where a leader connects to a (single- or multi-line) Text Note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeaderTextAttachment {
@@ -391,6 +392,10 @@ fn default_leader_gap() -> f64 {
     DEFAULT_LEADER_GAP_PX
 }
 
+fn default_media_opacity() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AnnotationKind {
@@ -421,7 +426,7 @@ pub enum AnnotationKind {
         /// Horizontal spacing (in logical px) between the text block and leader shoulder.
         #[serde(default = "default_leader_gap")]
         leader_gap: f64,
-        /// Revit-style vertical leader attachment point for multiline text (Top / Middle / Bottom).
+        /// Vertical leader attachment point for multiline text (Top / Middle / Bottom).
         #[serde(default)]
         leader_text_attach: LeaderTextAttachment,
     },
@@ -440,6 +445,20 @@ pub enum AnnotationKind {
         rotation: f64,
         #[serde(default)]
         filled: bool,
+    },
+    Media {
+        name: String,
+        png_base64: String,
+        px_w: u32,
+        px_h: u32,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        #[serde(default = "default_media_opacity")]
+        opacity: f64,
+        #[serde(default)]
+        behind_rooms: bool,
     },
 }
 
@@ -497,6 +516,20 @@ enum AnnotationKindDe {
         rotation: f64,
         #[serde(default)]
         filled: bool,
+    },
+    Media {
+        name: String,
+        png_base64: String,
+        px_w: u32,
+        px_h: u32,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        #[serde(default = "default_media_opacity")]
+        opacity: f64,
+        #[serde(default)]
+        behind_rooms: bool,
     },
 }
 
@@ -572,6 +605,29 @@ impl<'de> Deserialize<'de> for AnnotationKind {
                 rotation,
                 filled,
             },
+            AnnotationKindDe::Media {
+                name,
+                png_base64,
+                px_w,
+                px_h,
+                x,
+                y,
+                w,
+                h,
+                opacity,
+                behind_rooms,
+            } => AnnotationKind::Media {
+                name,
+                png_base64,
+                px_w,
+                px_h,
+                x,
+                y,
+                w,
+                h,
+                opacity: opacity.clamp(0.05, 1.0),
+                behind_rooms,
+            },
         })
     }
 }
@@ -612,7 +668,12 @@ impl Annotation {
             AnnotationKind::Scribble { highlighter: true, .. } => "Highlighter",
             AnnotationKind::Scribble { highlighter: false, .. } => "Scribble",
             AnnotationKind::Symbol { symbol, .. } => symbol.label(),
+            AnnotationKind::Media { .. } => "Imported Media",
         }
+    }
+
+    pub fn is_background_media(&self) -> bool {
+        matches!(self.kind, AnnotationKind::Media { behind_rooms: true, .. })
     }
 
     pub fn is_valid(&self) -> bool {
@@ -660,6 +721,29 @@ impl Annotation {
                     && rotation.is_finite()
                     && *w > 0.05
                     && *h > 0.05
+            }
+            AnnotationKind::Media {
+                png_base64,
+                px_w,
+                px_h,
+                x,
+                y,
+                w,
+                h,
+                opacity,
+                ..
+            } => {
+                !png_base64.is_empty()
+                    && *px_w > 0
+                    && *px_h > 0
+                    && x.is_finite()
+                    && y.is_finite()
+                    && w.is_finite()
+                    && h.is_finite()
+                    && *w > 0.05
+                    && *h > 0.05
+                    && opacity.is_finite()
+                    && (0.05..=1.0).contains(opacity)
             }
         }
     }
@@ -783,6 +867,12 @@ impl Annotation {
                     h: y1 - y0,
                 }
             }
+            AnnotationKind::Media { x, y, w, h, .. } => BBox {
+                x: *x,
+                y: *y,
+                w: *w,
+                h: *h,
+            },
         }
     }
 
@@ -832,6 +922,10 @@ impl Annotation {
             AnnotationKind::Symbol { cx, cy, .. } => {
                 *cx += dx;
                 *cy += dy;
+            }
+            AnnotationKind::Media { x, y, .. } => {
+                *x += dx;
+                *y += dy;
             }
         }
     }
@@ -958,6 +1052,18 @@ impl Annotation {
                 let local = crate::geometry::rotate_pt(pt, Vec2::new(*cx, *cy), -*rotation);
                 (local.x - cx).abs() <= w * 0.5 + tol_world
                     && (local.y - cy).abs() <= h * 0.5 + tol_world
+            }
+            // Edge-only hit testing: imported media can ONLY be selected near its 4 outer edges!
+            AnnotationKind::Media { x, y, w, h, .. } => {
+                let edge_tol = tol_world.max(10.0 / z);
+                let tl = Vec2::new(*x, *y);
+                let tr = Vec2::new(*x + *w, *y);
+                let br = Vec2::new(*x + *w, *y + *h);
+                let bl = Vec2::new(*x, *y + *h);
+                crate::geometry::dist_to_segment(pt, tl, tr) <= edge_tol
+                    || crate::geometry::dist_to_segment(pt, tr, br) <= edge_tol
+                    || crate::geometry::dist_to_segment(pt, br, bl) <= edge_tol
+                    || crate::geometry::dist_to_segment(pt, bl, tl) <= edge_tol
             }
         }
     }
@@ -1197,6 +1303,17 @@ impl Footprint {
 
     pub fn ensure_vertex_locks_len(&mut self) {
         let n = self.vertex_count();
+        if self.vertex_locks_manual.is_empty()
+            && self.vertex_locks.iter().any(|l| *l != VertexLock::Unlocked)
+        {
+            // Legacy projects saved before `vertex_locks_manual` existed keep their
+            // pre-existing non-Unlocked constraints as manual so auto-inference never wipes them.
+            self.vertex_locks_manual = self
+                .vertex_locks
+                .iter()
+                .map(|l| *l != VertexLock::Unlocked)
+                .collect();
+        }
         self.vertex_locks.resize(n, VertexLock::Unlocked);
         self.vertex_locks_manual.resize(n, false);
     }
@@ -1223,6 +1340,18 @@ impl Footprint {
         if !self.vertex_locks_manual[idx] {
             self.vertex_locks[idx] = lock;
         }
+    }
+
+    /// Return a vertex's lock back to Automatic mode (`vertex_locks_manual[idx] = false`)
+    /// and apply its newly auto-detected lock.
+    pub fn reset_vertex_lock_to_auto(&mut self, idx: usize, detected: VertexLock) {
+        let n = self.vertex_count();
+        if idx >= n {
+            return;
+        }
+        self.ensure_vertex_locks_len();
+        self.vertex_locks_manual[idx] = false;
+        self.vertex_locks[idx] = detected;
     }
 
     /// World-space anchor point for this room's label, dimensions, and area block.
@@ -1263,7 +1392,7 @@ pub struct WallRef {
     pub edge_index: usize,
 }
 
-/// Revit-style locked shared wall constraint binding two collinear straight room edges together.
+/// Locked shared wall constraint binding two collinear straight room edges together.
 /// Dragging either glued wall moves the shared reference plane so one room grows while the other shrinks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallGlue {
@@ -1698,7 +1827,7 @@ impl SnapOptionKind {
     }
 }
 
-/// AutoCAD-style individual OSNAP toggles persisted in `AppSettings`.
+/// Individual OSNAP toggles persisted in `AppSettings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapOptions {
     #[serde(default = "default_true")]
@@ -1785,6 +1914,710 @@ impl SnapOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AutosaveInterval {
+    #[default]
+    Instant,
+    Seconds10,
+    Seconds30,
+    Minute1,
+    Minutes5,
+    Custom {
+        seconds: u64,
+    },
+}
+
+impl AutosaveInterval {
+    pub fn delay_ms(self) -> u64 {
+        match self {
+            AutosaveInterval::Instant => 600,
+            AutosaveInterval::Seconds10 => 10_000,
+            AutosaveInterval::Seconds30 => 30_000,
+            AutosaveInterval::Minute1 => 60_000,
+            AutosaveInterval::Minutes5 => 300_000,
+            AutosaveInterval::Custom { seconds } => seconds.clamp(1, 3600) * 1000,
+        }
+    }
+
+    pub fn is_instant(self) -> bool {
+        matches!(self, AutosaveInterval::Instant)
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            AutosaveInterval::Instant => "Instant".into(),
+            AutosaveInterval::Seconds10 => "Every 10s".into(),
+            AutosaveInterval::Seconds30 => "Every 30s".into(),
+            AutosaveInterval::Minute1 => "Every 1 min".into(),
+            AutosaveInterval::Minutes5 => "Every 5 min".into(),
+            AutosaveInterval::Custom { seconds } => {
+                let s = seconds.clamp(1, 3600);
+                if s % 60 == 0 && s >= 60 {
+                    format!("Every {} min", s / 60)
+                } else {
+                    format!("Every {s}s")
+                }
+            }
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        if let AutosaveInterval::Custom { seconds } = self {
+            *seconds = (*seconds).clamp(1, 3600);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    #[default]
+    Dark,
+    Light,
+    Midnight,
+    WarmSand,
+}
+
+impl UiTheme {
+    pub const ALL: &'static [UiTheme] = &[
+        UiTheme::Dark,
+        UiTheme::Light,
+        UiTheme::Midnight,
+        UiTheme::WarmSand,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiTheme::Dark => "Graphite Dark",
+            UiTheme::Light => "Studio Light",
+            UiTheme::Midnight => "Midnight Slate",
+            UiTheme::WarmSand => "Warm Linen",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            UiTheme::Dark => "Classic architectural charcoal desk chrome",
+            UiTheme::Light => "Crisp daylight toolbar and high-contrast panels",
+            UiTheme::Midnight => "Deep obsidian-navy high-contrast dark studio",
+            UiTheme::WarmSand => "Soft stone and parchment light workspace",
+        }
+    }
+
+    pub fn is_light(self) -> bool {
+        matches!(self, UiTheme::Light | UiTheme::WarmSand)
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            UiTheme::Dark => 0,
+            UiTheme::Light => 1,
+            UiTheme::Midnight => 2,
+            UiTheme::WarmSand => 3,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => UiTheme::Light,
+            2 => UiTheme::Midnight,
+            3 => UiTheme::WarmSand,
+            _ => UiTheme::Dark,
+        }
+    }
+}
+
+/// Curated canvas paper & dark blueprint colour presets.
+pub const CANVAS_BG_PRESETS: &[(&str, &str)] = &[
+    ("Warm Paper", "#F7F6F1"),
+    ("Pure White", "#FFFFFF"),
+    ("Cool Drafting", "#EEF3F8"),
+    ("Soft Cream", "#FBF5E6"),
+    ("Blueprint Navy", "#16324F"),
+    ("Charcoal", "#1E222A"),
+    ("Drafting Slate", "#252B36"),
+    ("Obsidian", "#12161E"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutCategory {
+    Tools,
+    Annotations,
+    Edit,
+    File,
+    View,
+}
+
+impl ShortcutCategory {
+    pub const ALL: &'static [ShortcutCategory] = &[
+        ShortcutCategory::Tools,
+        ShortcutCategory::Annotations,
+        ShortcutCategory::Edit,
+        ShortcutCategory::File,
+        ShortcutCategory::View,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShortcutCategory::Tools => "Tools",
+            ShortcutCategory::Annotations => "Annotations",
+            ShortcutCategory::Edit => "Edit & Selection",
+            ShortcutCategory::File => "File & Project",
+            ShortcutCategory::View => "View & Drafting",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutAction {
+    ToolSelect,
+    ToolRect,
+    ToolCircle,
+    ToolTri,
+    ToolL,
+    ToolFreeDraw,
+    ToolGlue,
+    ToolRotate,
+    ToolAnnotLine,
+    ToolAnnotText,
+    ToolAnnotScribble,
+    ToolAnnotHighlighter,
+    ToolAnnotSymbol,
+    ToggleAnnotations,
+    Undo,
+    Redo,
+    Copy,
+    Paste,
+    Duplicate,
+    SelectAll,
+    Delete,
+    Save,
+    Export,
+    ImportMedia,
+    OpenSettings,
+    ZoomFit,
+    ZoomIn,
+    ZoomOut,
+    ToggleSnap,
+    ToggleGrid,
+    ToggleTraceBelow,
+    IncreaseTextSize,
+    DecreaseTextSize,
+    ToggleHelp,
+}
+
+impl ShortcutAction {
+    pub const ALL: &'static [ShortcutAction] = &[
+        ShortcutAction::ToolSelect,
+        ShortcutAction::ToolRect,
+        ShortcutAction::ToolCircle,
+        ShortcutAction::ToolTri,
+        ShortcutAction::ToolL,
+        ShortcutAction::ToolFreeDraw,
+        ShortcutAction::ToolGlue,
+        ShortcutAction::ToolRotate,
+        ShortcutAction::ToolAnnotLine,
+        ShortcutAction::ToolAnnotText,
+        ShortcutAction::ToolAnnotScribble,
+        ShortcutAction::ToolAnnotHighlighter,
+        ShortcutAction::ToolAnnotSymbol,
+        ShortcutAction::ToggleAnnotations,
+        ShortcutAction::Undo,
+        ShortcutAction::Redo,
+        ShortcutAction::Copy,
+        ShortcutAction::Paste,
+        ShortcutAction::Duplicate,
+        ShortcutAction::SelectAll,
+        ShortcutAction::Delete,
+        ShortcutAction::Save,
+        ShortcutAction::Export,
+        ShortcutAction::ImportMedia,
+        ShortcutAction::OpenSettings,
+        ShortcutAction::ZoomFit,
+        ShortcutAction::ZoomIn,
+        ShortcutAction::ZoomOut,
+        ShortcutAction::ToggleSnap,
+        ShortcutAction::ToggleGrid,
+        ShortcutAction::ToggleTraceBelow,
+        ShortcutAction::IncreaseTextSize,
+        ShortcutAction::DecreaseTextSize,
+        ShortcutAction::ToggleHelp,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShortcutAction::ToolSelect => "Select / Modify",
+            ShortcutAction::ToolRect => "Draw Rectangle Room",
+            ShortcutAction::ToolCircle => "Draw Circle Room",
+            ShortcutAction::ToolTri => "Draw Triangle Room",
+            ShortcutAction::ToolL => "Draw L-Shaped Room",
+            ShortcutAction::ToolFreeDraw => "Free-Draw Room",
+            ShortcutAction::ToolGlue => "Glue / Unglue Walls",
+            ShortcutAction::ToolRotate => "Rotate Room (3-Click)",
+            ShortcutAction::ToolAnnotLine => "Annotate: Line / Arrow",
+            ShortcutAction::ToolAnnotText => "Annotate: Text Note",
+            ShortcutAction::ToolAnnotScribble => "Annotate: Scribble",
+            ShortcutAction::ToolAnnotHighlighter => "Annotate: Highlighter",
+            ShortcutAction::ToolAnnotSymbol => "Annotate: Symbol",
+            ShortcutAction::ToggleAnnotations => "Toggle Annotations Layer",
+            ShortcutAction::Undo => "Undo",
+            ShortcutAction::Redo => "Redo",
+            ShortcutAction::Copy => "Copy Selection",
+            ShortcutAction::Paste => "Paste Selection",
+            ShortcutAction::Duplicate => "Duplicate Room",
+            ShortcutAction::SelectAll => "Select All Rooms",
+            ShortcutAction::Delete => "Delete Selected",
+            ShortcutAction::Save => "Save Project",
+            ShortcutAction::Export => "Export Floor Plan",
+            ShortcutAction::ImportMedia => "Import PDF / Image",
+            ShortcutAction::OpenSettings => "Open Settings",
+            ShortcutAction::ZoomFit => "Zoom to Fit",
+            ShortcutAction::ZoomIn => "Zoom In",
+            ShortcutAction::ZoomOut => "Zoom Out",
+            ShortcutAction::ToggleSnap => "Toggle Snap",
+            ShortcutAction::ToggleGrid => "Toggle Grid",
+            ShortcutAction::ToggleTraceBelow => "Toggle Trace Below",
+            ShortcutAction::IncreaseTextSize => "Increase Text Size",
+            ShortcutAction::DecreaseTextSize => "Decrease Text Size",
+            ShortcutAction::ToggleHelp => "Help & Shortcuts",
+        }
+    }
+
+    pub fn category(self) -> ShortcutCategory {
+        match self {
+            ShortcutAction::ToolSelect
+            | ShortcutAction::ToolRect
+            | ShortcutAction::ToolCircle
+            | ShortcutAction::ToolTri
+            | ShortcutAction::ToolL
+            | ShortcutAction::ToolFreeDraw
+            | ShortcutAction::ToolGlue
+            | ShortcutAction::ToolRotate => ShortcutCategory::Tools,
+            ShortcutAction::ToolAnnotLine
+            | ShortcutAction::ToolAnnotText
+            | ShortcutAction::ToolAnnotScribble
+            | ShortcutAction::ToolAnnotHighlighter
+            | ShortcutAction::ToolAnnotSymbol
+            | ShortcutAction::ToggleAnnotations => ShortcutCategory::Annotations,
+            ShortcutAction::Undo
+            | ShortcutAction::Redo
+            | ShortcutAction::Copy
+            | ShortcutAction::Paste
+            | ShortcutAction::Duplicate
+            | ShortcutAction::SelectAll
+            | ShortcutAction::Delete => ShortcutCategory::Edit,
+            ShortcutAction::Save
+            | ShortcutAction::Export
+            | ShortcutAction::ImportMedia
+            | ShortcutAction::OpenSettings => ShortcutCategory::File,
+            ShortcutAction::ZoomFit
+            | ShortcutAction::ZoomIn
+            | ShortcutAction::ZoomOut
+            | ShortcutAction::ToggleSnap
+            | ShortcutAction::ToggleGrid
+            | ShortcutAction::ToggleTraceBelow
+            | ShortcutAction::IncreaseTextSize
+            | ShortcutAction::DecreaseTextSize
+            | ShortcutAction::ToggleHelp => ShortcutCategory::View,
+        }
+    }
+
+    pub fn default_keybinds(self) -> Vec<Keybind> {
+        match self {
+            ShortcutAction::ToolSelect => vec![Keybind::single("V")],
+            ShortcutAction::ToolRect => vec![Keybind::single("R")],
+            ShortcutAction::ToolCircle => vec![Keybind::single("C")],
+            ShortcutAction::ToolTri => vec![Keybind::single("T")],
+            ShortcutAction::ToolL => vec![Keybind::single("L")],
+            ShortcutAction::ToolFreeDraw => vec![Keybind::single("P")],
+            ShortcutAction::ToolGlue => vec![Keybind::single("G")],
+            ShortcutAction::ToolRotate => vec![Keybind::single("O")],
+            ShortcutAction::ToolAnnotLine => vec![Keybind::single("A")],
+            ShortcutAction::ToolAnnotText => vec![Keybind::single("X")],
+            ShortcutAction::ToolAnnotScribble => vec![Keybind::single("B")],
+            ShortcutAction::ToolAnnotHighlighter => vec![Keybind::single("H")],
+            ShortcutAction::ToolAnnotSymbol => vec![Keybind::single("S")],
+            ShortcutAction::ToggleAnnotations => Vec::new(),
+            ShortcutAction::Undo => vec![Keybind::ctrl("Z")],
+            ShortcutAction::Redo => vec![Keybind::ctrl("Y"), Keybind::ctrl_shift("Z")],
+            ShortcutAction::Copy => vec![Keybind::ctrl("C")],
+            ShortcutAction::Paste => vec![Keybind::ctrl("V")],
+            ShortcutAction::Duplicate => vec![Keybind::ctrl("D")],
+            ShortcutAction::SelectAll => vec![Keybind::ctrl("A")],
+            ShortcutAction::Delete => {
+                vec![Keybind::single("DELETE"), Keybind::single("BACKSPACE")]
+            }
+            ShortcutAction::Save => vec![Keybind::ctrl("S")],
+            ShortcutAction::Export => vec![Keybind::ctrl("E")],
+            ShortcutAction::ImportMedia => Vec::new(),
+            ShortcutAction::OpenSettings => vec![Keybind::ctrl(",")],
+            ShortcutAction::ZoomFit => vec![Keybind::single("F")],
+            ShortcutAction::ZoomIn => Vec::new(),
+            ShortcutAction::ZoomOut => Vec::new(),
+            ShortcutAction::ToggleSnap => Vec::new(),
+            ShortcutAction::ToggleGrid => Vec::new(),
+            ShortcutAction::ToggleTraceBelow => Vec::new(),
+            ShortcutAction::IncreaseTextSize => Vec::new(),
+            ShortcutAction::DecreaseTextSize => Vec::new(),
+            ShortcutAction::ToggleHelp => vec![Keybind::single("?")],
+        }
+    }
+}
+
+/// A keyboard shortcut: either a modifier + key combination (e.g. `Ctrl+S`, `Ctrl+Shift+Z`, `V`,
+/// `Delete`, `F2`) or a 2-character drafting sequence (e.g. `RO`, `DR`, `WA`) with no modifiers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Keybind {
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub alt: bool,
+    pub key: String,
+}
+
+impl Keybind {
+    pub fn new(ctrl: bool, shift: bool, alt: bool, key: impl Into<String>) -> Self {
+        let mut kb = Self {
+            ctrl,
+            shift,
+            alt,
+            key: key.into(),
+        };
+        kb.canonicalize();
+        kb
+    }
+
+    pub fn single(key: impl Into<String>) -> Self {
+        Self::new(false, false, false, key)
+    }
+
+    pub fn ctrl(key: impl Into<String>) -> Self {
+        Self::new(true, false, false, key)
+    }
+
+    pub fn ctrl_shift(key: impl Into<String>) -> Self {
+        Self::new(true, true, false, key)
+    }
+
+    pub fn canonicalize(&mut self) {
+        let trimmed = self.key.trim();
+        let up = trimmed.to_ascii_uppercase();
+        self.key = match up.as_str() {
+            "DEL" | "DELETE" => "DELETE".into(),
+            "BS" | "BKSP" | "BACKSPACE" => "BACKSPACE".into(),
+            "RET" | "RETURN" | "ENTER" => "ENTER".into(),
+            "TAB" => "TAB".into(),
+            "HOME" => "HOME".into(),
+            "END" => "END".into(),
+            "PGUP" | "PAGEUP" => "PAGEUP".into(),
+            "PGDN" | "PAGEDOWN" => "PAGEDOWN".into(),
+            "INS" | "INSERT" => "INSERT".into(),
+            "PLUS" => "+".into(),
+            "MINUS" => "-".into(),
+            "COMMA" => ",".into(),
+            "PERIOD" => ".".into(),
+            _ => up,
+        };
+        // Two-letter drafting sequences never carry Ctrl/Alt/Shift modifiers.
+        if self.is_two_key_sequence() {
+            self.ctrl = false;
+            self.shift = false;
+            self.alt = false;
+        }
+        // Symbols like `?` naturally imply Shift on standard keyboards; don't double-require Shift.
+        if !self.ctrl && !self.alt && matches!(self.key.as_str(), "?" | "+" | "!" | "@" | "#") {
+            self.shift = false;
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        if self.key.is_empty() {
+            return false;
+        }
+        if self.is_two_key_sequence() {
+            return !self.ctrl && !self.alt && !self.shift;
+        }
+        if self.key.chars().count() == 1 {
+            let ch = self.key.chars().next().unwrap_or(' ');
+            return ch.is_ascii_graphic();
+        }
+        matches!(
+            self.key.as_str(),
+            "DELETE"
+                | "BACKSPACE"
+                | "ENTER"
+                | "TAB"
+                | "HOME"
+                | "END"
+                | "PAGEUP"
+                | "PAGEDOWN"
+                | "INSERT"
+                | "F1"
+                | "F2"
+                | "F3"
+                | "F4"
+                | "F5"
+                | "F6"
+                | "F7"
+                | "F8"
+                | "F9"
+                | "F10"
+                | "F11"
+                | "F12"
+        )
+    }
+
+    pub fn is_two_key_sequence(&self) -> bool {
+        !self.ctrl
+            && !self.alt
+            && !self.shift
+            && self.key.len() == 2
+            && self.key.bytes().all(|b| b.is_ascii_alphanumeric())
+    }
+
+    pub fn sequence_chars(&self) -> Option<(char, char)> {
+        if !self.is_two_key_sequence() {
+            return None;
+        }
+        let mut chars = self.key.chars();
+        Some((chars.next()?, chars.next()?))
+    }
+
+    pub fn display(&self) -> String {
+        let key_pretty = match self.key.as_str() {
+            "DELETE" => "Delete".to_string(),
+            "BACKSPACE" => "Backspace".to_string(),
+            "ENTER" => "Enter".to_string(),
+            "TAB" => "Tab".to_string(),
+            "HOME" => "Home".to_string(),
+            "END" => "End".to_string(),
+            "PAGEUP" => "PageUp".to_string(),
+            "PAGEDOWN" => "PageDown".to_string(),
+            "INSERT" => "Insert".to_string(),
+            other => other.to_string(),
+        };
+        let mut parts: Vec<&str> = Vec::with_capacity(4);
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if parts.is_empty() {
+            key_pretty
+        } else {
+            format!("{}+{key_pretty}", parts.join("+"))
+        }
+    }
+
+    /// Parse human-readable strings like `"Ctrl+S"`, `"Ctrl+Shift+Z"`, `"RO"`, `"V"`, `"Delete"`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if !trimmed.contains('+') {
+            let kb = Self::single(trimmed);
+            return kb.is_valid().then_some(kb);
+        }
+        let mut ctrl = false;
+        let mut shift = false;
+        let mut alt = false;
+        let mut key_part: Option<String> = None;
+        for seg in trimmed.split('+') {
+            let s = seg.trim();
+            if s.is_empty() {
+                // Handle trailing `+` (e.g. `Ctrl++`)
+                key_part = Some("+".into());
+                continue;
+            }
+            match s.to_ascii_uppercase().as_str() {
+                "CTRL" | "CONTROL" | "CMD" | "META" => ctrl = true,
+                "SHIFT" => shift = true,
+                "ALT" | "OPT" | "OPTION" => alt = true,
+                _ => key_part = Some(s.to_string()),
+            }
+        }
+        let kb = Self::new(ctrl, shift, alt, key_part?);
+        kb.is_valid().then_some(kb)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindMap {
+    #[serde(default)]
+    pub bindings: BTreeMap<ShortcutAction, Vec<Keybind>>,
+}
+
+impl Default for KeybindMap {
+    fn default() -> Self {
+        let mut bindings = BTreeMap::new();
+        for &action in ShortcutAction::ALL {
+            bindings.insert(action, action.default_keybinds());
+        }
+        Self { bindings }
+    }
+}
+
+impl KeybindMap {
+    pub fn ensure_all_actions(&mut self) {
+        for &action in ShortcutAction::ALL {
+            let entry = self
+                .bindings
+                .entry(action)
+                .or_insert_with(|| action.default_keybinds());
+            for kb in entry.iter_mut() {
+                kb.canonicalize();
+            }
+            entry.retain(|kb| kb.is_valid());
+            // Deduplicate preserving order
+            let mut seen = HashSet::new();
+            entry.retain(|kb| seen.insert(kb.clone()));
+        }
+    }
+
+    pub fn bindings_for(&self, action: ShortcutAction) -> &[Keybind] {
+        self.bindings
+            .get(&action)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn primary_label(&self, action: ShortcutAction) -> String {
+        self.bindings_for(action)
+            .first()
+            .map(Keybind::display)
+            .unwrap_or_default()
+    }
+
+    pub fn joined_labels(&self, action: ShortcutAction) -> String {
+        self.bindings_for(action)
+            .iter()
+            .map(Keybind::display)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn conflicts_for(
+        &self,
+        candidate: &Keybind,
+        exclude: ShortcutAction,
+    ) -> Vec<ShortcutAction> {
+        let mut out = Vec::new();
+        for &action in ShortcutAction::ALL {
+            if action == exclude {
+                continue;
+            }
+            if self.bindings_for(action).iter().any(|kb| kb == candidate) {
+                out.push(action);
+            }
+        }
+        out
+    }
+
+    /// Assign `kb` to `action`, removing any identical binding from other commands to keep
+    /// shortcuts unambiguous. Returns the list of actions from which `kb` was moved.
+    pub fn assign(&mut self, action: ShortcutAction, mut kb: Keybind) -> Vec<ShortcutAction> {
+        kb.canonicalize();
+        if !kb.is_valid() {
+            return Vec::new();
+        }
+        let mut moved_from = Vec::new();
+        for (&other, list) in self.bindings.iter_mut() {
+            if other != action && list.iter().any(|b| b == &kb) {
+                list.retain(|b| b != &kb);
+                moved_from.push(other);
+            }
+        }
+        let target = self.bindings.entry(action).or_default();
+        if !target.iter().any(|b| b == &kb) {
+            target.push(kb);
+        }
+        moved_from
+    }
+
+    pub fn remove(&mut self, action: ShortcutAction, kb: &Keybind) -> bool {
+        if let Some(list) = self.bindings.get_mut(&action) {
+            let prev = list.len();
+            list.retain(|b| b != kb);
+            return list.len() != prev;
+        }
+        false
+    }
+
+    pub fn reset_action(&mut self, action: ShortcutAction) {
+        let defaults = action.default_keybinds();
+        // Remove conflicting defaults from other commands before restoring.
+        for kb in &defaults {
+            for (&other, list) in self.bindings.iter_mut() {
+                if other != action {
+                    list.retain(|b| b != kb);
+                }
+            }
+        }
+        self.bindings.insert(action, defaults);
+    }
+
+    pub fn reset_all(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Match a single key press (with modifiers) against all non-sequence shortcuts.
+    pub fn match_key(&self, ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<ShortcutAction> {
+        let mut probe = Keybind::new(ctrl, shift, alt, key);
+        if probe.is_two_key_sequence() {
+            return None;
+        }
+        // Match exact first; for non-modified symbols like `?`, `canonicalize` clears shift.
+        probe.canonicalize();
+        ShortcutAction::ALL
+            .iter()
+            .find(|&&action| {
+                self.bindings_for(action)
+                    .iter()
+                    .any(|kb| !kb.is_two_key_sequence() && kb == &probe)
+            })
+            .copied()
+    }
+
+    /// Match a 2-character unmodified drafting sequence (e.g. `('R', 'O')` -> `"RO"`).
+    pub fn match_sequence(&self, first: char, second: char) -> Option<ShortcutAction> {
+        let mut seq = String::with_capacity(2);
+        seq.push(first.to_ascii_uppercase());
+        seq.push(second.to_ascii_uppercase());
+        let probe = Keybind::single(seq);
+        ShortcutAction::ALL
+            .iter()
+            .find(|&&action| {
+                self.bindings_for(action)
+                    .iter()
+                    .any(|kb| kb.is_two_key_sequence() && kb == &probe)
+            })
+            .copied()
+    }
+
+    /// Returns `true` if ANY assigned 2-key sequence begins with `first`.
+    pub fn has_sequence_prefix(&self, first: char) -> bool {
+        let up = first.to_ascii_uppercase();
+        self.bindings.values().flatten().any(|kb| {
+            kb.sequence_chars()
+                .is_some_and(|(a, _)| a == up)
+        })
+    }
+}
+
+fn default_canvas_bg() -> String {
+    PAPER_HEX.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -1807,6 +2640,16 @@ pub struct AppSettings {
     pub show_annotations: bool,
     #[serde(default = "default_text_size_step")]
     pub text_size_step: u8,
+    #[serde(default = "default_true")]
+    pub autosave_enabled: bool,
+    #[serde(default)]
+    pub autosave_interval: AutosaveInterval,
+    #[serde(default)]
+    pub ui_theme: UiTheme,
+    #[serde(default = "default_canvas_bg")]
+    pub canvas_bg_hex: String,
+    #[serde(default)]
+    pub keybinds: KeybindMap,
 }
 
 fn default_true() -> bool {
@@ -1830,6 +2673,11 @@ impl Default for AppSettings {
             show_area: true,
             show_annotations: true,
             text_size_step: DEFAULT_TEXT_SIZE_STEP,
+            autosave_enabled: true,
+            autosave_interval: AutosaveInterval::Instant,
+            ui_theme: UiTheme::Dark,
+            canvas_bg_hex: default_canvas_bg(),
+            keybinds: KeybindMap::default(),
         }
     }
 }
@@ -1840,6 +2688,9 @@ impl AppSettings {
             self.grid_step_m = 0.5;
         }
         self.text_size_step = self.text_size_step.clamp(1, TEXT_SIZE_STEPS as u8);
+        self.autosave_interval.sanitize();
+        self.canvas_bg_hex = normalize_hex(&self.canvas_bg_hex).unwrap_or_else(default_canvas_bg);
+        self.keybinds.ensure_all_actions();
     }
 
     /// Annotative text size scale factor for the active step (`1..=20`, where step 8 = `1.0`).
@@ -2123,7 +2974,7 @@ pub fn demo_projects() -> Vec<Project> {
 
 /// Interactive showcase projects illustrating the 3 geometric edge-case design decisions
 /// plus a hands-on playground for Single-Vertex Fallback, Manual vs Auto Vertex Locks,
-/// Revit 3-click Rotate, and AutoCAD Perpendicular/Parallel OSNAPs.
+/// 3-click Rotate, and Perpendicular/Parallel OSNAPs.
 pub fn edge_case_showcase_projects() -> Vec<Project> {
     let now = now_ms();
 
@@ -2811,5 +3662,134 @@ pub fn edge_case_showcase_projects() -> Vec<Project> {
         ],
     };
 
-    vec![ec1, ec2, ec3]
+    // =========================================================================
+    // Project 4: Edge Case 18 — Shared Multi-Floor Footprint with Incompatible Contacts (Option B)
+    // =========================================================================
+    let mut shared_atrium = Footprint::new(
+        "Shared Atrium (Poly)",
+        ShapeGeometry::Poly {
+            pts: vec![
+                Vec2::new(4.0, 2.0), // v0 = Corner P (auto: touches Horizontal wall on F1 AND Vertical wall on F2 -> Option B intersects to Fixed!)
+                Vec2::new(8.0, 2.0), // v1: manual Fixed
+                Vec2::new(8.0, 6.0), // v2: manual Fixed
+                Vec2::new(4.0, 6.0), // v3: manual Unlocked (control!)
+                Vec2::new(2.0, 4.0), // v4: manual Fixed
+            ],
+        },
+    );
+    shared_atrium.fill = Some("#C9D6BF".into());
+    shared_atrium.area_lock = true;
+    shared_atrium.area_target = Some(20.0);
+    shared_atrium.vertex_locks = vec![
+        VertexLock::Fixed,
+        VertexLock::Fixed,
+        VertexLock::Fixed,
+        VertexLock::Unlocked,
+        VertexLock::Fixed,
+    ];
+    shared_atrium.vertex_locks_manual = vec![false, true, true, true, true];
+
+    // Floor 1 only: Horizontal wall passing through Corner P = (4, 2) from (0, 2) to (6, 2)
+    let mut f1_hall = Footprint::new(
+        "Ground Hall (F1 Only)",
+        ShapeGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 6.0,
+            h: 2.0,
+            rotation: 0.0,
+        },
+    );
+    f1_hall.fill = Some("#BCCFDD".into());
+
+    // Floor 2 only: Vertical wall passing through Corner P = (4, 2) from (4, -0.5) to (4, 3.5)
+    let mut f2_wing = Footprint::new(
+        "Upper Wing (F2 Only)",
+        ShapeGeometry::Rect {
+            x: 1.5,
+            y: -0.5,
+            w: 2.5,
+            h: 4.0,
+            rotation: 0.0,
+        },
+    );
+    f2_wing.fill = Some("#E6D3A3".into());
+
+    let sa_id = shared_atrium.id.clone();
+    let f1h_id = f1_hall.id.clone();
+    let f2w_id = f2_wing.id.clone();
+
+    let fl1_ec18 = Floor {
+        id: new_id("fl"),
+        name: "1. Floor 1 (Horizontal Wall)".into(),
+        rooms: vec![
+            Presence::new(&f1h_id, PresenceRole::Occupied),
+            Presence::new(&sa_id, PresenceRole::Occupied),
+        ],
+        annotations: vec![
+            note(
+                Vec2::new(6.5, -1.8),
+                "EDGE CASE 18 — SHARED FOOTPRINT ACROSS FLOORS (OPTION B ACTIVE):\nCorner P (4, 2) of 'Shared Atrium' touches a HORIZONTAL wall on Floor 1\nAND a VERTICAL wall upstairs on Floor 2.\n\nCross-Floor Intersection (Option B) combines contacts across ALL floors where\nthis shared footprint appears, automatically inferring Corner P = Fixed so\nmoving or editing on Floor 1 cannot accidentally break alignment on Floor 2!",
+                "#2563EB",
+                true,
+                Some((
+                    Vec2::new(4.0, 2.0),
+                    Some(LeaderAttachment {
+                        fp_id: sa_id.clone(),
+                        mode: LeaderAnchorMode::Vertex { index: 0 },
+                    }),
+                )),
+            ),
+            note(
+                Vec2::new(6.0, 7.6),
+                "DRAG THIS MANUAL UNLOCKED VERTEX (control):\nCorner P stays Fixed across both floors while this vertex glides along its iso-area rail.",
+                "#16A34A",
+                true,
+                Some((
+                    Vec2::new(4.0, 6.0),
+                    Some(LeaderAttachment {
+                        fp_id: sa_id.clone(),
+                        mode: LeaderAnchorMode::Vertex { index: 3 },
+                    }),
+                )),
+            ),
+        ],
+    };
+
+    let fl2_ec18 = Floor {
+        id: new_id("fl"),
+        name: "2. Floor 2 (Vertical Wall)".into(),
+        rooms: vec![
+            Presence::new(&f2w_id, PresenceRole::Occupied),
+            Presence::new(&sa_id, PresenceRole::Occupied),
+        ],
+        annotations: vec![note(
+            Vec2::new(8.2, -1.2),
+            "FLOOR 2 VIEW OF THE EXACT SAME SHARED FOOTPRINT:\nCorner P (4, 2) touches Upper Wing's VERTICAL East wall here AND Ground Hall's\nHORIZONTAL South wall downstairs, so Option B locks Corner P to Fixed on both floors.\nDeleting either neighbor relaxes Corner P back to the single remaining floor's axis!",
+            "#7C3AED",
+            true,
+            Some((
+                Vec2::new(4.0, 2.0),
+                Some(LeaderAttachment {
+                    fp_id: sa_id.clone(),
+                    mode: LeaderAnchorMode::Vertex { index: 0 },
+                }),
+            )),
+        )],
+    };
+
+    let ec18 = Project {
+        id: "edge_case_18_multifloor_shared_locks".into(),
+        name: "Edge Case 18 — Shared Multi-Floor Auto Locks".into(),
+        created_at_ms: now.saturating_sub(5_000),
+        updated_at_ms: now.saturating_sub(500),
+        categories: default_categories(),
+        palette: Vec::new(),
+        recents: Vec::new(),
+        footprints: vec![shared_atrium, f1_hall, f2_wing],
+        floors: vec![fl1_ec18, fl2_ec18],
+        glues: Vec::new(),
+    };
+
+    vec![ec1, ec2, ec3, ec18]
 }

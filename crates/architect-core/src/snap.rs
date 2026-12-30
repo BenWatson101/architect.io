@@ -253,7 +253,7 @@ impl SnapContext {
     }
 
     /// Build a snapping context optionally restricted to features currently visible inside
-    /// `visible_bounds` (AutoCAD-style viewport-only snapping: off-screen edges and points never
+    /// `visible_bounds` (viewport-only snapping: off-screen edges and points never
     /// shoot snap lines or pull geometry onto the screen).
     #[allow(clippy::too_many_arguments)]
     pub fn build_with_viewport(
@@ -281,7 +281,7 @@ impl SnapContext {
         )
     }
 
-    /// Full builder honoring individual AutoCAD-style `SnapOptions` toggles.
+    /// Full builder honoring individual `SnapOptions` toggles.
     #[allow(clippy::too_many_arguments)]
     pub fn build_full(
         project: &Project,
@@ -1312,6 +1312,42 @@ impl SnapProvider for SnapContext {
                 });
                 return final_pt;
             }
+
+            // Exact 90° right-angle corner at the dragged vertex (`(q - prev) ⊥ (q - next)`)
+            // via the Thales circle with diameter `(prev, next)`!
+            if self.options.perpendicular && self.ref_anchors.len() == 2 {
+                let a = self.ref_anchors[0];
+                let b = self.ref_anchors[1];
+                let mid = Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                let r = a.dist(b) * 0.5;
+                let dp = p.dist(mid);
+                if r > 0.15 && dp > 1e-6 && (dp - r).abs() <= self.tol_world {
+                    let q = Vec2::new(
+                        mid.x + (p.x - mid.x) * (r / dp),
+                        mid.y + (p.y - mid.y) * (r / dp),
+                    );
+                    if q.dist(a) > 0.12 && q.dist(b) > 0.12 {
+                        self.hits.push(SnapHit {
+                            point: q,
+                            kind: SnapKind::Perpendicular,
+                            guides: vec![
+                                SnapGuide {
+                                    from: a,
+                                    to: q,
+                                    kind: SnapKind::Perpendicular,
+                                },
+                                SnapGuide {
+                                    from: b,
+                                    to: q,
+                                    kind: SnapKind::Perpendicular,
+                                },
+                            ],
+                            highlight_edge: None,
+                        });
+                        return q;
+                    }
+                }
+            }
         }
 
         // 5. World Grid fallback (preserves exact current grid snapping behavior!)
@@ -1368,9 +1404,14 @@ impl SnapProvider for SnapContext {
         let dir = Vec2::new(dir.x / len, dir.y / len);
         let perp = Vec2::new(-dir.y, dir.x);
 
-        // 1. Direct edge-contact snap: any candidate Vertex / Midpoint / Center physically
-        // touching the moving edge segment (within `half_span + tol_world` perpendicular).
+        // 1. Direct candidate contact snap (Edge Case 14):
+        //    Only claim Vertex/Midpoint/Center/Intersection contact when the resulting point
+        //    actually coincides with `cand.pos` within 1 mm model tolerance (`perp_offset <= half_span + 1e-3`).
+        //    If a nearby candidate sits off the constrained 1D line (`1e-3 < perp_offset <= tol_world`),
+        //    record it as a lower-priority orthogonal alignment guide rather than a false contact marker!
+        const COINCIDE_TOL: f64 = 1e-3;
         let mut best_contact: Option<(u8, f64, f64, CandidatePoint)> = None;
+        let mut best_off_line_align: Option<(u8, f64, f64, CandidatePoint)> = None;
         for &cand in &self.candidates {
             let rel_x = cand.pos.x - origin.x;
             let rel_y = cand.pos.y - origin.y;
@@ -1381,7 +1422,7 @@ impl SnapProvider for SnapContext {
             let d = (cand_dist - raw_dist).abs();
             if d <= self.tol_world {
                 let perp_offset = (rel_x * perp.x + rel_y * perp.y).abs();
-                if perp_offset <= half_span + self.tol_world {
+                if perp_offset <= half_span + COINCIDE_TOL {
                     let better = match best_contact {
                         None => true,
                         Some((bp, bd, _, _)) => {
@@ -1390,6 +1431,16 @@ impl SnapProvider for SnapContext {
                     };
                     if better {
                         best_contact = Some((cand.priority, d, cand_dist, cand));
+                    }
+                } else if perp_offset <= half_span + self.tol_world {
+                    let better = match best_off_line_align {
+                        None => true,
+                        Some((bp, bd, _, _)) => {
+                            cand.priority < bp || (cand.priority == bp && d < bd)
+                        }
+                    };
+                    if better {
+                        best_off_line_align = Some((cand.priority, d, cand_dist, cand));
                     }
                 }
             }
@@ -1402,6 +1453,187 @@ impl SnapProvider for SnapContext {
                 highlight_edge: None,
             });
             return cand_dist;
+        }
+
+        // 1b. Perpendicular (`⊥`) & Parallel (`//`) snapping along a constrained 1D line!
+        //     Handles Shift-locked axes, iso-area rails, and glued-wall vertex slides:
+        //     intersects normal (`⊥`) and parallel (`//`) rays from `ref_anchors` (`prev`, `next`)
+        //     against every visible edge and adjacent polygon edge, plus exact 90° corners at `q`!
+        if (self.options.perpendicular || self.options.parallel) && !self.ref_anchors.is_empty() {
+            // (dist_along_line, tie_score, snapped_t, kind, guides, highlight_edge, hit_pt)
+            type LineRelHit = (
+                f64,
+                f64,
+                f64,
+                SnapKind,
+                Vec<SnapGuide>,
+                Option<(Vec2, Vec2)>,
+                Vec2,
+            );
+            let mut best_rel: Option<LineRelHit> = None;
+            let raw_pt = Vec2::new(origin.x + dir.x * raw_dist, origin.y + dir.y * raw_dist);
+
+            for &anchor in &self.ref_anchors {
+                for (is_adj, &edge) in self
+                    .adj_edges
+                    .iter()
+                    .map(|e| (true, e))
+                    .chain(self.edges.iter().map(|e| (false, e)))
+                {
+                    let (_, _, seg_prox) = edge.project_segment(raw_pt);
+                    let tie = if is_adj { 0.0 } else { seg_prox + 0.05 };
+
+                    if self.options.perpendicular {
+                        let n = Vec2::new(-edge.dir.y, edge.dir.x);
+                        let det = dir.x * n.y - dir.y * n.x;
+                        if det.abs() > 1e-4 {
+                            let t = ((anchor.x - origin.x) * n.y - (anchor.y - origin.y) * n.x) / det;
+                            if t >= min_dist - 1e-6 && t <= max_dist + 1e-6 {
+                                let d = (t - raw_dist).abs();
+                                if d <= self.tol_world {
+                                    let q = Vec2::new(origin.x + dir.x * t, origin.y + dir.y * t);
+                                    if q.dist(anchor) > 0.10 {
+                                        let better = match &best_rel {
+                                            None => true,
+                                            Some((bd, btie, _, _, _, _, _)) => {
+                                                d + 1e-3 < *bd
+                                                    || ((d - *bd).abs() <= 1e-3 && tie < *btie)
+                                            }
+                                        };
+                                        if better {
+                                            best_rel = Some((
+                                                d,
+                                                tie,
+                                                t,
+                                                SnapKind::Perpendicular,
+                                                vec![SnapGuide {
+                                                    from: anchor,
+                                                    to: q,
+                                                    kind: SnapKind::Perpendicular,
+                                                }],
+                                                Some((edge.a, edge.b)),
+                                                q,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if self.options.parallel && !is_adj {
+                        let (_, _, a_line_d) = edge.project_line(anchor);
+                        if a_line_d > 1e-3 {
+                            let det = dir.x * edge.dir.y - dir.y * edge.dir.x;
+                            if det.abs() > 1e-4 {
+                                let t = ((anchor.x - origin.x) * edge.dir.y
+                                    - (anchor.y - origin.y) * edge.dir.x)
+                                    / det;
+                                if t >= min_dist - 1e-6 && t <= max_dist + 1e-6 {
+                                    let d = (t - raw_dist).abs();
+                                    if d <= self.tol_world {
+                                        let q = Vec2::new(origin.x + dir.x * t, origin.y + dir.y * t);
+                                        if q.dist(anchor) > 0.10 {
+                                            let better = match &best_rel {
+                                                None => true,
+                                                Some((bd, btie, _, _, _, _, _)) => {
+                                                    d + 1e-3 < *bd
+                                                        || ((d - *bd).abs() <= 1e-3 && tie < *btie)
+                                                }
+                                            };
+                                            if better {
+                                                best_rel = Some((
+                                                    d,
+                                                    tie,
+                                                    t,
+                                                    SnapKind::Parallel,
+                                                    vec![SnapGuide {
+                                                        from: anchor,
+                                                        to: q,
+                                                        kind: SnapKind::Parallel,
+                                                    }],
+                                                    Some((edge.a, edge.b)),
+                                                    q,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Also check exact 90° corner at vertex `q` (`(q - prev) · (q - next) == 0`) along the line!
+            if self.options.perpendicular && self.ref_anchors.len() == 2 {
+                let a = self.ref_anchors[0];
+                let b = self.ref_anchors[1];
+                let mid = Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                let r = a.dist(b) * 0.5;
+                if r > 0.15 {
+                    let ox = origin.x - mid.x;
+                    let oy = origin.y - mid.y;
+                    let b_coef = ox * dir.x + oy * dir.y;
+                    let c_coef = ox * ox + oy * oy - r * r;
+                    let disc = b_coef * b_coef - c_coef;
+                    if disc >= 0.0 {
+                        let sq = disc.sqrt();
+                        for t in [-b_coef + sq, -b_coef - sq] {
+                            if t < min_dist - 1e-6 || t > max_dist + 1e-6 {
+                                continue;
+                            }
+                            let d = (t - raw_dist).abs();
+                            if d > self.tol_world {
+                                continue;
+                            }
+                            let q = Vec2::new(origin.x + dir.x * t, origin.y + dir.y * t);
+                            if q.dist(a) <= 0.10 || q.dist(b) <= 0.10 {
+                                continue;
+                            }
+                            let tie = 0.04;
+                            let better = match &best_rel {
+                                None => true,
+                                Some((bd, btie, _, _, _, _, _)) => {
+                                    d + 1e-3 < *bd || ((d - *bd).abs() <= 1e-3 && tie < *btie)
+                                }
+                            };
+                            if better {
+                                best_rel = Some((
+                                    d,
+                                    tie,
+                                    t,
+                                    SnapKind::Perpendicular,
+                                    vec![
+                                        SnapGuide {
+                                            from: a,
+                                            to: q,
+                                            kind: SnapKind::Perpendicular,
+                                        },
+                                        SnapGuide {
+                                            from: b,
+                                            to: q,
+                                            kind: SnapKind::Perpendicular,
+                                        },
+                                    ],
+                                    None,
+                                    q,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((_, _, t, kind, guides, highlight_edge, hit_pt)) = best_rel {
+                self.hits.push(SnapHit {
+                    point: hit_pt,
+                    kind,
+                    guides,
+                    highlight_edge,
+                });
+                return t;
+            }
         }
 
         // 2. Edge-extension lines & finite geometry edges!
@@ -1548,6 +1780,36 @@ impl SnapProvider for SnapContext {
             }
         }
 
+        // 2b. Off-line candidate orthogonal alignment fallback (Edge Case 14):
+        //     Align along the constrained 1D line with a nearby vertex/midpoint that sits off the line,
+        //     showing a clear alignment guide instead of a misleading direct Vertex contact marker!
+        if self.options.extension
+            && let Some((_, _, cand_dist, cand)) = best_off_line_align
+        {
+            let hit_pt = Vec2::new(
+                origin.x + dir.x * cand_dist,
+                origin.y + dir.y * cand_dist,
+            );
+            let kind = if perp.x.abs() < 1e-6 {
+                SnapKind::AlignX
+            } else if perp.y.abs() < 1e-6 {
+                SnapKind::AlignY
+            } else {
+                SnapKind::AlignLine
+            };
+            self.hits.push(SnapHit {
+                point: hit_pt,
+                kind,
+                guides: vec![SnapGuide {
+                    from: cand.pos,
+                    to: hit_pt,
+                    kind,
+                }],
+                highlight_edge: None,
+            });
+            return cand_dist;
+        }
+
         // 3. World grid line fallback (consistent across 0° and any rotation, no extra bracket!).
         if let Some(step) = self.grid_step {
             let mut best_grid: Option<(f64, f64)> = None;
@@ -1640,7 +1902,23 @@ impl SnapProvider for SnapContext {
 }
 
 impl SnapContext {
-    /// Unified CAD snapping for room rotation (shared by BOTH the Rotate Handle and Revit 3-click
+    /// Visible reference edges `(a, b)` currently loaded in this snap context (external room
+    /// walls first, then dragged room's adjacent edges — used for post-compensation
+    /// perpendicular/parallel refinement on area-locked polygons/triangles).
+    pub fn visible_reference_edges(&self) -> Vec<(Vec2, Vec2)> {
+        self.edges
+            .iter()
+            .chain(self.adj_edges.iter())
+            .map(|e| (e.a, e.b))
+            .collect()
+    }
+
+    /// World-space snap tolerance (meters) computed from the active viewport zoom.
+    pub fn tol_world(&self) -> f64 {
+        self.tol_world
+    }
+
+    /// Unified CAD snapping for room rotation (shared by BOTH the Rotate Handle and 3-click
     /// Rotate Tool!):
     /// 1. `Shift` held -> hard 45° increments.
     /// 2. Pointer OSNAP (`Vertex`, `Midpoint`, `Center`, `Intersection`, `Edge`, `Extension`,
@@ -1796,8 +2074,11 @@ impl SnapContext {
             }
         }
 
-        // 3. Rotating-room swept corner snap onto any visible candidate (Vertex / Midpoint / Center / Intersection)
+        // 3. Rotating-room swept corner snap onto any visible candidate (Vertex / Midpoint / Center / Intersection).
+        //    Edge Case 14: ONLY emit a Vertex/point contact marker when the rotated corner ACTUALLY
+        //    coincides with `cand.pos` within 1 mm model tolerance (`|dist(cand, pivot) - r| <= 1e-3`)!
         if !self.candidates.is_empty() {
+            const COINCIDE_TOL: f64 = 1e-3;
             let mut best_corner: Option<(u8, f64, CandidatePoint, f64)> = None;
             for v0 in orig_geom.points() {
                 let r = v0.dist(pivot);
@@ -1808,7 +2089,7 @@ impl SnapContext {
                 let v_cur = rotate_pt(v0, pivot, raw_delta);
                 for &cand in &self.candidates {
                     let d = v_cur.dist(cand.pos);
-                    if d <= self.tol_world && (cand.pos.dist(pivot) - r).abs() <= self.tol_world {
+                    if d <= self.tol_world && (cand.pos.dist(pivot) - r).abs() <= COINCIDE_TOL {
                         let cand_ang = (cand.pos.y - pivot.y).atan2(cand.pos.x - pivot.x);
                         let delta = wrap_signed_pi(cand_ang - v0_ang);
                         let better = match best_corner {

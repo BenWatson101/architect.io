@@ -28,8 +28,11 @@ use iced::mouse;
 use iced::widget::canvas::{
     self, Action, Event, Frame, Geometry, LineCap, LineDash, LineJoin, Path, Stroke, Text,
 };
-use iced::widget::{button, canvas as canvas_widget, column, container, mouse_area, row, space, text};
+use iced::widget::{
+    button, canvas as canvas_widget, column, container, image, mouse_area, row, space, text,
+};
 use iced::{Color, Element, Font, Length, Padding, Point, Rectangle, Renderer, Size, Theme};
+use std::collections::HashMap;
 use std::time::Instant;
 
 const MIN_REL_ZOOM: f64 = 0.25;
@@ -134,6 +137,7 @@ pub fn view_export_preview_modal<'a>(
     opts: &'a ExportOptions,
     preview: &'a ExportPreviewState,
     busy: bool,
+    media_handles: &'a HashMap<String, image::Handle>,
 ) -> Element<'a, Message> {
     let sheets_res =
         build_export_preview_sheets(&editor.project, &editor.active_floor_id, settings, opts);
@@ -175,11 +179,11 @@ pub fn view_export_preview_modal<'a>(
         .padding([3, 8])
         .style(|_| theme::pill_badge(theme::ACCENT, theme::ACCENT_HOVER, Color::WHITE)),
         column![
-            text("Export Preview").size(15).color(theme::TEXT_PRIMARY),
+            text("Export Preview").size(15).color(theme::text_primary()),
             text(header_subtitle)
                 .size(11)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::text_secondary()),
         ]
         .spacing(2),
         space::horizontal(),
@@ -200,7 +204,7 @@ pub fn view_export_preview_modal<'a>(
                     text(format!("{} / {}", clamped_idx + 1, page_count))
                         .size(11)
                         .font(Font::MONOSPACE)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                 )
                 .padding([5, 10])
                 .style(theme::sub_surface),
@@ -217,8 +221,8 @@ pub fn view_export_preview_modal<'a>(
     header_row = header_row.push(
         button(
             row![
-                icons::chevron_left(12.0, theme::TEXT_PRIMARY),
-                text("Back to Options").size(11.5).color(theme::TEXT_PRIMARY),
+                icons::chevron_left(12.0, theme::text_primary()),
+                text("Back to Options").size(11.5).color(theme::text_primary()),
             ]
             .spacing(4)
             .align_y(alignment::Vertical::Center),
@@ -245,7 +249,7 @@ pub fn view_export_preview_modal<'a>(
                             .join(", ")
                     ))
                     .size(11)
-                    .color(theme::DRIFT_AMBER_LIGHT),
+                    .color(theme::drift_amber_text()),
                 ]
                 .align_y(alignment::Vertical::Center),
             )
@@ -298,6 +302,7 @@ pub fn view_export_preview_modal<'a>(
             options: opts,
             sheet,
             preview: preview.clone(),
+            media_handles,
         })
         .width(Length::Fill)
         .height(Length::Fill)
@@ -306,7 +311,7 @@ pub fn view_export_preview_modal<'a>(
         container(
             text(err_msg.unwrap_or_else(|| "Unable to generate preview.".into()))
                 .size(13)
-                .color(theme::DANGER_RED_LIGHT),
+                .color(theme::danger_text()),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -329,7 +334,7 @@ pub fn view_export_preview_modal<'a>(
     let footer_row = row![
         text("Drag or Middle-drag to pan · Scroll to zoom · Double-click or F to fit")
             .size(11)
-            .color(theme::TEXT_MUTED),
+            .color(theme::text_muted()),
         space::horizontal(),
         button(text("−").size(13).font(Font::MONOSPACE))
             .padding([4, 9])
@@ -339,7 +344,7 @@ pub fn view_export_preview_modal<'a>(
             text(format!("{zoom_pct}%"))
                 .size(11)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_PRIMARY),
+                .color(theme::text_primary()),
         )
         .padding([5, 9])
         .style(theme::sub_surface),
@@ -349,8 +354,8 @@ pub fn view_export_preview_modal<'a>(
             .on_press(Message::ExportPreviewZoomIn),
         button(
             row![
-                icons::fit(12.0, theme::TEXT_PRIMARY),
-                text("Fit").size(11).color(theme::TEXT_PRIMARY),
+                icons::fit(12.0, theme::text_primary()),
+                text("Fit").size(11).color(theme::text_primary()),
             ]
             .spacing(4)
             .align_y(alignment::Vertical::Center),
@@ -401,7 +406,7 @@ pub fn view_export_preview_modal<'a>(
                 .style(|_| container::Style {
                     background: Some(iced::Background::Color(Color::from_rgb8(24, 28, 34))),
                     border: iced::Border {
-                        color: theme::BORDER_HAIRLINE,
+                        color: theme::border_hairline(),
                         width: 1.0,
                         radius: 6.0.into(),
                     },
@@ -437,6 +442,7 @@ struct ExportPreviewCanvas<'a> {
     options: &'a ExportOptions,
     sheet: ExportSheetLayout,
     preview: ExportPreviewState,
+    media_handles: &'a HashMap<String, image::Handle>,
 }
 
 #[derive(Default)]
@@ -599,6 +605,7 @@ impl<'a> canvas::Program<Message> for ExportPreviewCanvas<'a> {
                 scale,
                 ox,
                 oy,
+                self.media_handles,
             );
         }
 
@@ -672,6 +679,7 @@ fn draw_preview_panel(
     scale: f64,
     ox: f64,
     oy: f64,
+    media_handles: &HashMap<String, image::Handle>,
 ) {
     let Some(floor) = project.floors.get(panel.floor_idx) else {
         return;
@@ -786,6 +794,26 @@ fn draw_preview_panel(
                                 ..Text::default()
                             });
                         }
+                    }
+                }
+            }
+
+            // 2b. Background imported Media (rendered behind rooms)
+            if options.include_annotations {
+                for an in &floor.annotations {
+                    if an.is_background_media() {
+                        draw_preview_annotation(
+                            f,
+                            project,
+                            &panel.floor_id,
+                            an,
+                            &w2p,
+                            px_per_m,
+                            scale,
+                            panel.is_pdf_style,
+                            ts,
+                            media_handles,
+                        );
                     }
                 }
             }
@@ -910,19 +938,23 @@ fn draw_preview_panel(
                 }
             }
 
-            // 5. Per-floor markup annotations
+            // 5. Per-floor foreground markup annotations
             if options.include_annotations {
                 for an in &floor.annotations {
-                    draw_preview_annotation(
-                        f,
-                        project,
-                        &panel.floor_id,
-                        an,
-                        &w2p,
-                        scale,
-                        panel.is_pdf_style,
-                        ts,
-                    );
+                    if !an.is_background_media() {
+                        draw_preview_annotation(
+                            f,
+                            project,
+                            &panel.floor_id,
+                            an,
+                            &w2p,
+                            px_per_m,
+                            scale,
+                            panel.is_pdf_style,
+                            ts,
+                            media_handles,
+                        );
+                    }
                 }
             }
         });
@@ -1279,9 +1311,11 @@ fn draw_preview_annotation(
     floor_id: &str,
     an: &Annotation,
     w2p: &impl Fn(Vec2) -> Point,
+    px_per_m: f64,
     scale: f64,
     is_pdf_style: bool,
     text_scale: f64,
+    media_handles: &HashMap<String, image::Handle>,
 ) {
     let base_col = hex_to_color(&an.color);
     let factor = if is_pdf_style { 0.72 } else { 1.0 };
@@ -1496,6 +1530,26 @@ fn draw_preview_annotation(
                         }
                     }
                 }
+            }
+        }
+        AnnotationKind::Media {
+            x,
+            y,
+            w,
+            h,
+            opacity,
+            ..
+        } => {
+            if let Some(handle) = media_handles.get(&an.id) {
+                let tl = w2p(Vec2::new(*x, *y));
+                let rect = Rectangle::new(
+                    tl,
+                    Size::new((*w * px_per_m) as f32, (*h * px_per_m) as f32),
+                );
+                frame.draw_image(
+                    rect,
+                    canvas::Image::new(handle.clone()).opacity(*opacity as f32),
+                );
             }
         }
     }

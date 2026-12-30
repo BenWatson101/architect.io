@@ -1924,6 +1924,20 @@ fn write_svg_floor_viewport(
         let _ = writeln!(out, r#"    </g>"#);
     }
 
+    // Background imported Media (rendered behind rooms)
+    if options.include_annotations {
+        let has_bg_media = floor.annotations.iter().any(|a| a.is_background_media());
+        if has_bg_media {
+            let _ = writeln!(out, r#"    <g id="floor-background-media">"#);
+            for an in &floor.annotations {
+                if an.is_background_media() {
+                    write_svg_annotation(out, project, &floor.id, an, vp, ts);
+                }
+            }
+            let _ = writeln!(out, r#"    </g>"#);
+        }
+    }
+
     // Rooms (back-to-front canonical order)
     let _ = writeln!(out, r#"    <g>"#);
     for pr in &floor.rooms {
@@ -2020,11 +2034,13 @@ fn write_svg_floor_viewport(
     }
     let _ = writeln!(out, r#"    </g>"#);
 
-    // Per-floor markup annotations (lines/arrows, text + leaders, scribbles, highlighters, symbols)
+    // Per-floor foreground markup annotations (lines/arrows, text + leaders, scribbles, highlighters, symbols, foreground media)
     if options.include_annotations && !floor.annotations.is_empty() {
         let _ = writeln!(out, r#"    <g id="floor-annotations">"#);
         for an in &floor.annotations {
-            write_svg_annotation(out, project, &floor.id, an, vp, ts);
+            if !an.is_background_media() {
+                write_svg_annotation(out, project, &floor.id, an, vp, ts);
+            }
         }
         let _ = writeln!(out, r#"    </g>"#);
     }
@@ -2272,6 +2288,24 @@ fn write_svg_annotation(
                 }
             }
         }
+        AnnotationKind::Media {
+            png_base64,
+            x,
+            y,
+            w,
+            h,
+            opacity,
+            ..
+        } => {
+            let (sx, sy) = vp.w2s(Vec2::new(*x, *y));
+            let sw = w * vp.scale;
+            let sh = h * vp.scale;
+            let op = opacity.clamp(0.05, 1.0);
+            let _ = writeln!(
+                out,
+                r#"      <image href="data:image/png;base64,{png_base64}" x="{sx:.2}" y="{sy:.2}" width="{sw:.2}" height="{sh:.2}" opacity="{op:.3}" preserveAspectRatio="none" />"#
+            );
+        }
     }
 }
 
@@ -2424,18 +2458,9 @@ pub fn render_pdf(
     let mut objects: Vec<Vec<u8>> = Vec::with_capacity(7 + target_floors.len() * 2);
     let page_count = target_floors.len();
 
-    let mut kids_refs = String::new();
-    for i in 0..page_count {
-        if i > 0 {
-            kids_refs.push(' ');
-        }
-        let _ = write!(kids_refs, "{} 0 R", 8 + i * 2);
-    }
-
+    // Reserve object IDs 1..=7 for Catalog, Pages, 4 Fonts, and Highlighter ExtGState.
     objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
-    objects.push(
-        format!("<< /Type /Pages /Kids [{kids_refs}] /Count {page_count} >>").into_bytes(),
-    );
+    objects.push(Vec::new()); // placeholder for Pages object (filled once page object IDs are known)
     objects.push(
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
             .to_vec(),
@@ -2453,8 +2478,70 @@ pub fn render_pdf(
     );
     objects.push(b"<< /Type /ExtGState /ca 0.36 /CA 0.36 >>".to_vec());
 
+    let mut page_obj_ids: Vec<usize> = Vec::with_capacity(page_count);
     for (sheet_idx, &floor_idx) in target_floors.iter().enumerate() {
         let floor = &project.floors[floor_idx];
+        let mut page_xobjects: Vec<(String, usize)> = Vec::new();
+        let mut page_gstates: Vec<(String, usize)> = Vec::new();
+        let mut media_refs: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+
+        if options.include_annotations {
+            for an in &floor.annotations {
+                if let AnnotationKind::Media {
+                    png_base64,
+                    opacity,
+                    ..
+                } = &an.kind
+                    && let Some(DecodedPdfImage {
+                        width: iw,
+                        height: ih,
+                        rgb,
+                        smask: smask_opt,
+                    }) = decode_media_png_for_pdf(png_base64)
+                {
+                    let smask_entry = if let Some(alpha) = smask_opt {
+                        let sm_id = objects.len() + 1;
+                        let mut sm_obj = format!(
+                            "<< /Type /XObject /Subtype /Image /Width {iw} /Height {ih} \
+                             /ColorSpace /DeviceGray /BitsPerComponent 8 /Length {} >>\nstream\n",
+                            alpha.len()
+                        )
+                        .into_bytes();
+                        sm_obj.extend_from_slice(&alpha);
+                        sm_obj.extend_from_slice(b"\nendstream");
+                        objects.push(sm_obj);
+                        format!(" /SMask {sm_id} 0 R")
+                    } else {
+                        String::new()
+                    };
+
+                    let img_id = objects.len() + 1;
+                    let mut img_obj = format!(
+                        "<< /Type /XObject /Subtype /Image /Width {iw} /Height {ih} \
+                         /ColorSpace /DeviceRGB /BitsPerComponent 8{smask_entry} /Length {} >>\nstream\n",
+                        rgb.len()
+                    )
+                    .into_bytes();
+                    img_obj.extend_from_slice(&rgb);
+                    img_obj.extend_from_slice(b"\nendstream");
+                    objects.push(img_obj);
+
+                    let gs_id = objects.len() + 1;
+                    let op = opacity.clamp(0.05, 1.0);
+                    objects.push(
+                        format!("<< /Type /ExtGState /ca {op:.3} /CA {op:.3} >>").into_bytes(),
+                    );
+
+                    let img_name = format!("Im{}", page_xobjects.len() + 1);
+                    let gs_name = format!("GSM{}", page_gstates.len() + 1);
+                    page_xobjects.push((img_name.clone(), img_id));
+                    page_gstates.push((gs_name.clone(), gs_id));
+                    media_refs.insert(an.id.clone(), (img_name, gs_name));
+                }
+            }
+        }
+
         let stream = build_pdf_page_stream(
             project,
             floor,
@@ -2465,12 +2552,30 @@ pub fn render_pdf(
             &sheet_summary,
             settings,
             options,
+            &media_refs,
         );
-        let content_obj_id = 9 + sheet_idx * 2;
+
+        let page_obj_id = objects.len() + 1;
+        let content_obj_id = page_obj_id + 1;
+        page_obj_ids.push(page_obj_id);
+
+        let mut xobj_res = String::new();
+        if !page_xobjects.is_empty() {
+            xobj_res.push_str(" /XObject <<");
+            for (name, id) in &page_xobjects {
+                let _ = write!(xobj_res, " /{name} {id} 0 R");
+            }
+            xobj_res.push_str(" >>");
+        }
+        let mut gs_res = String::from("/GS1 7 0 R");
+        for (name, id) in &page_gstates {
+            let _ = write!(gs_res, " /{name} {id} 0 R");
+        }
 
         let page_dict = format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.2} {page_h:.2}] \
-             /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> /ExtGState << /GS1 7 0 R >> >> \
+             /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> \
+             /ExtGState << {gs_res} >>{xobj_res} >> \
              /Contents {content_obj_id} 0 R >>"
         );
         objects.push(page_dict.into_bytes());
@@ -2480,6 +2585,13 @@ pub fn render_pdf(
         content_obj.extend_from_slice(b"\nendstream");
         objects.push(content_obj);
     }
+
+    let kids_refs: String = page_obj_ids
+        .iter()
+        .map(|id| format!("{id} 0 R"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    objects[1] = format!("<< /Type /Pages /Kids [{kids_refs}] /Count {page_count} >>").into_bytes();
 
     let mut pdf: Vec<u8> = Vec::with_capacity(32 * 1024);
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
@@ -2521,6 +2633,65 @@ fn pdf_y(page_h: f64, top_y: f64) -> f64 {
     page_h - top_y
 }
 
+struct DecodedPdfImage {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+    smask: Option<Vec<u8>>,
+}
+
+fn decode_media_png_for_pdf(png_base64: &str) -> Option<DecodedPdfImage> {
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(png_base64.as_bytes())
+        .ok()?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(raw));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    let px_count = (info.width as usize).checked_mul(info.height as usize)?;
+    let mut rgb = Vec::with_capacity(px_count * 3);
+    let mut alpha = Vec::with_capacity(px_count);
+    let mut has_alpha = false;
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for &[r, g, b, a] in buf.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&[r, g, b]);
+                alpha.push(a);
+                if a < 255 {
+                    has_alpha = true;
+                }
+            }
+        }
+        png::ColorType::Rgb => {
+            rgb.extend_from_slice(&buf);
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for &[g, a] in buf.as_chunks::<2>().0 {
+                rgb.extend_from_slice(&[g, g, g]);
+                alpha.push(a);
+                if a < 255 {
+                    has_alpha = true;
+                }
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &v in &buf {
+                rgb.extend_from_slice(&[v, v, v]);
+            }
+        }
+        _ => return None,
+    }
+    Some(DecodedPdfImage {
+        width: info.width,
+        height: info.height,
+        rgb,
+        smask: has_alpha.then_some(alpha),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_pdf_page_stream(
     project: &Project,
@@ -2532,6 +2703,7 @@ fn build_pdf_page_stream(
     sheet_summary: &str,
     settings: &AppSettings,
     options: &ExportOptions,
+    media_refs: &std::collections::HashMap<String, (String, String)>,
 ) -> Vec<u8> {
     let page_w = metrics.page_w;
     let page_h = metrics.page_h;
@@ -2646,6 +2818,15 @@ fn build_pdf_page_stream(
             }
         }
         buf.extend_from_slice(b"Q\n");
+    }
+
+    // 4b. Background imported Media (rendered behind rooms)
+    if options.include_annotations {
+        for an in &floor.annotations {
+            if an.is_background_media() {
+                write_pdf_annotation(&mut buf, project, &floor.id, an, &vp, page_h, ts, media_refs);
+            }
+        }
     }
 
     // 5. Rooms
@@ -2764,10 +2945,12 @@ fn build_pdf_page_stream(
         }
     }
 
-    // 6b. Per-floor markup annotations
+    // 6b. Per-floor foreground markup annotations
     if options.include_annotations {
         for an in &floor.annotations {
-            write_pdf_annotation(&mut buf, project, &floor.id, an, &vp, page_h, ts);
+            if !an.is_background_media() {
+                write_pdf_annotation(&mut buf, project, &floor.id, an, &vp, page_h, ts, media_refs);
+            }
         }
     }
 
@@ -2966,6 +3149,7 @@ fn write_pdf_arrow_end(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_pdf_annotation(
     buf: &mut Vec<u8>,
     project: &Project,
@@ -2974,6 +3158,7 @@ fn write_pdf_annotation(
     vp: &ViewportTransform,
     page_h: f64,
     text_scale: f64,
+    media_refs: &std::collections::HashMap<String, (String, String)>,
 ) {
     let py = |top_y: f64| pdf_y(page_h, top_y);
     let (r, g, b) = pdf_rgb_from_hex(&an.color);
@@ -3140,6 +3325,20 @@ fn write_pdf_annotation(
                         }
                     }
                 }
+            }
+        }
+        AnnotationKind::Media { x, y, w, h, .. } => {
+            if let Some((img_name, gs_name)) = media_refs.get(&an.id) {
+                let (sx, sy_top) = vp.w2s(Vec2::new(*x, *y));
+                let sw = w * vp.scale;
+                let sh = h * vp.scale;
+                let yb = py(sy_top + sh);
+                buf.extend_from_slice(
+                    format!(
+                        "/{gs_name} gs {sw:.2} 0 0 {sh:.2} {sx:.2} {yb:.2} cm /{img_name} Do\n"
+                    )
+                    .as_bytes(),
+                );
             }
         }
     }

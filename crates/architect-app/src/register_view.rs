@@ -34,10 +34,10 @@ pub fn view_register<'a>(
     let brand = row![
         icons::app_brand(30.0),
         column![
-            text("Architect.io").size(16).color(theme::TEXT_PRIMARY),
+            text("Architect.io").size(16).color(theme::text_primary()),
             text("Precision floor-plan drafting desk")
                 .size(11)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
         ]
         .spacing(1),
     ]
@@ -57,7 +57,7 @@ pub fn view_register<'a>(
             text(count_label)
                 .size(12)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::text_secondary()),
             button(text("Import file…").size(12))
                 .padding([7, 12])
                 .style(theme::btn_secondary)
@@ -73,6 +73,17 @@ pub fn view_register<'a>(
             .padding([7, 14])
             .style(theme::btn_primary)
             .on_press(Message::ToggleCreateForm(true)),
+            button(
+                row![
+                    icons::settings(14.0, theme::text_primary()),
+                    text("Settings").size(12).color(theme::text_primary()),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center)
+            )
+            .padding([7, 11])
+            .style(theme::btn_secondary)
+            .on_press(Message::ToggleSettingsModal(true)),
         ]
         .spacing(12)
         .align_y(alignment::Vertical::Center),
@@ -89,7 +100,7 @@ pub fn view_register<'a>(
         let mut form_col = column![
             text("NEW PROJECT")
                 .size(10)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
             row![
                 text_input("e.g. Hillside Residence", &ui.create_name)
                     .id("register-new-name")
@@ -114,7 +125,7 @@ pub fn view_register<'a>(
         .spacing(8);
 
         if let Some(err) = &ui.create_error {
-            form_col = form_col.push(text(err).size(12).color(theme::DANGER_RED_LIGHT));
+            form_col = form_col.push(text(err).size(12).color(theme::danger_text()));
         }
 
         body = body.push(
@@ -129,10 +140,10 @@ pub fn view_register<'a>(
     if projects.is_empty() && !ui.creating {
         let empty = container(
             column![
-                text("No floor plans yet").size(18).color(theme::TEXT_PRIMARY),
+                text("No floor plans yet").size(18).color(theme::text_primary()),
                 text("Create a project to open the infinite drafting desk, or import a portable .arch.json project file.")
                     .size(13)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(theme::text_secondary()),
                 row![
                     button(text("Create your first project").size(13))
                         .padding([9, 16])
@@ -166,13 +177,13 @@ pub fn view_register<'a>(
             text(format!("Local-only storage: {storage_dir_display}"))
                 .size(11)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
             space::horizontal(),
             text("Developed by Angus Lee and Benjamin Watson")
                 .size(11.5)
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::text_secondary()),
             space::horizontal(),
-            button(text("Reset demo projects").size(11).color(theme::TEXT_SECONDARY))
+            button(text("Reset demo projects").size(11).color(theme::text_secondary()))
                 .padding([4, 8])
                 .style(theme::btn_ghost)
                 .on_press(Message::ResetDemoProjects),
@@ -230,7 +241,7 @@ fn project_row<'a>(
     )
     .style(|_| container::Style {
         border: iced::Border {
-            color: theme::BORDER_HAIRLINE,
+            color: theme::border_hairline(),
             width: 1.0,
             radius: 5.0.into(),
         },
@@ -285,22 +296,22 @@ fn project_row<'a>(
         ]
         .spacing(4);
         if let Some(err) = &ui.rename_error {
-            col = col.push(text(err).size(11).color(theme::DANGER_RED_LIGHT));
+            col = col.push(text(err).size(11).color(theme::danger_text()));
         }
         col.into()
     } else {
         column![
-            button(text(&proj.name).size(16).color(theme::TEXT_PRIMARY))
+            button(text(&proj.name).size(16).color(theme::text_primary()))
                 .padding([2, 0])
                 .style(theme::btn_ghost)
                 .on_press(Message::OpenProject(proj.id.clone())),
             text(meta)
                 .size(12)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::text_secondary()),
             text(format!("Updated {rel_time}"))
                 .size(11)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
         ]
         .spacing(4)
         .into()
@@ -310,7 +321,7 @@ fn project_row<'a>(
         row![
             text(format!("Delete \"{}\"?", proj.name))
                 .size(12)
-                .color(theme::DANGER_RED_LIGHT),
+                .color(theme::danger_text()),
             button(text("Delete").size(12))
                 .padding([6, 12])
                 .style(theme::btn_danger)
@@ -329,11 +340,11 @@ fn project_row<'a>(
                 .padding([7, 14])
                 .style(theme::btn_primary)
                 .on_press(Message::OpenProject(proj.id.clone())),
-            button(icons::pencil(14.0, theme::TEXT_SECONDARY))
+            button(icons::pencil(14.0, theme::text_secondary()))
                 .padding(7)
                 .style(theme::btn_secondary)
                 .on_press(Message::StartRenameProjectRow(proj.id.clone())),
-            button(icons::trash(14.0, theme::DANGER_RED_LIGHT))
+            button(icons::trash(14.0, theme::danger_text()))
                 .padding(7)
                 .style(theme::btn_secondary)
                 .on_press(Message::AskDeleteProject(proj.id.clone())),

@@ -1,11 +1,12 @@
 //! Unified application messages for Architect.io.
 
-use architect_core::editor::{LayerAction, Tool};
+use architect_core::editor::{FreeDrawSnapOverride, LayerAction, MediaOrderAction, Tool};
 use architect_core::export::{
     ExportFormat, ExportScope, PageOrientation, PageSizePreset, PaperUnit, PngScale,
 };
 use architect_core::model::{
-    ArrowEnd, LeaderTextAttachment, PresenceRole, Project, SnapOptionKind, SymbolKind, VertexLock,
+    ArrowEnd, AutosaveInterval, Keybind, LeaderTextAttachment, PresenceRole, Project,
+    ShortcutAction, ShortcutCategory, SnapOptionKind, SymbolKind, UiTheme, VertexLock,
 };
 use architect_core::units::{format_grid_step, UnitSystem};
 use iced::widget::text_editor;
@@ -58,6 +59,47 @@ pub struct CategoryChoice {
 impl fmt::Display for CategoryChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Appearance,
+    Keybinds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeybindFilter {
+    #[default]
+    All,
+    Assigned,
+    NotDefined,
+    Category(ShortcutCategory),
+}
+
+impl KeybindFilter {
+    pub const ALL: &'static [KeybindFilter] = &[
+        KeybindFilter::All,
+        KeybindFilter::Assigned,
+        KeybindFilter::NotDefined,
+        KeybindFilter::Category(ShortcutCategory::Tools),
+        KeybindFilter::Category(ShortcutCategory::Annotations),
+        KeybindFilter::Category(ShortcutCategory::Edit),
+        KeybindFilter::Category(ShortcutCategory::File),
+        KeybindFilter::Category(ShortcutCategory::View),
+    ];
+}
+
+impl fmt::Display for KeybindFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            KeybindFilter::All => f.write_str("All"),
+            KeybindFilter::Assigned => f.write_str("All Defined"),
+            KeybindFilter::NotDefined => f.write_str("All Not Defined"),
+            KeybindFilter::Category(cat) => f.write_str(cat.label()),
+        }
     }
 }
 
@@ -117,7 +159,28 @@ pub enum Message {
     ChangeUnit(UnitSystem),
     Undo,
     Redo,
+    ManualSave,
     ToggleHelp(bool),
+    ToggleSettingsModal(bool),
+    SelectSettingsTab(SettingsTab),
+    ToggleAutosave(bool),
+    SetAutosaveInterval(AutosaveInterval),
+    CustomAutosaveSecsChanged(String),
+    CommitCustomAutosaveSecs,
+    SetUiTheme(UiTheme),
+    SetCanvasBgPreset(String),
+    CanvasBgHexChanged(String),
+    ResetCanvasBg,
+    KeybindSearchChanged(String),
+    KeybindFilterChanged(KeybindFilter),
+    SelectKeybindAction(ShortcutAction),
+    SelectKeybindChip(Keybind),
+    ToggleKeybindCapture,
+    ClearCapturedKeybind,
+    AssignCapturedKeybind,
+    RemoveSelectedKeybind,
+    ResetSelectedKeybind,
+    ResetAllKeybinds,
     RetrySave,
     SaveCopyDialog,
     ProjectCopySaved(Result<Option<String>, String>),
@@ -210,6 +273,7 @@ pub enum Message {
     CanvasRightClick {
         x: f32,
         y: f32,
+        shift: bool,
         canvas_w: f32,
         canvas_h: f32,
     },
@@ -232,9 +296,34 @@ pub enum Message {
     CommitInlineAnnotText,
     CancelInlineAnnotText,
 
-    // --- Copy & Paste (Revit-style ghost outline placement) ---
+    // --- Copy & Paste (ghost outline placement) ---
     CopySelection,
     StartPaste,
+
+    // --- Single-Vertex Free-Draw Snap Overrides (Shift + Right-Click & Mid Between 2 Points) ---
+    SelectFreeDrawSnapOverride(Option<FreeDrawSnapOverride>),
+    CloseFreeDrawSnapMenu,
+
+    // --- Imported Media (PDF / PNG / JPG Annotations) ---
+    OpenImportMedia,
+    ImportMediaPrevPage,
+    ImportMediaNextPage,
+    ImportMediaConfirm,
+    ImportMediaCancel,
+    SetMediaTransparency(f64),
+    ReorderMedia(MediaOrderAction),
+    BeginMediaScale,
+    MediaScaleDistChanged(String),
+    SubmitMediaScaleDist,
+    CancelMediaScale,
+
+    // --- Save-Failure Leave Prompt (Edge Case 2) & Floor-Orphan Confirm (Edge Case 19) ---
+    UnsavedRetrySave,
+    UnsavedSaveCopyAs,
+    UnsavedDiscardAndLeave,
+    UnsavedCancelLeave,
+    ConfirmDeleteFloorOrphan,
+    CancelDeleteFloorOrphan,
 
     // --- Properties Panel Apply / Hover Exit ---
     ApplyInspectorChanges,
@@ -257,6 +346,10 @@ pub enum Message {
         fp_id: String,
         vertex_idx: usize,
         lock: VertexLock,
+    },
+    SetVertexLockAutomatic {
+        fp_id: String,
+        vertex_idx: usize,
     },
     StartCustomAxisPick {
         fp_id: String,

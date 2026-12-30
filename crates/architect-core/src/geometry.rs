@@ -42,6 +42,10 @@ pub enum HandleId {
     SW,
     Radius,
     Vertex(usize),
+    /// Draggable midpoint of edge `edge_i` (connecting vertex `edge_i` and `(edge_i + 1) % n`)
+    /// on a `Poly` or `Tri` room. Normal drag preserves edge length; Shift drag conforms endpoints
+    /// to their vertex lock constraints.
+    PolyMid(usize),
     InnerNotch,
     /// Top-right vertex of an L-room's left arm `(x + leg_w, y)`.
     LTopRight,
@@ -319,12 +323,12 @@ pub struct MultilineTextMetrics {
     pub line_h: f64,
     /// Vertical offset from block center to the first line's center (`-span/2 + line_h/2`).
     pub first_line_dy: f64,
-    /// Vertical offset from block center to the Revit-style leader attachment line.
+    /// Vertical offset from block center to the leader attachment line.
     pub attach_dy: f64,
 }
 
 /// Compute proportional metrics for a centered (single- or multi-line) text block,
-/// honoring Revit-style leader attachment (`Top` / `Middle` / `Bottom`).
+/// honoring leader attachment (`Top` / `Middle` / `Bottom`).
 pub fn multiline_text_metrics(
     content: &str,
     font_size: f64,
@@ -368,7 +372,7 @@ pub fn multiline_text_metrics(
 }
 
 /// Compute a crisp architectural leader polyline `(start, optional_elbow, tip)` in 2D screen or sheet units,
-/// honoring multiline text height, custom leader spacing `gap`, and Revit-style vertical attachment `attach_dy`.
+/// honoring multiline text height, custom leader spacing `gap`, and vertical attachment `attach_dy`.
 pub fn compute_leader_elbow_box(
     text_center: (f64, f64),
     text_half_w: f64,
@@ -1137,11 +1141,28 @@ impl ShapeGeometry {
                 dir: HandleDir::EW,
                 rejected: locked,
             }],
-            ShapeGeometry::Tri { v } => vec![
-                Handle { id: HandleId::Vertex(0), pos: v[0], dir: HandleDir::Move, rejected: false },
-                Handle { id: HandleId::Vertex(1), pos: v[1], dir: HandleDir::Move, rejected: false },
-                Handle { id: HandleId::Vertex(2), pos: v[2], dir: HandleDir::Move, rejected: false },
-            ],
+            ShapeGeometry::Tri { v } => {
+                let mut h = Vec::with_capacity(6);
+                for (i, &pos) in v.iter().enumerate() {
+                    h.push(Handle {
+                        id: HandleId::Vertex(i),
+                        pos,
+                        dir: HandleDir::Move,
+                        rejected: false,
+                    });
+                }
+                for i in 0..3 {
+                    let a = v[i];
+                    let b = v[(i + 1) % 3];
+                    h.push(Handle {
+                        id: HandleId::PolyMid(i),
+                        pos: Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5),
+                        dir: HandleDir::Move,
+                        rejected: false,
+                    });
+                }
+                h
+            }
             ShapeGeometry::L {
                 x,
                 y,
@@ -1173,16 +1194,28 @@ impl ShapeGeometry {
                 ]
             }
             ShapeGeometry::Poly { pts } => {
-                if poly_vertex_edit {
-                    pts.iter()
-                        .enumerate()
-                        .map(|(i, &pos)| Handle {
+                if poly_vertex_edit && pts.len() >= 3 {
+                    let n = pts.len();
+                    let mut h = Vec::with_capacity(n * 2);
+                    for (i, &pos) in pts.iter().enumerate() {
+                        h.push(Handle {
                             id: HandleId::Vertex(i),
                             pos,
                             dir: HandleDir::Move,
                             rejected: false,
-                        })
-                        .collect()
+                        });
+                    }
+                    for i in 0..n {
+                        let a = pts[i];
+                        let b = pts[(i + 1) % n];
+                        h.push(Handle {
+                            id: HandleId::PolyMid(i),
+                            pos: Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5),
+                            dir: HandleDir::Move,
+                            rejected: false,
+                        });
+                    }
+                    h
                 } else {
                     Vec::new()
                 }
@@ -1407,7 +1440,7 @@ impl ShapeGeometry {
     }
 
     /// True iff this entire room's geometry lies completely inside axis-aligned rectangle `r`
-    /// (AutoCAD-style Left-to-Right window selection).
+    /// (Left-to-Right window selection).
     pub fn is_contained_in_rect(&self, r: BBox) -> bool {
         const EPS: f64 = 1e-6;
         match self {
@@ -1757,34 +1790,41 @@ impl ShapeGeometry {
             }
             ShapeGeometry::Tri { v } => {
                 let v = *v;
-                let HandleId::Vertex(i) = handle else {
-                    return DragResult {
-                        geometry: g0.clone(),
-                        drift: None,
-                        rejected: false,
-                        reject_reason: None,
-                    };
+                let solved = match handle {
+                    HandleId::Vertex(i) if i < 3 => drag_polygon_vertex_constrained(
+                        &v,
+                        i,
+                        pointer,
+                        locked,
+                        target_area,
+                        0.05,
+                        snap,
+                        vertex_locks,
+                        respect_vertex_lock,
+                        "Triangle vertices cannot be collinear",
+                    ),
+                    HandleId::PolyMid(edge_i) if edge_i < 3 => drag_polygon_midpoint_constrained(
+                        &v,
+                        edge_i,
+                        pointer,
+                        locked,
+                        target_area,
+                        0.05,
+                        snap,
+                        vertex_locks,
+                        respect_vertex_lock,
+                        "Triangle vertices cannot be collinear",
+                    ),
+                    _ => {
+                        return DragResult {
+                            geometry: g0.clone(),
+                            drift: None,
+                            rejected: false,
+                            reject_reason: None,
+                        };
+                    }
                 };
-                if i >= 3 {
-                    return DragResult {
-                        geometry: g0.clone(),
-                        drift: None,
-                        rejected: false,
-                        reject_reason: None,
-                    };
-                }
-                match drag_polygon_vertex_constrained(
-                    &v,
-                    i,
-                    pointer,
-                    locked,
-                    target_area,
-                    0.05,
-                    snap,
-                    vertex_locks,
-                    respect_vertex_lock,
-                    "Triangle vertices cannot be collinear",
-                ) {
+                match solved {
                     Ok(pts) => DragResult {
                         geometry: ShapeGeometry::Tri {
                             v: [pts[0], pts[1], pts[2]],
@@ -2034,34 +2074,43 @@ impl ShapeGeometry {
                 }
             }
             ShapeGeometry::Poly { pts } => {
-                let HandleId::Vertex(i) = handle else {
-                    return DragResult {
-                        geometry: g0.clone(),
-                        drift: None,
-                        rejected: false,
-                        reject_reason: None,
-                    };
+                let solved = match handle {
+                    HandleId::Vertex(i) if i < pts.len() => drag_polygon_vertex_constrained(
+                        pts,
+                        i,
+                        pointer,
+                        locked,
+                        target_area,
+                        MIN_POLY_AREA,
+                        snap,
+                        vertex_locks,
+                        respect_vertex_lock,
+                        "Lines cannot overlap or cross",
+                    ),
+                    HandleId::PolyMid(edge_i) if edge_i < pts.len() => {
+                        drag_polygon_midpoint_constrained(
+                            pts,
+                            edge_i,
+                            pointer,
+                            locked,
+                            target_area,
+                            MIN_POLY_AREA,
+                            snap,
+                            vertex_locks,
+                            respect_vertex_lock,
+                            "Lines cannot overlap or cross",
+                        )
+                    }
+                    _ => {
+                        return DragResult {
+                            geometry: g0.clone(),
+                            drift: None,
+                            rejected: false,
+                            reject_reason: None,
+                        };
+                    }
                 };
-                if i >= pts.len() {
-                    return DragResult {
-                        geometry: g0.clone(),
-                        drift: None,
-                        rejected: false,
-                        reject_reason: None,
-                    };
-                }
-                match drag_polygon_vertex_constrained(
-                    pts,
-                    i,
-                    pointer,
-                    locked,
-                    target_area,
-                    MIN_POLY_AREA,
-                    snap,
-                    vertex_locks,
-                    respect_vertex_lock,
-                    "Lines cannot overlap or cross",
-                ) {
+                match solved {
                     Ok(next_pts) => DragResult {
                         geometry: ShapeGeometry::Poly { pts: next_pts },
                         drift: None,
@@ -2601,7 +2650,7 @@ pub fn symbol_primitives(
 }
 
 // =============================================================================
-// Wall-Glue Geometry Helpers (Revit-style locked shared reference planes)
+// Wall-Glue Geometry Helpers (locked shared reference planes)
 // =============================================================================
 
 impl ShapeGeometry {
@@ -2676,12 +2725,14 @@ impl ShapeGeometry {
             },
             ShapeGeometry::Tri { .. } => match handle {
                 HandleId::Vertex(i) if i < 3 => vec![i, (i + 2) % 3],
+                HandleId::PolyMid(e) if e < 3 => vec![e],
                 _ => Vec::new(),
             },
             ShapeGeometry::Poly { pts } => match handle {
                 HandleId::Vertex(i) if i < pts.len() && pts.len() >= 3 => {
                     vec![i, (i + pts.len() - 1) % pts.len()]
                 }
+                HandleId::PolyMid(e) if e < pts.len() && pts.len() >= 3 => vec![e],
                 _ => Vec::new(),
             },
             ShapeGeometry::Circle { .. } => Vec::new(),
@@ -3514,17 +3565,19 @@ pub struct PolygonAreaSolveResult {
     pub failure_reason: Option<String>,
 }
 
-/// Signed shoelace area `S(p) = 0.5 * sum(p_i × p_{i+1})`.
+/// Signed shoelace area `S(p) = 0.5 * sum((p_i - p_0) × (p_{i+1} - p_0))`.
+/// Subtracting `p_0` preserves full `f64` precision even far from the world origin (e.g. UTM coordinates).
 pub fn signed_polygon_area(pts: &[Vec2]) -> f64 {
     let n = pts.len();
     if n < 3 {
         return 0.0;
     }
+    let origin = pts[0];
     let mut sum = 0.0;
-    for i in 0..n {
+    for i in 1..(n - 1) {
         let a = pts[i];
-        let b = pts[(i + 1) % n];
-        sum += a.x * b.y - a.y * b.x;
+        let b = pts[i + 1];
+        sum += (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x);
     }
     0.5 * sum
 }
@@ -3707,45 +3760,110 @@ pub fn solve_polygon_area_lock(
         }
     }
 
-    // Section 7 fallback (Zero projected gradient `b == 0`):
-    // Try every adjacent pair `(i, j)` of movable vertices with non-parallel permitted directions
-    // `u, v` (`u × v != 0`), solving `alpha * beta = 2e / (u × v)` with equal-magnitude optimal
-    // displacements `|alpha| = |beta| = sqrt(|2e / (u × v)|)`.
+    // Section 7 fallback (Full 2-Vertex General Quadratic Solver — covers both `b == 0` AND
+    // Edge Case 6 where two axis-locked/unlocked vertices must move together with both linear
+    // terms and bilinear interaction `b_i * alpha + b_j * beta + c_ij * alpha * beta = e`!).
+    let movable_indices: Vec<usize> = (0..n)
+        .filter(|&i| {
+            !fixed_mask.get(i).copied().unwrap_or(false)
+                && locks.get(i).copied().unwrap_or(VertexLock::Unlocked) != VertexLock::Fixed
+        })
+        .collect();
     let mut best_pair: Option<(f64, Vec<Vec2>)> = None;
-    for i in 0..n {
-        let j = (i + 1) % n;
-        if fixed_mask.get(i).copied().unwrap_or(false)
-            || fixed_mask.get(j).copied().unwrap_or(false)
-        {
-            continue;
+    let unit_dir_for = |idx: usize, partner_axis: Option<Vec2>| -> Vec2 {
+        let lk = locks.get(idx).copied().unwrap_or(VertexLock::Unlocked);
+        if let Some(u) = lk.axis_unit() {
+            return u;
         }
-        let li = locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
-        let lj = locks.get(j).copied().unwrap_or(VertexLock::Unlocked);
-        if li == VertexLock::Fixed || lj == VertexLock::Fixed {
-            continue;
+        let g = d[idx];
+        let gl = g.x.hypot(g.y);
+        if gl > 1e-12 {
+            return Vec2::new(g.x / gl, g.y / gl);
         }
-        let (u, v) = match (li.axis_unit(), lj.axis_unit()) {
-            (Some(ui), Some(vj)) => (ui, vj),
-            (Some(ui), None) => (ui, Vec2::new(-ui.y, ui.x)),
-            (None, Some(vj)) => (Vec2::new(-vj.y, vj.x), vj),
-            (None, None) => (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)),
-        };
-        let cross = u.x * v.y - u.y * v.x;
-        if cross.abs() <= 1e-6 {
-            continue;
+        if let Some(pu) = partner_axis {
+            return Vec2::new(-pu.y, pu.x);
         }
-        let prod = (2.0 * e) / cross;
-        let mag = prod.abs().sqrt();
-        let sign_b = if prod >= 0.0 { 1.0 } else { -1.0 };
-        for s in [1.0, -1.0] {
-            let alpha = s * mag;
-            let beta = s * sign_b * mag;
-            let mut cand = proposed_pts.to_vec();
-            cand[i] = Vec2::new(cand[i].x + alpha * u.x, cand[i].y + alpha * u.y);
-            cand[j] = Vec2::new(cand[j].x + beta * v.x, cand[j].y + beta * v.y);
-            let cost = alpha * alpha + beta * beta;
-            if is_valid_solution(&cand) && best_pair.as_ref().is_none_or(|(bc, _)| cost < *bc) {
-                best_pair = Some((cost, cand));
+        Vec2::new(1.0, 0.0)
+    };
+    let area_grad_at = |idx: usize| -> Vec2 {
+        let prev = proposed_pts[(idx + n - 1) % n];
+        let next = proposed_pts[(idx + 1) % n];
+        Vec2::new(0.5 * (next.y - prev.y), 0.5 * (prev.x - next.x))
+    };
+
+    for m_a in 0..movable_indices.len() {
+        for m_b in (m_a + 1)..movable_indices.len() {
+            let i = movable_indices[m_a];
+            let j = movable_indices[m_b];
+            let li_axis = locks.get(i).copied().unwrap_or(VertexLock::Unlocked).axis_unit();
+            let lj_axis = locks.get(j).copied().unwrap_or(VertexLock::Unlocked).axis_unit();
+            let u = unit_dir_for(i, lj_axis);
+            let v = unit_dir_for(j, li_axis.or(Some(u)));
+
+            let gi = area_grad_at(i);
+            let gj = area_grad_at(j);
+            let bi = gi.x * u.x + gi.y * u.y;
+            let bj = gj.x * v.x + gj.y * v.y;
+            let cross_uv = u.x * v.y - u.y * v.x;
+            let c_ij = if (i + 1) % n == j {
+                0.5 * cross_uv
+            } else if (j + 1) % n == i {
+                -0.5 * cross_uv
+            } else {
+                0.0
+            };
+
+            // Solve `(bi * r_a + bj * r_b) * t + (c_ij * r_a * r_b) * t^2 = e` across a
+            // deterministic set of unit direction ratios `(r_a, r_b)` on the half-circle!
+            // Includes exact equal-magnitude (±45°), gradient direction, and 24 angular samples.
+            let mut ratios: Vec<(f64, f64)> = Vec::with_capacity(28);
+            let gnorm = bi.hypot(bj);
+            if gnorm > 1e-12 {
+                ratios.push((bi / gnorm, bj / gnorm));
+            }
+            const INV_SQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+            ratios.push((INV_SQRT2, INV_SQRT2));
+            ratios.push((INV_SQRT2, -INV_SQRT2));
+            const SAMPLES: usize = 24;
+            for k in 0..SAMPLES {
+                let phi = (k as f64) * std::f64::consts::PI / (SAMPLES as f64);
+                ratios.push((phi.cos(), phi.sin()));
+            }
+
+            let mut consider_alpha_beta = |alpha: f64, beta: f64| {
+                if !alpha.is_finite() || !beta.is_finite() {
+                    return;
+                }
+                let cost = alpha * alpha + beta * beta;
+                if best_pair.as_ref().is_some_and(|(bc, _)| cost >= *bc) {
+                    return;
+                }
+                let mut cand = proposed_pts.to_vec();
+                cand[i] = Vec2::new(cand[i].x + alpha * u.x, cand[i].y + alpha * u.y);
+                cand[j] = Vec2::new(cand[j].x + beta * v.x, cand[j].y + beta * v.y);
+                if is_valid_solution(&cand) {
+                    best_pair = Some((cost, cand));
+                }
+            };
+
+            for (ra, rb) in ratios {
+                let qa = c_ij * ra * rb;
+                let qb = bi * ra + bj * rb;
+                if qa.abs() <= 1e-12 {
+                    if qb.abs() > 1e-12 {
+                        let t = e / qb;
+                        consider_alpha_beta(ra * t, rb * t);
+                    }
+                } else {
+                    let disc = qb * qb + 4.0 * qa * e;
+                    if disc >= 0.0 {
+                        let sq = disc.sqrt();
+                        let t1 = (-qb + sq) / (2.0 * qa);
+                        let t2 = (-qb - sq) / (2.0 * qa);
+                        consider_alpha_beta(ra * t1, rb * t1);
+                        consider_alpha_beta(ra * t2, rb * t2);
+                    }
+                }
             }
         }
     }
@@ -3849,6 +3967,7 @@ fn drag_polygon_vertex_constrained(
             orig_pt.y + (s_def / g_norm2) * g_i.y,
         );
 
+        let mut axis_conflict = false;
         let q = if respect_vertex_lock {
             match my_lock {
                 VertexLock::Fixed => {
@@ -3860,23 +3979,21 @@ fn drag_polygon_vertex_constrained(
                 VertexLock::Unlocked => project_on_axis(rail_origin, e_unit, snap),
                 _ => {
                     if let Some(u) = my_lock.axis_unit() {
-                        let cross_eu = (e_unit.x * u.y - e_unit.y * u.x).abs();
-                        if cross_eu <= 1e-3 {
-                            // Lock axis is parallel to the iso-area line!
+                        // Only treat `u` as truly parallel to the iso-area line when sliding along
+                        // `u` produces negligible area change (`|g_i · u| <= 1e-7`, Edge Case 9)!
+                        let g_dot_u = g_i.x * u.x + g_i.y * u.y;
+                        if g_dot_u.abs() <= 1e-7 {
+                            // Lock axis is strictly parallel to the iso-area line!
                             if s_def.abs() <= AREA_EPS * 5.0 {
                                 project_on_axis(orig_pt, u, snap)
                             } else {
+                                axis_conflict = true;
                                 orig_pt
                             }
                         } else {
                             // Unique intersection of lock axis through `orig_pt` and iso-area line
-                            let g_dot_u = g_i.x * u.x + g_i.y * u.y;
-                            if g_dot_u.abs() > 1e-12 {
-                                let t_int = s_def / g_dot_u;
-                                Vec2::new(orig_pt.x + t_int * u.x, orig_pt.y + t_int * u.y)
-                            } else {
-                                orig_pt
-                            }
+                            let t_int = s_def / g_dot_u;
+                            Vec2::new(orig_pt.x + t_int * u.x, orig_pt.y + t_int * u.y)
                         }
                     } else {
                         project_on_axis(rail_origin, e_unit, snap)
@@ -3895,6 +4012,8 @@ fn drag_polygon_vertex_constrained(
             && polygon_is_simple(&cand)
         {
             Ok(cand)
+        } else if axis_conflict || (respect_vertex_lock && my_lock.is_locked()) {
+            Err("Shift lock axis conflicts with locked area — release Shift to glide freely".into())
         } else {
             Err(invalid_msg.into())
         }
@@ -3962,6 +4081,336 @@ fn drag_polygon_vertex_constrained(
     Err(sol
         .failure_reason
         .unwrap_or_else(|| "Cannot maintain locked area".into()))
+}
+
+/// Shared midpoint-handle drag solver for `Tri` and `Poly`:
+/// - **Normal mode (`!respect_vertex_lock`)**: translates edge `(i, j)` rigidly so the wall's
+///   exact length `||B0 - A0||` is strictly preserved (whether area is locked or unlocked).
+///   Under locked area, other unlocked/axis-locked vertices compensate via `solve_polygon_area_lock`;
+///   if all other vertices are `Fixed`, the rigid side glides smoothly along its exact iso-area rail!
+/// - **Shift mode (`respect_vertex_lock`)**: wall length is NOT forced constant; instead endpoints
+///   `i` and `j` strictly conform to their vertex locks (`Fixed` stays pinned, `Axis*` glides along
+///   its lock axis, `Unlocked` extends along its adjacent wall line when offsetting the wall parallel
+///   to itself), with area-lock compensation on any other free vertices.
+#[allow(clippy::too_many_arguments)]
+fn drag_polygon_midpoint_constrained(
+    orig_pts: &[Vec2],
+    edge_i: usize,
+    pointer: Vec2,
+    locked: bool,
+    target_area: f64,
+    min_area: f64,
+    snap: &mut dyn SnapProvider,
+    vertex_locks: &[VertexLock],
+    respect_vertex_lock: bool,
+    invalid_msg: &str,
+) -> Result<Vec<Vec2>, String> {
+    let n = orig_pts.len();
+    if n < 3 || edge_i >= n {
+        return Err("Invalid edge index".into());
+    }
+    let i = edge_i;
+    let j = (edge_i + 1) % n;
+    let a0 = orig_pts[i];
+    let b0 = orig_pts[j];
+    let l0 = a0.dist(b0);
+    if l0 <= 1e-6 {
+        return Err(invalid_msg.into());
+    }
+    let m0 = Vec2::new((a0.x + b0.x) * 0.5, (a0.y + b0.y) * 0.5);
+    let t_hat = Vec2::new((b0.x - a0.x) / l0, (b0.y - a0.y) / l0);
+    let n_hat = Vec2::new(-t_hat.y, t_hat.x);
+    let prev = orig_pts[(i + n - 1) % n];
+    let next = orig_pts[(j + 1) % n];
+
+    let s_orig = signed_polygon_area(orig_pts);
+    let winding_sign = if s_orig >= 0.0 { 1.0 } else { -1.0 };
+    let s_star = winding_sign * target_area;
+    let s_def = s_star - s_orig;
+
+    // -------------------------------------------------------------------------
+    // 1. NORMAL MODE (!Shift): rigidly translate edge `(i, j)` preserving exact length `l0`!
+    // -------------------------------------------------------------------------
+    if !respect_vertex_lock {
+        let try_rigid_iso_area_rail = |snap: &mut dyn SnapProvider| -> Result<Vec<Vec2>, String> {
+            // Exact linear area gradient for rigid translation `A = a0 + Δ, B = b0 + Δ`:
+            // `dS/dΔx = 0.5 * ((next.y - prev.y) + (b0.y - a0.y))`
+            // `dS/dΔy = -0.5 * ((next.x - prev.x) + (b0.x - a0.x))`
+            let gx = 0.5 * ((next.y - prev.y) + (b0.y - a0.y));
+            let gy = -0.5 * ((next.x - prev.x) + (b0.x - a0.x));
+            let g_norm2 = gx * gx + gy * gy;
+
+            let m_snapped = if g_norm2 <= 1e-12 {
+                // Parallelogram case: rigid edge translation causes zero area change!
+                if s_def.abs() > AREA_EPS * 5.0 {
+                    return Err("Cannot change locked area by translating this parallel side".into());
+                }
+                snap.snap_point(pointer)
+            } else {
+                let g_len = g_norm2.sqrt();
+                let rail_dir = Vec2::new(-gy / g_len, gx / g_len);
+                let rail_origin = Vec2::new(
+                    m0.x + (s_def / g_norm2) * gx,
+                    m0.y + (s_def / g_norm2) * gy,
+                );
+                let t = (pointer.x - rail_origin.x) * rail_dir.x
+                    + (pointer.y - rail_origin.y) * rail_dir.y;
+                let proj = Vec2::new(
+                    rail_origin.x + t * rail_dir.x,
+                    rail_origin.y + t * rail_dir.y,
+                );
+                snap.snap_on_line(proj, rail_origin, rail_dir.x, rail_dir.y)
+            };
+
+            let dx = m_snapped.x - m0.x;
+            let dy = m_snapped.y - m0.y;
+            let mut cand = orig_pts.to_vec();
+            cand[i] = Vec2::new(a0.x + dx, a0.y + dy);
+            cand[j] = Vec2::new(b0.x + dx, b0.y + dy);
+            if cand.iter().all(|p| p.is_finite())
+                && (signed_polygon_area(&cand) - s_star).abs() <= AREA_EPS * 5.0
+                && polygon_area(&cand) >= min_area
+                && polygon_is_simple(&cand)
+            {
+                Ok(cand)
+            } else {
+                Err(invalid_msg.into())
+            }
+        };
+
+        if !locked {
+            let m_target = snap.snap_point(pointer);
+            let dx = m_target.x - m0.x;
+            let dy = m_target.y - m0.y;
+            let mut cand = orig_pts.to_vec();
+            cand[i] = Vec2::new(a0.x + dx, a0.y + dy);
+            cand[j] = Vec2::new(b0.x + dx, b0.y + dy);
+            if polygon_is_simple(&cand) && polygon_area(&cand) >= min_area {
+                return Ok(cand);
+            }
+            return Err(invalid_msg.into());
+        }
+
+        let all_others_fixed = (0..n).filter(|&k| k != i && k != j).all(|k| {
+            vertex_locks.get(k).copied().unwrap_or(VertexLock::Unlocked) == VertexLock::Fixed
+        });
+        if all_others_fixed {
+            return try_rigid_iso_area_rail(snap);
+        }
+
+        let m_target = snap.snap_point(pointer);
+        let dx = m_target.x - m0.x;
+        let dy = m_target.y - m0.y;
+        let mut proposed = orig_pts.to_vec();
+        proposed[i] = Vec2::new(a0.x + dx, a0.y + dy);
+        proposed[j] = Vec2::new(b0.x + dx, b0.y + dy);
+        let mut forced_moved = vec![false; n];
+        forced_moved[i] = true;
+        forced_moved[j] = true;
+        let sol = solve_polygon_area_lock(
+            orig_pts,
+            &proposed,
+            &forced_moved,
+            vertex_locks,
+            target_area,
+            min_area,
+        );
+        if sol.exact && sol.pts.len() == n {
+            return Ok(sol.pts);
+        }
+        if sol
+            .failure_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("cannot change polygon area"))
+            && let Ok(rail_pts) = try_rigid_iso_area_rail(snap)
+        {
+            return Ok(rail_pts);
+        }
+        return Err(sol
+            .failure_reason
+            .unwrap_or_else(|| "Cannot maintain locked area".into()));
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. SHIFT MODE (respect_vertex_lock == true): wall length adapts to endpoints' locks!
+    // -------------------------------------------------------------------------
+    let lock_i = vertex_locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
+    let lock_j = vertex_locks.get(j).copied().unwrap_or(VertexLock::Unlocked);
+
+    // Both endpoints Free-locked (`Fixed`): wall stays strictly pinned!
+    if lock_i == VertexLock::Fixed && lock_j == VertexLock::Fixed {
+        if !locked || s_def.abs() <= AREA_EPS * 5.0 {
+            return Ok(orig_pts.to_vec());
+        }
+        return Err("Both endpoints of this wall have a Free lock".into());
+    }
+
+    // Helper: move a single non-fixed endpoint `mov_idx` while `pin_idx` stays fixed at `orig_pts[pin_idx]`.
+    let solve_one_pinned =
+        |pin_idx: usize, mov_idx: usize, mov_lock: VertexLock, snap: &mut dyn SnapProvider| -> Result<Vec<Vec2>, String> {
+            let p_pin = orig_pts[pin_idx];
+            let p_mov0 = orig_pts[mov_idx];
+            let mov_want = Vec2::new(2.0 * pointer.x - p_pin.x, 2.0 * pointer.y - p_pin.y);
+
+            let p_mov = if let Some(u) = mov_lock.axis_unit() {
+                // Midpoint moves along `(m0, u)` at half the rate of `p_mov`, so snapping `m`
+                // onto `(m0, u)` guarantees `p_mov` lands strictly on `(p_mov0, u)`!
+                let t_m = (pointer.x - m0.x) * u.x + (pointer.y - m0.y) * u.y;
+                let m_proj = Vec2::new(m0.x + t_m * u.x, m0.y + t_m * u.y);
+                let m_snap = snap.snap_on_line(m_proj, m0, u.x, u.y);
+                let s = 2.0 * ((m_snap.x - m0.x) * u.x + (m_snap.y - m0.y) * u.y);
+                Vec2::new(p_mov0.x + s * u.x, p_mov0.y + s * u.y)
+            } else {
+                // Unlocked endpoint: try snapping the midpoint target directly
+                let m_snap = snap.snap_point(pointer);
+                let cand_v = Vec2::new(2.0 * m_snap.x - p_pin.x, 2.0 * m_snap.y - p_pin.y);
+                if cand_v.dist(p_pin) >= 0.10 {
+                    cand_v
+                } else {
+                    mov_want
+                }
+            };
+
+            if p_mov.dist(p_pin) < 0.10 {
+                return Err(invalid_msg.into());
+            }
+            if !locked {
+                let mut cand = orig_pts.to_vec();
+                cand[mov_idx] = p_mov;
+                if polygon_is_simple(&cand) && polygon_area(&cand) >= min_area {
+                    return Ok(cand);
+                }
+                return Err(invalid_msg.into());
+            }
+
+            // Locked area: solve using other vertices, or fall back to single-vertex constrained drag
+            // (which already handles iso-area rail when all other vertices are Fixed!).
+            let mut proposed = orig_pts.to_vec();
+            proposed[mov_idx] = p_mov;
+            let mut forced_moved = vec![false; n];
+            forced_moved[pin_idx] = true;
+            forced_moved[mov_idx] = true;
+            let sol = solve_polygon_area_lock(
+                orig_pts,
+                &proposed,
+                &forced_moved,
+                vertex_locks,
+                target_area,
+                min_area,
+            );
+            if sol.exact && sol.pts.len() == n {
+                return Ok(sol.pts);
+            }
+            drag_polygon_vertex_constrained(
+                orig_pts,
+                mov_idx,
+                mov_want,
+                true,
+                target_area,
+                min_area,
+                snap,
+                vertex_locks,
+                true,
+                invalid_msg,
+            )
+        };
+
+    if lock_i == VertexLock::Fixed {
+        return solve_one_pinned(i, j, lock_j, snap);
+    }
+    if lock_j == VertexLock::Fixed {
+        return solve_one_pinned(j, i, lock_i, snap);
+    }
+
+    // Neither endpoint is Fixed: choose each endpoint's constraint direction!
+    // Explicit axis locks ALWAYS take priority; Unlocked endpoints extend along their adjacent wall
+    // (falling back to edge normal `n_hat` if the adjacent wall is collinear with edge `(i, j)`).
+    let slide_dir = |v0: Vec2, adj: Vec2, lk: VertexLock| -> Vec2 {
+        if let Some(u) = lk.axis_unit() {
+            return u;
+        }
+        let d = v0.dist(adj);
+        if d > 1e-6 {
+            let adj_u = Vec2::new((v0.x - adj.x) / d, (v0.y - adj.y) / d);
+            if (adj_u.x * n_hat.x + adj_u.y * n_hat.y).abs() > 0.08 {
+                return adj_u;
+            }
+        }
+        n_hat
+    };
+
+    let u_i = slide_dir(a0, prev, lock_i);
+    let u_j = slide_dir(b0, next, lock_j);
+    let dot_i = u_i.x * n_hat.x + u_i.y * n_hat.y;
+    let dot_j = u_j.x * n_hat.x + u_j.y * n_hat.y;
+
+    let (a_prop, b_prop) = if dot_i.abs() <= 1e-3 && dot_j.abs() <= 1e-3 {
+        // Both axis locks are strictly parallel to edge `(i, j)` -> slide along edge tangent `t_hat`.
+        let raw_t = (pointer.x - m0.x) * t_hat.x + (pointer.y - m0.y) * t_hat.y;
+        let proj = Vec2::new(m0.x + raw_t * t_hat.x, m0.y + raw_t * t_hat.y);
+        let m_snap = snap.snap_on_line(proj, m0, t_hat.x, t_hat.y);
+        let s = (m_snap.x - m0.x) * t_hat.x + (m_snap.y - m0.y) * t_hat.y;
+        (
+            Vec2::new(a0.x + s * t_hat.x, a0.y + s * t_hat.y),
+            Vec2::new(b0.x + s * t_hat.x, b0.y + s * t_hat.y),
+        )
+    } else if dot_i.abs() <= 1e-3 {
+        // Endpoint `i` is axis-locked along edge `(i, j)` and cannot leave the wall line; pin `i` & glide `j`
+        return solve_one_pinned(i, j, lock_j, snap);
+    } else if dot_j.abs() <= 1e-3 {
+        // Endpoint `j` is axis-locked along edge `(i, j)` and cannot leave the wall line; pin `j` & glide `i`
+        return solve_one_pinned(j, i, lock_i, snap);
+    } else {
+        // General parallel wall offset: offset wall by `d` along `n_hat`, intersecting each vertex's line!
+        let raw_d = (pointer.x - m0.x) * n_hat.x + (pointer.y - m0.y) * n_hat.y;
+        let d = snap.snap_along_axis(
+            m0,
+            n_hat,
+            raw_d,
+            l0 * 0.5,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        );
+        let s_i = d / dot_i;
+        let s_j = d / dot_j;
+        (
+            Vec2::new(a0.x + s_i * u_i.x, a0.y + s_i * u_i.y),
+            Vec2::new(b0.x + s_j * u_j.x, b0.y + s_j * u_j.y),
+        )
+    };
+
+    if a_prop.dist(b_prop) < 0.10 {
+        return Err(invalid_msg.into());
+    }
+
+    let mut proposed = orig_pts.to_vec();
+    proposed[i] = a_prop;
+    proposed[j] = b_prop;
+
+    if !locked {
+        if polygon_is_simple(&proposed) && polygon_area(&proposed) >= min_area {
+            return Ok(proposed);
+        }
+        return Err(invalid_msg.into());
+    }
+
+    let mut forced_moved = vec![false; n];
+    forced_moved[i] = true;
+    forced_moved[j] = true;
+    let sol = solve_polygon_area_lock(
+        orig_pts,
+        &proposed,
+        &forced_moved,
+        vertex_locks,
+        target_area,
+        min_area,
+    );
+    if sol.exact && sol.pts.len() == n {
+        return Ok(sol.pts);
+    }
+    Err(sol.failure_reason.unwrap_or_else(|| {
+        "Shift vertex constraints conflict with locked area — release Shift to glide freely".into()
+    }))
 }
 
 // =============================================================================

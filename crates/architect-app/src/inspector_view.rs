@@ -11,17 +11,17 @@ use crate::theme::{self, hex_to_color};
 use architect_core::color::{
     contrast_against_ink, is_low_contrast_against_ink, PRESET_SWATCHES,
 };
-use architect_core::editor::{EditorState, LayerAction, Tool};
+use architect_core::editor::{EditorState, LayerAction, MediaOrderAction, Tool};
 use architect_core::model::{
     Annotation, AnnotationKind, AppSettings, ArrowEnd, FillSource, Footprint, LeaderTextAttachment,
     PresenceRole, ShapeGeometry, ShapeKind, SymbolKind, ANNOTATION_SWATCHES,
     DEFAULT_LEADER_GAP_PX,
 };
-use architect_core::units::{format_area, format_area_input, format_length_input};
+use architect_core::units::{format_area, format_area_input, format_length_compact, format_length_input};
 use iced::alignment;
 use iced::widget::{
-    button, canvas, checkbox, column, container, mouse_area, pick_list, row, scrollable, space,
-    text, text_editor, text_input, toggler, tooltip, Column,
+    button, canvas, checkbox, column, container, mouse_area, pick_list, row, scrollable, slider,
+    space, text, text_editor, text_input, toggler, tooltip, Column,
 };
 use iced::{Color, Element, Font, Length};
 use std::collections::{HashMap, HashSet};
@@ -36,7 +36,7 @@ pub struct InspectorUiState {
     pub cat_hex_buf: String,
     pub cat_hex_invalid: bool,
 
-    // Selected room staged buffers & pending property edits (Revit-style Apply / mouse-exit)
+    // Selected room staged buffers & pending property edits (Apply / mouse-exit)
     pub label_buf: String,
     pub label_dirty: bool,
     pub pending_category_id: Option<Option<String>>,
@@ -351,14 +351,18 @@ pub fn view_inspector<'a>(
     settings: &'a AppSettings,
     ui: &'a InspectorUiState,
 ) -> Element<'a, Message> {
-    let has_property_footer = editor.selected_annotation().is_some()
-        || editor.tool.is_annotation()
-        || editor.anchor_footprint().is_some();
+    let is_mixed = editor.is_mixed_selection();
+    let has_property_footer = !is_mixed
+        && (editor.selected_annotation().is_some()
+            || editor.tool.is_annotation()
+            || editor.anchor_footprint().is_some());
 
-    let inner: Element<'a, Message> = if let Some(an) = editor.selected_annotation() {
-        view_annotation_inspector(editor, ui, Some(an))
+    let inner: Element<'a, Message> = if is_mixed {
+        view_mixed_selection_inspector(editor)
+    } else if let Some(an) = editor.selected_annotation() {
+        view_annotation_inspector(editor, settings, ui, Some(an))
     } else if editor.tool.is_annotation() {
-        view_annotation_inspector(editor, ui, None)
+        view_annotation_inspector(editor, settings, ui, None)
     } else if let Some(anchor_fp) = editor.anchor_footprint() {
         view_room_inspector(editor, settings, ui, anchor_fp)
     } else {
@@ -378,9 +382,9 @@ pub fn view_inspector<'a>(
                 })
                 .size(10.5)
                 .color(if pending {
-                    theme::TEXT_SECONDARY
+                    theme::text_secondary()
                 } else {
-                    theme::TEXT_MUTED
+                    theme::text_muted()
                 }),
                 space::horizontal(),
                 button(text("Apply").size(12))
@@ -438,13 +442,13 @@ fn view_floor_inspector<'a>(
     // Floor Header + Actions
     let floor_header = row![
         column![
-            text("FLOOR").size(10).color(theme::TEXT_MUTED),
-            text(&floor.name).size(15).color(theme::TEXT_PRIMARY),
+            text("FLOOR").size(10).color(theme::text_muted()),
+            text(&floor.name).size(15).color(theme::text_primary()),
         ]
         .spacing(2),
         space::horizontal(),
         tooltip(
-            button(icons::pencil(13.0, theme::TEXT_SECONDARY))
+            button(icons::pencil(13.0, theme::text_secondary()))
                 .padding(6)
                 .style(theme::btn_secondary)
                 .on_press(Message::StartRenameFloor(floor.id.clone())),
@@ -457,9 +461,9 @@ fn view_floor_inspector<'a>(
             button(icons::trash(
                 13.0,
                 if can_delete_floor {
-                    theme::DANGER_RED_LIGHT
+                    theme::danger_text()
                 } else {
-                    theme::TEXT_MUTED
+                    theme::text_muted()
                 },
             ))
             .padding(6)
@@ -490,7 +494,7 @@ fn view_floor_inspector<'a>(
                 column![
                     text(format!("Delete \"{}\" and its floor presences?", floor.name))
                         .size(12)
-                        .color(theme::DANGER_RED_LIGHT),
+                        .color(theme::danger_text()),
                     row![
                         button(text("Delete floor").size(11))
                             .padding([5, 10])
@@ -514,20 +518,20 @@ fn view_floor_inspector<'a>(
     // Floor footprint accounting card (occupied-only + explicit openings + unique vs occupied)
     let mut summary_col = column![
         row![
-            text("Occupied rooms").size(11).color(theme::TEXT_SECONDARY),
+            text("Occupied rooms").size(11).color(theme::text_secondary()),
             space::horizontal(),
             text(stats.occupied_count.to_string())
                 .size(12)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_PRIMARY),
+                .color(theme::text_primary()),
         ],
         row![
-            text("Floor occupied area").size(11).color(theme::TEXT_SECONDARY),
+            text("Floor occupied area").size(11).color(theme::text_secondary()),
             space::horizontal(),
             text(format_area(stats.occupied_area, settings.unit))
                 .size(12)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_PRIMARY),
+                .color(theme::text_primary()),
         ],
     ]
     .spacing(4);
@@ -540,7 +544,7 @@ fn view_floor_inspector<'a>(
                 if stats.opening_count == 1 { "opening" } else { "openings" }
             ))
             .size(11)
-            .color(theme::TEXT_MUTED),
+            .color(theme::text_muted()),
         );
     }
 
@@ -552,20 +556,20 @@ fn view_floor_inspector<'a>(
                 .style(theme::hairline_divider),
         );
         summary_col = summary_col.push(row![
-            text("Gross floor area").size(10).color(theme::TEXT_MUTED),
+            text("Gross floor area").size(10).color(theme::text_muted()),
             space::horizontal(),
             text(format_area(proj_stats.total_occupied_area, settings.unit))
                 .size(11)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::text_secondary()),
         ]);
         summary_col = summary_col.push(row![
-            text("Unique footprints").size(10).color(theme::TEXT_MUTED),
+            text("Unique footprints").size(10).color(theme::text_muted()),
             space::horizontal(),
             text(format_area(proj_stats.unique_footprint_area, settings.unit))
                 .size(11)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::text_secondary()),
         ]);
     }
 
@@ -582,7 +586,7 @@ fn view_floor_inspector<'a>(
         col = col.push(
             text("No rooms yet. Use the tool rail (R / C / T / L) to draw.")
                 .size(12)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
         );
     } else {
         let mut list = Column::new().spacing(3).width(Length::Fill);
@@ -611,32 +615,32 @@ fn view_floor_inspector<'a>(
                 PresenceRole::Occupied => text(format_area(fp.geometry.area(), settings.unit))
                     .size(11)
                     .font(Font::MONOSPACE)
-                    .color(theme::TEXT_SECONDARY)
+                    .color(theme::text_secondary())
                     .into(),
                 PresenceRole::OpenToBelow => text("not counted")
                     .size(10)
                     .font(Font::MONOSPACE)
-                    .color(theme::TEXT_MUTED)
+                    .color(theme::text_muted())
                     .into(),
             };
 
             let mut label_row = row![
-                text(glyph).size(12).color(theme::TEXT_MUTED),
+                text(glyph).size(12).color(theme::text_muted()),
                 fill_dot,
-                text(&fp.label).size(12).color(theme::TEXT_PRIMARY),
+                text(&fp.label).size(12).color(theme::text_primary()),
             ]
             .spacing(6)
             .align_y(alignment::Vertical::Center);
 
             if pr.role == PresenceRole::OpenToBelow {
                 label_row = label_row.push(
-                    container(text("opening").size(9).color(theme::TEXT_SECONDARY))
+                    container(text("opening").size(9).color(theme::text_secondary()))
                         .padding([1, 5])
                         .style(|_| {
                             theme::pill_badge(
-                                theme::BG_DEEP,
-                                theme::BORDER_HAIRLINE,
-                                theme::TEXT_SECONDARY,
+                                theme::bg_deep(),
+                                theme::border_hairline(),
+                                theme::text_secondary(),
                             )
                         }),
                 );
@@ -685,7 +689,7 @@ fn view_floor_inspector<'a>(
             .hex
             .as_deref()
             .map(hex_to_color)
-            .unwrap_or(theme::BG_DEEP);
+            .unwrap_or(theme::bg_deep());
         let swatch_btn = tooltip(
             button(space::horizontal())
                 .width(Length::Fixed(18.0))
@@ -720,7 +724,7 @@ fn view_floor_inspector<'a>(
             .width(Length::Fill)
             .into()
         } else {
-            button(text(&cat.name).size(12).color(theme::TEXT_PRIMARY))
+            button(text(&cat.name).size(12).color(theme::text_primary()))
                 .padding([2, 4])
                 .width(Length::Fill)
                 .style(theme::btn_ghost)
@@ -740,7 +744,7 @@ fn view_floor_inspector<'a>(
             text(stat_str)
                 .size(10)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
             button(text("×").size(12))
                 .padding([2, 6])
                 .style(theme::btn_ghost)
@@ -753,7 +757,7 @@ fn view_floor_inspector<'a>(
 
         if is_color_open {
             let mut swatches = row![
-                button(text("None").size(10).color(theme::TEXT_PRIMARY))
+                button(text("None").size(10).color(theme::text_primary()))
                     .padding([4, 7])
                     .style(theme::btn_secondary)
                     .on_press(Message::SetCategoryColor(cat.id.clone(), None)),
@@ -829,7 +833,7 @@ fn view_floor_inspector<'a>(
     col = col.push(
         text("Tip: Ctrl+click rooms for multi-select, or press ? for all shortcuts.")
             .size(11)
-            .color(theme::TEXT_MUTED),
+            .color(theme::text_muted()),
     );
 
     col.into()
@@ -857,14 +861,14 @@ fn view_room_inspector<'a>(
                         .color(iced::Color::WHITE),
                     text("Fill, category, layer order & delete apply to all selected rooms. Size fields edit the anchor.")
                         .size(10)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                 ]
                 .spacing(3),
             )
             .padding(9)
             .width(Length::Fill)
             .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::ACCENT_SOFT)),
+                background: Some(iced::Background::Color(theme::palette().accent_soft)),
                 border: iced::Border {
                     color: theme::ACCENT,
                     width: 1.0,
@@ -881,7 +885,7 @@ fn view_room_inspector<'a>(
             container(
                 text(fp.geometry.kind().display_name())
                     .size(10)
-                    .color(theme::TEXT_PRIMARY)
+                    .color(theme::text_primary())
             )
             .padding([2, 7])
             .style(theme::sub_surface),
@@ -896,7 +900,7 @@ fn view_room_inspector<'a>(
             })
             .size(11)
             .font(Font::MONOSPACE)
-            .color(theme::TEXT_SECONDARY),
+            .color(theme::text_secondary()),
         ]
         .align_y(alignment::Vertical::Center),
     );
@@ -1028,7 +1032,7 @@ fn view_room_inspector<'a>(
     col = col.push(
         column![
             row![
-                icons::layers(12.0, theme::TEXT_MUTED),
+                icons::layers(12.0, theme::text_muted()),
                 section_heading("LAYER ORDER (THIS FLOOR)"),
             ]
             .spacing(5)
@@ -1087,7 +1091,7 @@ fn view_geometry_fields<'a>(
                 .on_submit(Message::ApplyInspectorChanges);
         }
         column![
-            text(label).size(10).color(theme::TEXT_MUTED),
+            text(label).size(10).color(theme::text_muted()),
             ti,
         ]
         .spacing(3)
@@ -1102,7 +1106,7 @@ fn view_geometry_fields<'a>(
             text(format!("({unit_hint})"))
                 .size(10)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
         ]
         .align_y(alignment::Vertical::Center),
     ]
@@ -1207,10 +1211,10 @@ fn view_geometry_fields<'a>(
                         text("Free-draw boundary")
                             .size(11)
                             .font(Font::MONOSPACE)
-                            .color(theme::TEXT_SECONDARY),
-                        text("Double-click room on canvas to drag vertices, or right-click edges/vertices to add or remove points.")
+                            .color(theme::text_secondary()),
+                        text("Double-click room on canvas to move vertices (drag or click-move), left-click lock icons to set locks or remove points, or right-click edges to add points.")
                             .size(10)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                         button(
                             text(if editing {
                                 "Done editing vertices (Esc)"
@@ -1265,7 +1269,7 @@ fn view_fill_section<'a>(
         solid_swatch_dot(hex_to_color(eff_hex)),
         text(source.description())
             .size(12)
-            .color(theme::TEXT_PRIMARY),
+            .color(theme::text_primary()),
         space::horizontal(),
     ]
     .spacing(8)
@@ -1273,13 +1277,13 @@ fn view_fill_section<'a>(
 
     if low_contrast {
         row_content = row_content.push(
-            container(text("!").size(10).color(theme::DRIFT_AMBER_LIGHT))
+            container(text("!").size(10).color(theme::drift_amber_text()))
                 .padding([1, 5])
                 .style(|_| {
                     theme::pill_badge(
-                        Color::from_rgb(0.27, 0.20, 0.08),
+                        theme::drift_amber_bg(),
                         theme::DRIFT_AMBER,
-                        theme::DRIFT_AMBER_LIGHT,
+                        theme::drift_amber_text(),
                     )
                 }),
         );
@@ -1287,7 +1291,7 @@ fn view_fill_section<'a>(
     row_content = row_content.push(
         text(if ui.fill_popover_open { "▴" } else { "▾" })
             .size(11)
-            .color(theme::TEXT_MUTED),
+            .color(theme::text_muted()),
     );
 
     sec = sec.push(
@@ -1305,7 +1309,7 @@ fn view_fill_section<'a>(
                 contrast_against_ink(eff_hex)
             ))
             .size(10)
-            .color(theme::DRIFT_AMBER_LIGHT),
+            .color(theme::drift_amber_text()),
         );
     }
 
@@ -1347,7 +1351,7 @@ fn view_fill_section<'a>(
 
         // Project saved palette (with × remove buttons)
         if !editor.project.palette.is_empty() {
-            pop = pop.push(text("PROJECT PALETTE").size(9).color(theme::TEXT_MUTED));
+            pop = pop.push(text("PROJECT PALETTE").size(9).color(theme::text_muted()));
             let mut pal_row = row![].spacing(6).align_y(alignment::Vertical::Center);
             for hex in &editor.project.palette {
                 let active = fp.fill.as_deref() == Some(hex.as_str());
@@ -1376,7 +1380,7 @@ fn view_fill_section<'a>(
 
         // Recents row
         if !editor.project.recents.is_empty() {
-            pop = pop.push(text("RECENT").size(9).color(theme::TEXT_MUTED));
+            pop = pop.push(text("RECENT").size(9).color(theme::text_muted()));
             let mut rec_row = row![].spacing(6);
             for hex in &editor.project.recents {
                 let active = fp.fill.as_deref() == Some(hex.as_str());
@@ -1427,7 +1431,7 @@ fn view_fill_section<'a>(
 
         let hex_and_rgb = column![
             row![
-                text("Hex").size(10).color(theme::TEXT_MUTED).width(Length::Fixed(28.0)),
+                text("Hex").size(10).color(theme::text_muted()).width(Length::Fixed(28.0)),
                 text_input("#RRGGBB", &ui.picker_hex_buf)
                     .on_input(Message::PickerHexChanged)
                     .on_submit(Message::ApplyCustomColorPicker)
@@ -1472,7 +1476,7 @@ fn view_fill_section<'a>(
             picker_col = picker_col.push(
                 text("Advisory: contrast against ink is under 3:1 (labels may be harder to read)")
                     .size(10)
-                    .color(theme::DRIFT_AMBER_LIGHT),
+                    .color(theme::drift_amber_text()),
             );
         }
 
@@ -1489,7 +1493,7 @@ fn view_fill_section<'a>(
 
 fn rgb_field<'a>(label: &'static str, val: &'a str, invalid: bool, channel: u8) -> Element<'a, Message> {
     row![
-        text(label).size(10).color(theme::TEXT_MUTED),
+        text(label).size(10).color(theme::text_muted()),
         text_input("0", val)
             .on_input(move |s| Message::PickerRgbChanged(channel, s))
             .on_submit(Message::ApplyCustomColorPicker)
@@ -1521,9 +1525,9 @@ fn view_area_lock_section<'a>(
                 .padding([2, 6])
                 .style(|_| {
                     theme::pill_badge(
-                        Color::from_rgb(0.27, 0.20, 0.08),
+                        theme::drift_amber_bg(),
                         theme::DRIFT_AMBER,
-                        theme::DRIFT_AMBER_LIGHT,
+                        theme::drift_amber_text(),
                     )
                 })
                 .into()
@@ -1532,35 +1536,35 @@ fn view_area_lock_section<'a>(
                 .padding([2, 6])
                 .style(|_| {
                     theme::pill_badge(
-                        Color::from_rgb(0.11, 0.22, 0.16),
+                        theme::lock_green_bg(),
                         theme::LOCK_GREEN,
-                        theme::LOCK_GREEN_LIGHT,
+                        theme::lock_green_text(),
                     )
                 })
                 .into()
         }
     } else {
-        text("Unlocked").size(10).color(theme::TEXT_MUTED).into()
+        text("Unlocked").size(10).color(theme::text_muted()).into()
     };
 
     let mut box_col = column![
         row![
             if eff_lock {
-                icons::lock(13.0, if drifted && fp.area_lock { theme::DRIFT_AMBER_LIGHT } else { theme::LOCK_GREEN_LIGHT })
+                icons::lock(13.0, if drifted && fp.area_lock { theme::drift_amber_text() } else { theme::lock_green_text() })
             } else {
-                icons::unlock(13.0, theme::TEXT_MUTED)
+                icons::unlock(13.0, theme::text_muted())
             },
             text(area_str)
                 .size(14)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_PRIMARY),
+                .color(theme::text_primary()),
             space::horizontal(),
             badge,
         ]
         .spacing(6)
         .align_y(alignment::Vertical::Center),
         row![
-            text("Lock footprint area").size(12).color(theme::TEXT_SECONDARY),
+            text("Lock footprint area").size(12).color(theme::text_secondary()),
             space::horizontal(),
             toggler(eff_lock)
                 .size(18)
@@ -1576,7 +1580,7 @@ fn view_area_lock_section<'a>(
             row![
                 text(format!("Target ({})", settings.unit.area_suffix()))
                     .size(11)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
                 text_input("Area", &ui.area_target_buf)
                     .on_input(Message::AreaTargetChanged)
                     .on_submit(Message::ApplyInspectorChanges)
@@ -1600,7 +1604,7 @@ fn view_area_lock_section<'a>(
                     "{locked_cnt} of {n} vertices constrained · click vertex lock icons in edit mode"
                 ))
                 .size(10)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
             );
             box_col = box_col.push(
                 button(
@@ -1632,7 +1636,7 @@ fn view_area_lock_section<'a>(
             box_col = box_col.push(
                 text(format!("{summary}\nClick any vertex lock badge on canvas to configure."))
                     .size(10)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             );
         }
 
@@ -1644,7 +1648,7 @@ fn view_area_lock_section<'a>(
                         format_area(target, settings.unit)
                     ))
                     .size(10)
-                    .color(theme::DRIFT_AMBER_LIGHT),
+                    .color(theme::drift_amber_text()),
                 );
             }
     }
@@ -1677,7 +1681,7 @@ fn view_glued_walls_section<'a>(
                 icons::glue(12.0, Color::from_rgb8(0xA7, 0x8B, 0xFA)),
                 text(format!("{wall_lbl} ↔ {partner_label}"))
                     .size(11)
-                    .color(theme::TEXT_PRIMARY)
+                    .color(theme::text_primary())
                     .width(Length::Fill),
                 button(text("Unglue").size(10))
                     .padding([3, 7])
@@ -1740,7 +1744,7 @@ fn view_floors_section<'a>(
                 row![
                     text(name_txt)
                         .size(11)
-                        .color(if is_cur { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY })
+                        .color(if is_cur { theme::text_primary() } else { theme::text_secondary() })
                         .width(Length::Fill),
                     pick_list(PresenceRole::ALL, Some(pr.role), move |role| {
                         Message::ChangePresenceRole {
@@ -1842,7 +1846,7 @@ fn view_floors_section<'a>(
     sec = sec.push(
         button(
             row![
-                icons::duplicate(13.0, theme::TEXT_PRIMARY),
+                icons::duplicate(13.0, theme::text_primary()),
                 text("Duplicate room (Ctrl+D)").size(11),
             ]
             .spacing(6)
@@ -1858,7 +1862,7 @@ fn view_floors_section<'a>(
         sec = sec.push(
             button(
                 row![
-                    icons::trash(13.0, theme::DANGER_RED_LIGHT),
+                    icons::trash(13.0, theme::danger_text()),
                     text(format!(
                         "Remove {} selected from this floor",
                         editor.selection.len()
@@ -1880,7 +1884,7 @@ fn view_floors_section<'a>(
                     column![
                         text("Removing this room leaves openings on other floors without an occupied room below.")
                             .size(11)
-                            .color(theme::DRIFT_AMBER_LIGHT),
+                            .color(theme::drift_amber_text()),
                         row![
                             button(text("Remove anyway").size(11))
                                 .padding([5, 9])
@@ -1921,7 +1925,7 @@ fn view_floors_section<'a>(
         sec = sec.push(
             button(
                 row![
-                    icons::trash(13.0, theme::DANGER_RED_LIGHT),
+                    icons::trash(13.0, theme::danger_text()),
                     text("Delete room everywhere").size(11),
                 ]
                 .spacing(6)
@@ -1938,7 +1942,7 @@ fn view_floors_section<'a>(
 }
 
 fn section_heading<'a>(title: &'static str) -> Element<'a, Message> {
-    text(title).size(10).color(theme::TEXT_MUTED).into()
+    text(title).size(10).color(theme::text_muted()).into()
 }
 
 fn solid_swatch_dot<'a>(color: Color) -> Element<'a, Message> {
@@ -1948,7 +1952,7 @@ fn solid_swatch_dot<'a>(color: Color) -> Element<'a, Message> {
         .style(move |_| container::Style {
             background: Some(iced::Background::Color(color)),
             border: iced::Border {
-                color: theme::BORDER_HAIRLINE,
+                color: theme::border_hairline(),
                 width: 1.0,
                 radius: 3.0.into(),
             },
@@ -1964,7 +1968,7 @@ fn hollow_swatch_dot<'a>() -> Element<'a, Message> {
         .style(|_| container::Style {
             background: Some(iced::Background::Color(Color::TRANSPARENT)),
             border: iced::Border {
-                color: theme::TEXT_MUTED,
+                color: theme::text_muted(),
                 width: 1.0,
                 radius: 3.0.into(),
             },
@@ -1974,11 +1978,71 @@ fn hollow_swatch_dot<'a>() -> Element<'a, Message> {
 }
 
 // -----------------------------------------------------------------------------
+// Mixed Selection Inspector (Rooms + Annotations selected together via Ctrl+Click)
+// -----------------------------------------------------------------------------
+
+fn view_mixed_selection_inspector<'a>(editor: &'a EditorState) -> Element<'a, Message> {
+    let r_cnt = editor.selection.len();
+    let a_cnt = editor.selected_annotations.len();
+    let summary = format!(
+        "{r_cnt} {} & {a_cnt} {} selected",
+        if r_cnt == 1 { "room" } else { "rooms" },
+        if a_cnt == 1 { "annotation" } else { "annotations" },
+    );
+
+    column![
+        column![
+            text("MIXED SELECTION").size(10).color(theme::ACCENT_HOVER),
+            text("Rooms & Annotations").size(15).color(theme::text_primary()),
+        ]
+        .spacing(2),
+        container(
+            column![
+                text(summary).size(12.5).color(Color::WHITE),
+                text("Drag any selected item to move all together · Hold Ctrl+Drag to duplicate · Arrow keys to nudge · Ctrl+C / Ctrl+V to copy & paste · Delete to remove all.")
+                    .size(10.5)
+                    .color(theme::text_primary()),
+            ]
+            .spacing(5),
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(theme::palette().accent_soft)),
+            border: iced::Border {
+                color: theme::ACCENT,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        }),
+        button(
+            row![
+                icons::trash(13.0, Color::WHITE),
+                text(format!("Delete All ({})", r_cnt + a_cnt))
+                    .size(11.5)
+                    .color(Color::WHITE),
+            ]
+            .spacing(6)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([7, 12])
+        .width(Length::Fill)
+        .style(theme::btn_danger)
+        .on_press(Message::DeleteSelectedFromFloor),
+    ]
+    .spacing(12)
+    .width(Length::Fill)
+    .into()
+}
+
+// -----------------------------------------------------------------------------
 // Per-Floor Annotation Inspector & Tool Options Panel
 // -----------------------------------------------------------------------------
 
 fn view_annotation_inspector<'a>(
     editor: &'a EditorState,
+    settings: &'a AppSettings,
     ui: &'a InspectorUiState,
     selected: Option<&'a Annotation>,
 ) -> Element<'a, Message> {
@@ -1994,10 +2058,10 @@ fn view_annotation_inspector<'a>(
     col = col.push(
         column![
             text(badge_txt).size(10).color(theme::ACCENT_HOVER),
-            text(title_txt).size(15).color(theme::TEXT_PRIMARY),
+            text(title_txt).size(15).color(theme::text_primary()),
             text("Per-floor markup · Ctrl+click for multi-select")
                 .size(10)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
         ]
         .spacing(2),
     );
@@ -2011,14 +2075,14 @@ fn view_annotation_inspector<'a>(
                         .color(Color::WHITE),
                     text("Colour, stroke, style, drag-move & delete apply to all selected annotations.")
                         .size(10)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                 ]
                 .spacing(3),
             )
             .padding(9)
             .width(Length::Fill)
             .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::ACCENT_SOFT)),
+                background: Some(iced::Background::Color(theme::palette().accent_soft)),
                 border: iced::Border {
                     color: theme::ACCENT,
                     width: 1.0,
@@ -2027,6 +2091,177 @@ fn view_annotation_inspector<'a>(
                 ..Default::default()
             }),
         );
+    }
+
+    // Dedicated property panel when an Imported Media (PDF / PNG / JPG) annotation is selected!
+    if let Some(an) = selected
+        && let AnnotationKind::Media {
+            name,
+            px_w,
+            px_h,
+            w,
+            h,
+            opacity,
+            behind_rooms,
+            ..
+        } = &an.kind
+    {
+        let transp_pct = ((1.0 - opacity.clamp(0.05, 1.0)) * 100.0).round().clamp(0.0, 95.0);
+        let is_scaling = editor
+            .media_scale_draft
+            .as_ref()
+            .is_some_and(|d| d.annot_id == an.id);
+        let scale_btn: Element<'a, Message> = if is_scaling {
+            button(
+                row![
+                    icons::scale_ruler(13.0, Color::WHITE),
+                    text("Cancel Scale (Esc)").size(11).color(Color::WHITE),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(theme::btn_danger)
+            .on_press(Message::CancelMediaScale)
+            .into()
+        } else {
+            button(
+                row![
+                    icons::scale_ruler(13.0, Color::WHITE),
+                    text("Scale (Pick 2 Points)").size(11).color(Color::WHITE),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(theme::btn_primary)
+            .on_press(Message::BeginMediaScale)
+            .into()
+        };
+
+        let layer_badge = if *behind_rooms {
+            "Layer: Behind rooms"
+        } else {
+            "Layer: Above rooms"
+        };
+
+        col = col.push(
+            container(
+                column![
+                    text(name.clone()).size(12).color(theme::text_primary()),
+                    text(format!(
+                        "{} × {}  ({px_w} × {px_h} px)",
+                        format_length_compact(*w, settings.unit),
+                        format_length_compact(*h, settings.unit),
+                    ))
+                    .size(10.5)
+                    .font(Font::MONOSPACE)
+                    .color(theme::text_secondary()),
+                    text("Select near outer edges · Drag corners to resize")
+                        .size(10)
+                        .color(theme::text_muted()),
+                ]
+                .spacing(3),
+            )
+            .padding(9)
+            .width(Length::Fill)
+            .style(theme::sub_surface),
+        );
+
+        col = col.push(
+            column![
+                section_heading("CALIBRATE SCALE"),
+                scale_btn,
+                text("Click two known points on the media, then enter the real distance between them (e.g. 2m).")
+                    .size(10)
+                    .color(theme::text_muted()),
+            ]
+            .spacing(5),
+        );
+
+        col = col.push(
+            column![
+                row![
+                    section_heading("TRANSPARENCY"),
+                    space::horizontal(),
+                    text(format!("{transp_pct:.0}%"))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(theme::text_primary()),
+                ]
+                .align_y(alignment::Vertical::Center),
+                slider(0.0..=95.0, transp_pct, Message::SetMediaTransparency).step(1.0),
+            ]
+            .spacing(5),
+        );
+
+        col = col.push(
+            column![
+                row![
+                    section_heading("RENDER ORDER"),
+                    space::horizontal(),
+                    text(layer_badge).size(10).color(theme::ACCENT_HOVER),
+                ]
+                .align_y(alignment::Vertical::Center),
+                row![
+                    button(text("Bottom").size(10.5))
+                        .padding([5, 6])
+                        .width(Length::Fill)
+                        .style(theme::btn_secondary)
+                        .on_press(Message::ReorderMedia(MediaOrderAction::Bottom)),
+                    button(text("Move Back").size(10.5))
+                        .padding([5, 6])
+                        .width(Length::Fill)
+                        .style(theme::btn_secondary)
+                        .on_press(Message::ReorderMedia(MediaOrderAction::MoveBack)),
+                ]
+                .spacing(5),
+                row![
+                    button(text("Move Front").size(10.5))
+                        .padding([5, 6])
+                        .width(Length::Fill)
+                        .style(theme::btn_secondary)
+                        .on_press(Message::ReorderMedia(MediaOrderAction::MoveFront)),
+                    button(text("Top").size(10.5))
+                        .padding([5, 6])
+                        .width(Length::Fill)
+                        .style(theme::btn_secondary)
+                        .on_press(Message::ReorderMedia(MediaOrderAction::Top)),
+                ]
+                .spacing(5),
+            ]
+            .spacing(5),
+        );
+
+        let del_lbl = if sel_count > 1 {
+            format!("Delete {sel_count} annotations (Del)")
+        } else {
+            "Delete media (Del)".to_string()
+        };
+        col = col.push(
+            container(space::horizontal())
+                .height(Length::Fixed(1.0))
+                .width(Length::Fill)
+                .style(theme::hairline_divider),
+        );
+        col = col.push(
+            button(
+                row![
+                    icons::trash(13.0, theme::danger_text()),
+                    text(del_lbl).size(11),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(theme::btn_danger)
+            .on_press(Message::DeleteSelectedAnnotation),
+        );
+
+        return col.into();
     }
 
     // Determine active colour (preferring staged selection before Apply)
@@ -2176,6 +2411,7 @@ fn view_annotation_inspector<'a>(
                     is_selected: true,
                 }
             }
+            AnnotationKind::Media { .. } => unreachable!("Media handled above"),
         },
         None => match editor.tool {
             Tool::AnnotLine => Mode::Line {
@@ -2273,7 +2509,7 @@ fn view_annotation_inspector<'a>(
                     section_heading("LINE ENDS (GOOGLE SLIDES STYLE)"),
                     row![
                         column![
-                            text("Start end").size(10).color(theme::TEXT_MUTED),
+                            text("Start end").size(10).color(theme::text_muted()),
                             pick_list(
                                 ArrowEnd::ALL,
                                 Some(start_arrow),
@@ -2288,7 +2524,7 @@ fn view_annotation_inspector<'a>(
                         .spacing(3)
                         .width(Length::Fill),
                         column![
-                            text("End end").size(10).color(theme::TEXT_MUTED),
+                            text("End end").size(10).color(theme::text_muted()),
                             pick_list(
                                 ArrowEnd::ALL,
                                 Some(end_arrow),
@@ -2332,7 +2568,7 @@ fn view_annotation_inspector<'a>(
                         row![
                             section_heading("TEXT CONTENT"),
                             space::horizontal(),
-                            text("Enter = new line").size(9.5).color(theme::TEXT_MUTED),
+                            text("Enter = new line").size(9.5).color(theme::text_muted()),
                         ]
                         .align_y(alignment::Vertical::Center),
                         text_editor(&ui.annot_text_editor)
@@ -2349,7 +2585,7 @@ fn view_annotation_inspector<'a>(
                 col = col.push(
                     text("Click anywhere on the canvas to place a multiline text note.")
                         .size(11)
-                        .color(theme::TEXT_SECONDARY),
+                        .color(theme::text_secondary()),
                 );
             }
             let mut sz_row = row![].spacing(4);
@@ -2391,7 +2627,7 @@ fn view_annotation_inspector<'a>(
             if has_leader {
                 text_col = text_col.push(
                     row![
-                        text("Tip end").size(10).color(theme::TEXT_MUTED),
+                        text("Tip end").size(10).color(theme::text_muted()),
                         space::horizontal(),
                         pick_list(
                             ArrowEnd::ALL,
@@ -2409,7 +2645,7 @@ fn view_annotation_inspector<'a>(
 
                 text_col = text_col.push(
                     row![
-                        text("Leader spacing (px)").size(10).color(theme::TEXT_MUTED),
+                        text("Leader spacing (px)").size(10).color(theme::text_muted()),
                         space::horizontal(),
                         text_input("6", &ui.annot_leader_gap_buf)
                             .on_input(Message::AnnotLeaderGapChanged)
@@ -2425,7 +2661,7 @@ fn view_annotation_inspector<'a>(
 
                 text_col = text_col.push(
                     row![
-                        text("Attachment").size(10).color(theme::TEXT_MUTED),
+                        text("Attachment").size(10).color(theme::text_muted()),
                         space::horizontal(),
                         pick_list(
                             LeaderTextAttachment::ALL,
@@ -2450,8 +2686,8 @@ fn view_annotation_inspector<'a>(
                                         text("ATTACHED TO GEOMETRY")
                                             .size(9)
                                             .font(Font::MONOSPACE)
-                                            .color(theme::LOCK_GREEN_LIGHT),
-                                        text(desc).size(11).color(theme::TEXT_PRIMARY),
+                                            .color(theme::lock_green_text()),
+                                        text(desc).size(11).color(theme::text_primary()),
                                     ]
                                     .spacing(2),
                                     space::horizontal(),
@@ -2470,7 +2706,7 @@ fn view_annotation_inspector<'a>(
                         text_col = text_col.push(
                             text("Drag the leader tip handle onto any room vertex, edge, or interior to snap and stay attached.")
                                 .size(10)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                     }
                 }
@@ -2495,7 +2731,7 @@ fn view_annotation_inspector<'a>(
                         "Freehand pen stroke — drag freely anywhere on the plan."
                     })
                     .size(11)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(theme::text_secondary()),
                     section_heading("STROKE WIDTH (PX)"),
                     width_selector(presets, stroke_width),
                 ]
@@ -2540,7 +2776,7 @@ fn view_annotation_inspector<'a>(
             } else {
                 text("Open line symbol (click & drag on canvas to size; rotate with knob)")
                     .size(10)
-                    .color(theme::TEXT_MUTED)
+                    .color(theme::text_muted())
                     .into()
             };
 
@@ -2589,7 +2825,7 @@ fn view_annotation_inspector<'a>(
         col = col.push(
             button(
                 row![
-                    icons::trash(13.0, theme::DANGER_RED_LIGHT),
+                    icons::trash(13.0, theme::danger_text()),
                     text(del_lbl).size(11),
                 ]
                 .spacing(6)

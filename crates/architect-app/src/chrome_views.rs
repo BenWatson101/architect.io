@@ -2,25 +2,29 @@
 //! Empty-Floor Invitation Card, On-Canvas Inline Rename, Help Modal, and Toast Overlay.
 
 use crate::icons;
+use crate::media_import::{ImportSourceKind, MediaImportModalState};
 use crate::messages::{ExportScaleChoice, GridChoice, Message};
 use crate::theme;
-use architect_core::editor::{EditorState, Toast, Tool};
+use architect_core::editor::{EditorState, FreeDrawSnapOverride, Toast, Tool};
 use architect_core::export::{
     analyze_export_layout, format_scale_ratio, ExportFormat, ExportOptions, ExportScale,
     ExportScope, PageOrientation, PageSizePreset, PaperUnit, PngScale, STANDARD_EXPORT_SCALES,
 };
-use architect_core::model::{AppSettings, SnapOptionKind, VertexLock, TEXT_SIZE_STEPS};
+use architect_core::model::{
+    AppSettings, ShortcutAction, SnapOptionKind, Vec2, VertexLock, TEXT_SIZE_STEPS,
+};
 use architect_core::units::{format_area, format_length, UnitSystem, GRID_PRESETS_METERS};
 use iced::alignment;
 use iced::widget::{
-    button, checkbox, column, container, mouse_area, pick_list, row, scrollable, space, text,
-    text_editor, text_input, tooltip,
+    button, checkbox, column, container, image, mouse_area, pick_list, row, scrollable, space,
+    text, text_editor, text_input, tooltip,
 };
-use iced::{Color, Element, Font, Length, Padding};
+use iced::{Color, ContentFit, Element, Font, Length, Padding};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SavePillState {
     Editing,
+    Unsaved,
     Saving,
     Saved(String),
     Error(String),
@@ -59,8 +63,8 @@ pub fn view_header<'a>(
 ) -> Element<'a, Message> {
     let back_btn = button(
         row![
-            icons::chevron_left(13.0, theme::TEXT_SECONDARY),
-            text("Projects").size(12).color(theme::TEXT_PRIMARY),
+            icons::chevron_left(13.0, theme::text_secondary()),
+            text("Projects").size(12).color(theme::text_primary()),
         ]
         .spacing(4)
         .align_y(alignment::Vertical::Center),
@@ -93,7 +97,7 @@ pub fn view_header<'a>(
         .into()
     } else {
         tooltip(
-            button(text(&editor.project.name).size(14).color(theme::TEXT_PRIMARY))
+            button(text(&editor.project.name).size(14).color(theme::text_primary()))
                 .padding([5, 8])
                 .style(theme::btn_ghost)
                 .on_press(Message::StartRenameActiveProject),
@@ -109,19 +113,50 @@ pub fn view_header<'a>(
     let save_pill: Element<'a, Message> = match &ui.save_pill {
         SavePillState::Editing => container(
             row![
-                dot(theme::TEXT_MUTED),
-                text("Editing").size(11).color(theme::TEXT_SECONDARY),
+                dot(theme::text_muted()),
+                text("Editing").size(11).color(theme::text_secondary()),
             ]
             .spacing(6)
             .align_y(alignment::Vertical::Center),
         )
         .padding([3, 9])
-        .style(|_| theme::pill_badge(theme::BG_SURFACE, theme::BORDER_HAIRLINE, theme::TEXT_SECONDARY))
+        .style(|_| theme::pill_badge(theme::bg_surface(), theme::border_hairline(), theme::text_secondary()))
+        .into(),
+        SavePillState::Unsaved => button(
+            row![
+                dot(theme::drift_amber_text()),
+                text("Unsaved").size(11).color(theme::drift_amber_text()),
+            ]
+            .spacing(6)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([3, 9])
+        .style(|_th, status| {
+            let p = theme::palette();
+            iced::widget::button::Style {
+                background: Some(iced::Background::Color(if matches!(
+                    status,
+                    iced::widget::button::Status::Hovered
+                ) {
+                    p.bg_surface_hover
+                } else {
+                    p.drift_amber_bg
+                })),
+                text_color: p.drift_amber_text,
+                border: iced::Border {
+                    color: p.drift_amber,
+                    width: 1.0,
+                    radius: 999.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(Message::ManualSave)
         .into(),
         SavePillState::Saving => container(
             row![
-                dot(theme::DRIFT_AMBER_LIGHT),
-                text("Saving…").size(11).color(theme::DRIFT_AMBER_LIGHT),
+                dot(theme::drift_amber_text()),
+                text("Saving…").size(11).color(theme::drift_amber_text()),
             ]
             .spacing(6)
             .align_y(alignment::Vertical::Center),
@@ -129,19 +164,19 @@ pub fn view_header<'a>(
         .padding([3, 9])
         .style(|_| {
             theme::pill_badge(
-                Color::from_rgb(0.24, 0.19, 0.09),
+                theme::drift_amber_bg(),
                 theme::DRIFT_AMBER,
-                theme::DRIFT_AMBER_LIGHT,
+                theme::drift_amber_text(),
             )
         })
         .into(),
         SavePillState::Saved(ts) => container(
             row![
-                dot(theme::LOCK_GREEN_LIGHT),
+                dot(theme::lock_green_text()),
                 text(format!("Saved {ts}"))
                     .size(11)
                     .font(Font::MONOSPACE)
-                    .color(theme::LOCK_GREEN_LIGHT),
+                    .color(theme::lock_green_text()),
             ]
             .spacing(6)
             .align_y(alignment::Vertical::Center),
@@ -149,18 +184,18 @@ pub fn view_header<'a>(
         .padding([3, 9])
         .style(|_| {
             theme::pill_badge(
-                Color::from_rgb(0.11, 0.21, 0.16),
+                theme::lock_green_bg(),
                 theme::LOCK_GREEN,
-                theme::LOCK_GREEN_LIGHT,
+                theme::lock_green_text(),
             )
         })
         .into(),
         SavePillState::Error(_) => button(
             row![
-                dot(theme::DANGER_RED_LIGHT),
+                dot(theme::danger_text()),
                 text("Save error · Retry")
                     .size(11)
-                    .color(theme::DANGER_RED_LIGHT),
+                    .color(theme::danger_text()),
             ]
             .spacing(6)
             .align_y(alignment::Vertical::Center),
@@ -222,7 +257,7 @@ pub fn view_header<'a>(
     tabs = tabs.push(tooltip(
         button(
             row![
-                icons::plus(11.0, theme::TEXT_SECONDARY),
+                icons::plus(11.0, theme::text_secondary()),
                 text("Floor").size(11),
             ]
             .spacing(4)
@@ -239,10 +274,19 @@ pub fn view_header<'a>(
 
     let unit_picker = pick_list(UnitSystem::ALL, Some(settings.unit), Message::ChangeUnit)
         .text_size(12)
-        .padding([5, 9])
-        .width(Length::Fixed(148.0))
+        .padding([5, 8])
+        .width(Length::Fixed(132.0))
         .style(theme::pick_list_style)
         .menu_style(theme::pick_list_menu_style);
+
+    let key_tip = |base: &str, action: ShortcutAction| -> String {
+        let sc = settings.keybinds.primary_label(action);
+        if sc.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base} ({sc})")
+        }
+    };
 
     let can_undo = editor.history.can_undo()
         || editor.free_draw_draft.is_some()
@@ -251,15 +295,15 @@ pub fn view_header<'a>(
         button(icons::undo(
             14.0,
             if can_undo {
-                theme::TEXT_PRIMARY
+                theme::text_primary()
             } else {
-                theme::TEXT_MUTED
+                theme::text_muted()
             },
         ))
         .padding([6, 8])
         .style(theme::btn_secondary)
         .on_press_maybe(can_undo.then_some(Message::Undo)),
-        container(text("Undo (Ctrl+Z)").size(11))
+        container(text(key_tip("Undo", ShortcutAction::Undo)).size(11))
             .padding([4, 8])
             .style(theme::tooltip_box),
         tooltip::Position::Bottom,
@@ -269,33 +313,91 @@ pub fn view_header<'a>(
         button(icons::redo(
             14.0,
             if editor.history.can_redo() {
-                theme::TEXT_PRIMARY
+                theme::text_primary()
             } else {
-                theme::TEXT_MUTED
+                theme::text_muted()
             },
         ))
         .padding([6, 8])
         .style(theme::btn_secondary)
         .on_press_maybe(editor.history.can_redo().then_some(Message::Redo)),
-        container(text("Redo (Ctrl+Y)").size(11))
+        container(text(key_tip("Redo", ShortcutAction::Redo)).size(11))
             .padding([4, 8])
             .style(theme::tooltip_box),
+        tooltip::Position::Bottom,
+    );
+
+    let import_btn = tooltip(
+        button(
+            row![
+                icons::import_media(13.0, theme::text_primary()),
+                text("Import").size(11),
+            ]
+            .spacing(5)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([6, 9])
+        .style(theme::btn_secondary)
+        .on_press(Message::OpenImportMedia),
+        container(
+            text(key_tip(
+                "Import PDF, PNG, or JPG as a per-floor annotation",
+                ShortcutAction::ImportMedia,
+            ))
+            .size(11),
+        )
+        .padding([4, 8])
+        .style(theme::tooltip_box),
         tooltip::Position::Bottom,
     );
 
     let export_btn = tooltip(
         button(
             row![
-                icons::export(13.0, theme::TEXT_PRIMARY),
+                icons::export(13.0, theme::text_primary()),
                 text("Export").size(11),
             ]
             .spacing(5)
             .align_y(alignment::Vertical::Center),
         )
-        .padding([6, 10])
+        .padding([6, 9])
         .style(theme::btn_secondary)
         .on_press(Message::ToggleExportModal(true)),
-        container(text("Export as PDF, PNG, or SVG (Ctrl+E)").size(11))
+        container(text(key_tip("Export as PDF, PNG, or SVG", ShortcutAction::Export)).size(11))
+            .padding([4, 8])
+            .style(theme::tooltip_box),
+        tooltip::Position::Bottom,
+    );
+
+    let has_unsaved = matches!(ui.save_pill, SavePillState::Unsaved | SavePillState::Error(_));
+    let save_btn = tooltip(
+        button(
+            row![
+                icons::save(
+                    13.0,
+                    if has_unsaved {
+                        Color::WHITE
+                    } else {
+                        theme::text_primary()
+                    },
+                ),
+                text("Save").size(11).color(if has_unsaved {
+                    Color::WHITE
+                } else {
+                    theme::text_primary()
+                }),
+            ]
+            .spacing(5)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([6, 9])
+        .style(if has_unsaved {
+            theme::btn_primary
+        } else {
+            theme::btn_secondary
+        })
+        .on_press(Message::ManualSave),
+        container(text(key_tip("Save project now", ShortcutAction::Save)).size(11))
             .padding([4, 8])
             .style(theme::tooltip_box),
         tooltip::Position::Bottom,
@@ -303,7 +405,7 @@ pub fn view_header<'a>(
 
     let save_copy_btn = tooltip(
         button(text("Save copy").size(11))
-            .padding([6, 9])
+            .padding([6, 8])
             .style(theme::btn_secondary)
             .on_press(Message::SaveCopyDialog),
         container(text("Save portable .arch.json project file").size(11))
@@ -313,11 +415,22 @@ pub fn view_header<'a>(
     );
 
     let help_btn = tooltip(
-        button(icons::help(15.0, theme::TEXT_PRIMARY))
+        button(icons::help(15.0, theme::text_primary()))
             .padding([6, 8])
             .style(theme::btn_secondary)
             .on_press(Message::ToggleHelp(true)),
-        container(text("Help & shortcuts (?)").size(11))
+        container(text(key_tip("Help & shortcuts", ShortcutAction::ToggleHelp)).size(11))
+            .padding([4, 8])
+            .style(theme::tooltip_box),
+        tooltip::Position::Bottom,
+    );
+
+    let settings_btn = tooltip(
+        button(icons::settings(15.0, theme::text_primary()))
+            .padding([6, 8])
+            .style(theme::btn_secondary)
+            .on_press(Message::ToggleSettingsModal(true)),
+        container(text(key_tip("Settings", ShortcutAction::OpenSettings)).size(11))
             .padding([4, 8])
             .style(theme::tooltip_box),
         tooltip::Position::Bottom,
@@ -339,11 +452,14 @@ pub fn view_header<'a>(
             unit_picker,
             undo_btn,
             redo_btn,
+            import_btn,
             export_btn,
+            save_btn,
             save_copy_btn,
             help_btn,
+            settings_btn,
         ]
-        .spacing(8)
+        .spacing(6)
         .align_y(alignment::Vertical::Center),
     )
     .padding(Padding::from([7, 12]))
@@ -353,10 +469,10 @@ pub fn view_header<'a>(
     .into()
 }
 
-pub fn view_tool_rail<'a>(active_tool: Tool) -> Element<'a, Message> {
-    let tool_btn = |tool: Tool, shortcut: &'static str, tip: &'static str| -> Element<'a, Message> {
+pub fn view_tool_rail<'a>(active_tool: Tool, settings: &'a AppSettings) -> Element<'a, Message> {
+    let tool_btn = |tool: Tool, action: ShortcutAction, base_tip: &'static str| -> Element<'a, Message> {
         let active = active_tool == tool;
-        let col = if active { Color::WHITE } else { theme::TEXT_SECONDARY };
+        let col = if active { Color::WHITE } else { theme::text_secondary() };
         let icon = match tool {
             Tool::Select => icons::select(16.0, col),
             Tool::Rect => icons::rect(16.0, col),
@@ -372,13 +488,26 @@ pub fn view_tool_rail<'a>(active_tool: Tool) -> Element<'a, Message> {
             Tool::AnnotHighlighter => icons::annot_highlighter(16.0, col),
             Tool::AnnotSymbol => icons::annot_symbol(16.0, col),
         };
+        let sc = settings.keybinds.primary_label(action);
+        let badge_txt = if sc.is_empty() {
+            " ".to_string()
+        } else if sc.len() > 4 {
+            sc.chars().take(4).collect()
+        } else {
+            sc.clone()
+        };
+        let tip_full = if sc.is_empty() {
+            base_tip.to_string()
+        } else {
+            format!("{base_tip} ({sc})")
+        };
         let btn = button(
             column![
                 icon,
-                text(shortcut)
+                text(badge_txt)
                     .size(8.5)
                     .font(Font::MONOSPACE)
-                    .color(if active { Color::WHITE } else { theme::TEXT_MUTED }),
+                    .color(if active { Color::WHITE } else { theme::text_muted() }),
             ]
             .spacing(1)
             .align_x(alignment::Horizontal::Center),
@@ -391,7 +520,7 @@ pub fn view_tool_rail<'a>(active_tool: Tool) -> Element<'a, Message> {
 
         tooltip(
             btn,
-            container(text(tip).size(11))
+            container(text(tip_full).size(11))
                 .padding([5, 9])
                 .style(theme::tooltip_box),
             tooltip::Position::Right,
@@ -400,29 +529,29 @@ pub fn view_tool_rail<'a>(active_tool: Tool) -> Element<'a, Message> {
     };
 
     let rail_col = column![
-        tool_btn(Tool::Select, "V", "Select, move, resize & rotate (V)"),
+        tool_btn(Tool::Select, ShortcutAction::ToolSelect, "Select, move, resize & rotate"),
         container(space::horizontal())
             .width(Length::Fixed(28.0))
             .height(Length::Fixed(1.0))
             .style(theme::hairline_divider),
-        tool_btn(Tool::Rect, "R", "Draw rectangle — drag corner to corner (R)"),
-        tool_btn(Tool::Circle, "C", "Draw circle — drag centre-out to radius (C)"),
-        tool_btn(Tool::Tri, "T", "Draw right triangle — drag bounding box (T)"),
-        tool_btn(Tool::L, "L", "Draw L-shaped room — drag bounding box (L)"),
+        tool_btn(Tool::Rect, ShortcutAction::ToolRect, "Draw rectangle — click two opposite corners"),
+        tool_btn(Tool::Circle, ShortcutAction::ToolCircle, "Draw circle — click centre, then click radius"),
+        tool_btn(Tool::Tri, ShortcutAction::ToolTri, "Draw right triangle — click two opposite corners"),
+        tool_btn(Tool::L, ShortcutAction::ToolL, "Draw L-shaped room — click two opposite corners"),
         tool_btn(
             Tool::FreeDraw,
-            "P",
-            "Free-draw room — click corners, close on start point (P)"
+            ShortcutAction::ToolFreeDraw,
+            "Free-draw room — click corners, close on start point"
         ),
         tool_btn(
             Tool::Glue,
-            "G",
-            "Glue / unglue walls — click shared seam or two parallel walls (G)"
+            ShortcutAction::ToolGlue,
+            "Glue / unglue walls — click shared seam or two parallel walls"
         ),
         tool_btn(
             Tool::Rotate,
-            "O",
-            "Rotate room (Revit 3-click) — pick pivot, ref ray, then angle (O)"
+            ShortcutAction::ToolRotate,
+            "Rotate room (3-click) — pick pivot, ref ray, then angle"
         ),
         container(space::horizontal())
             .width(Length::Fixed(28.0))
@@ -431,12 +560,12 @@ pub fn view_tool_rail<'a>(active_tool: Tool) -> Element<'a, Message> {
         text("MARK")
             .size(8)
             .font(Font::MONOSPACE)
-            .color(theme::TEXT_MUTED),
-        tool_btn(Tool::AnnotLine, "A", "Annotate: Line / Arrow (A)"),
-        tool_btn(Tool::AnnotText, "X", "Annotate: Text note (X)"),
-        tool_btn(Tool::AnnotScribble, "B", "Annotate: Freehand scribble (B)"),
-        tool_btn(Tool::AnnotHighlighter, "H", "Annotate: Highlighter marker (H)"),
-        tool_btn(Tool::AnnotSymbol, "S", "Annotate: Architectural symbols (S)"),
+            .color(theme::text_muted()),
+        tool_btn(Tool::AnnotLine, ShortcutAction::ToolAnnotLine, "Annotate: Line / Arrow"),
+        tool_btn(Tool::AnnotText, ShortcutAction::ToolAnnotText, "Annotate: Text note"),
+        tool_btn(Tool::AnnotScribble, ShortcutAction::ToolAnnotScribble, "Annotate: Freehand scribble"),
+        tool_btn(Tool::AnnotHighlighter, ShortcutAction::ToolAnnotHighlighter, "Annotate: Highlighter marker"),
+        tool_btn(Tool::AnnotSymbol, ShortcutAction::ToolAnnotSymbol, "Annotate: Architectural symbols"),
     ]
     .spacing(5)
     .align_x(alignment::Horizontal::Center);
@@ -507,7 +636,7 @@ pub fn view_status_bar<'a>(
                 ))
                 .size(11)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
             )
             .padding([3, 8])
             .style(theme::sub_surface),
@@ -596,7 +725,7 @@ pub fn view_status_bar<'a>(
             text(coord_str)
                 .size(11)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_SECONDARY)
+                .color(theme::text_secondary())
                 .width(Length::Fixed(185.0)),
             container(space::vertical())
                 .width(Length::Fixed(1.0))
@@ -611,7 +740,7 @@ pub fn view_status_bar<'a>(
                                 if settings.snap {
                                     Color::WHITE
                                 } else {
-                                    theme::TEXT_MUTED
+                                    theme::text_muted()
                                 }
                             ),
                             text("Snap")
@@ -619,7 +748,7 @@ pub fn view_status_bar<'a>(
                                 .color(if settings.snap {
                                     Color::WHITE
                                 } else {
-                                    theme::TEXT_SECONDARY
+                                    theme::text_secondary()
                                 }),
                         ]
                         .spacing(5)
@@ -644,9 +773,9 @@ pub fn view_status_bar<'a>(
                         icons::chevron_up(
                             11.0,
                             if settings.snap {
-                                theme::TEXT_PRIMARY
+                                theme::text_primary()
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             },
                         )
                     })
@@ -657,7 +786,7 @@ pub fn view_status_bar<'a>(
                         theme::btn_secondary
                     })
                     .on_press(Message::ToggleSnapMenu),
-                    container(text("Snap options (AutoCAD OSNAP)").size(11))
+                    container(text("Object snap options").size(11))
                         .padding([4, 8])
                         .style(theme::tooltip_box),
                     tooltip::Position::Top,
@@ -705,7 +834,7 @@ pub fn view_status_bar<'a>(
             space::horizontal(),
             tooltip(
                 row![
-                    text("Aa").size(11).color(theme::TEXT_MUTED),
+                    text("Aa").size(11).color(theme::text_muted()),
                     button(text("−").size(12))
                         .padding([2, 6])
                         .style(theme::btn_secondary)
@@ -715,7 +844,7 @@ pub fn view_status_bar<'a>(
                     text(format!("{}/{}", settings.text_size_step, TEXT_SIZE_STEPS))
                         .size(10.5)
                         .font(Font::MONOSPACE)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                     button(text("+").size(12))
                         .padding([2, 6])
                         .style(theme::btn_secondary)
@@ -751,7 +880,7 @@ pub fn view_status_bar<'a>(
                 .style(theme::btn_secondary)
                 .on_press(Message::ZoomIn),
             tooltip(
-                button(icons::fit(12.0, theme::TEXT_PRIMARY))
+                button(icons::fit(12.0, theme::text_primary()))
                     .padding([4, 6])
                     .style(theme::btn_secondary)
                     .on_press(Message::ZoomFit),
@@ -767,7 +896,7 @@ pub fn view_status_bar<'a>(
             text(stats_text)
                 .size(11)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_PRIMARY),
+                .color(theme::text_primary()),
         ]
         .spacing(8)
         .align_y(alignment::Vertical::Center),
@@ -779,10 +908,10 @@ pub fn view_status_bar<'a>(
     .into()
 }
 
-/// AutoCAD-style OSNAP drop-up menu anchored directly above the bottom Snap split button.
+/// Object snap drop-up menu anchored directly above the bottom Snap split button.
 pub fn view_snap_menu_dropup<'a>(settings: &'a AppSettings) -> Element<'a, Message> {
-    let icon_col_on = Color::from_rgb8(0xE8, 0xB2, 0x4A); // crisp warm CAD amber-gold
-    let icon_col_off = theme::TEXT_MUTED;
+    let icon_col_on = theme::osnap_amber(); // crisp warm CAD amber-gold
+    let icon_col_off = theme::text_muted();
 
     let mut rows = column![].spacing(1);
     for &kind in SnapOptionKind::ALL {
@@ -819,9 +948,9 @@ pub fn view_snap_menu_dropup<'a>(settings: &'a AppSettings) -> Element<'a, Messa
                     text(kind.label())
                         .size(11.5)
                         .color(if on {
-                            theme::TEXT_PRIMARY
+                            theme::text_primary()
                         } else {
-                            theme::TEXT_SECONDARY
+                            theme::text_secondary()
                         }),
                 ]
                 .spacing(6)
@@ -842,12 +971,12 @@ pub fn view_snap_menu_dropup<'a>(settings: &'a AppSettings) -> Element<'a, Messa
                 .width(Length::Fill)
                 .style(theme::hairline_divider),
             row![
-                button(text("All On").size(10.5).color(theme::TEXT_PRIMARY))
+                button(text("All On").size(10.5).color(theme::text_primary()))
                     .padding([3, 8])
                     .style(theme::btn_ghost)
                     .on_press(Message::SetAllSnapOptions(true)),
                 space::horizontal(),
-                button(text("All Off").size(10.5).color(theme::TEXT_SECONDARY))
+                button(text("All Off").size(10.5).color(theme::text_secondary()))
                     .padding([3, 8])
                     .style(theme::btn_ghost)
                     .on_press(Message::SetAllSnapOptions(false)),
@@ -926,9 +1055,9 @@ pub fn view_poly_edit_banner<'a>() -> Element<'a, Message> {
     container(
         container(
             row![
-                text("Vertex & Lock Edit Mode · Drag vertices · Click lock icons to constrain · Right-click edge/vertex · Ctrl+Z undo")
+                text("Vertex & Lock Edit Mode · Drag or click-move vertices · Left-click lock icons to constrain/remove · Right-click edge to add · Ctrl+Z undo")
                     .size(11)
-                    .color(theme::TEXT_PRIMARY),
+                    .color(theme::text_primary()),
                 button(text("Done (Esc)").size(11))
                     .padding([4, 10])
                     .style(theme::btn_primary)
@@ -962,7 +1091,7 @@ pub fn view_custom_axis_banner<'a>(vertex_idx: usize) -> Element<'a, Message> {
                     vertex_idx + 1
                 ))
                 .size(11)
-                .color(theme::TEXT_PRIMARY),
+                .color(theme::text_primary()),
                 button(text("Cancel (Esc)").size(11))
                     .padding([4, 10])
                     .style(theme::btn_secondary)
@@ -999,7 +1128,11 @@ pub enum PolyContextAction {
         fp_id: String,
         vertex_idx: usize,
         current_lock: VertexLock,
-        /// `Some(can_remove)` for Free-Draw polygons; `None` for Triangles or badge-click menus.
+        /// `false` when currently controlled by Automatic inference; `true` when manually overridden.
+        is_manual: bool,
+        /// What Automatic mode currently detects for this vertex.
+        auto_detected: VertexLock,
+        /// `Some(can_remove)` for Free-Draw polygons; `None` for Triangles.
         can_remove_vertex: Option<bool>,
     },
     InsertOnLineEdge {
@@ -1021,7 +1154,7 @@ pub fn view_poly_context_menu<'a>(
     action: &'a PolyContextAction,
 ) -> Element<'a, Message> {
     let menu_w: f32 = match action {
-        PolyContextAction::VertexLockMenu { .. } => 218.0,
+        PolyContextAction::VertexLockMenu { .. } => 236.0,
         _ => 186.0,
     };
 
@@ -1034,7 +1167,7 @@ pub fn view_poly_context_menu<'a>(
         } => button(
             row![
                 icons::plus(12.0, Color::WHITE),
-                text("Add vertex here").size(12).color(theme::TEXT_PRIMARY),
+                text("Add vertex here").size(12).color(theme::text_primary()),
             ]
             .spacing(7)
             .align_y(alignment::Vertical::Center),
@@ -1053,6 +1186,8 @@ pub fn view_poly_context_menu<'a>(
             fp_id,
             vertex_idx,
             current_lock,
+            is_manual,
+            auto_detected,
             can_remove_vertex,
         } => {
             let lock_btn = |lbl: String, target: VertexLock, active: bool| {
@@ -1060,7 +1195,7 @@ pub fn view_poly_context_menu<'a>(
                 button(
                     text(format!("{prefix}{lbl}"))
                         .size(11.5)
-                        .color(if active { Color::WHITE } else { theme::TEXT_PRIMARY }),
+                        .color(if active { Color::WHITE } else { theme::text_primary() }),
                 )
                 .padding([6, 10])
                 .width(Length::Fill)
@@ -1076,9 +1211,16 @@ pub fn view_poly_context_menu<'a>(
                 })
             };
 
-            let custom_active = matches!(current_lock, VertexLock::AxisCustom { .. });
+            let auto_active = !*is_manual;
+            let auto_lbl = format!(
+                "{}Automatic ({})",
+                if auto_active { "● " } else { "○ " },
+                auto_detected.label()
+            );
+
+            let custom_active = *is_manual && matches!(current_lock, VertexLock::AxisCustom { .. });
             let custom_lbl = match current_lock {
-                VertexLock::AxisCustom { angle_rad } => {
+                VertexLock::AxisCustom { angle_rad } if *is_manual => {
                     let deg = angle_rad.to_degrees().rem_euclid(180.0);
                     format!("● Lock to custom axis ({deg:.0}°)…")
                 }
@@ -1089,26 +1231,50 @@ pub fn view_poly_context_menu<'a>(
                 text(format!("VERTEX {} AREA LOCK", vertex_idx + 1))
                     .size(9.5)
                     .font(Font::MONOSPACE)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
+                button(
+                    text(auto_lbl)
+                        .size(11.5)
+                        .color(if auto_active {
+                            Color::WHITE
+                        } else {
+                            theme::text_primary()
+                        }),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(if auto_active {
+                    theme::btn_primary
+                } else {
+                    theme::btn_secondary
+                })
+                .on_press(Message::SetVertexLockAutomatic {
+                    fp_id: fp_id.clone(),
+                    vertex_idx: *vertex_idx,
+                }),
+                container(space::horizontal())
+                    .height(Length::Fixed(1.0))
+                    .width(Length::Fill)
+                    .style(theme::hairline_divider),
                 lock_btn(
                     "Unlocked (free solver)".into(),
                     VertexLock::Unlocked,
-                    *current_lock == VertexLock::Unlocked,
+                    *is_manual && *current_lock == VertexLock::Unlocked,
                 ),
                 lock_btn(
                     "Free lock (fixed)".into(),
                     VertexLock::Fixed,
-                    *current_lock == VertexLock::Fixed,
+                    *is_manual && *current_lock == VertexLock::Fixed,
                 ),
                 lock_btn(
                     "Lock to X-axis".into(),
                     VertexLock::AxisX,
-                    *current_lock == VertexLock::AxisX,
+                    *is_manual && *current_lock == VertexLock::AxisX,
                 ),
                 lock_btn(
                     "Lock to Y-axis".into(),
                     VertexLock::AxisY,
-                    *current_lock == VertexLock::AxisY,
+                    *is_manual && *current_lock == VertexLock::AxisY,
                 ),
                 button(
                     text(custom_lbl)
@@ -1116,7 +1282,7 @@ pub fn view_poly_context_menu<'a>(
                         .color(if custom_active {
                             Color::WHITE
                         } else {
-                            theme::TEXT_PRIMARY
+                            theme::text_primary()
                         }),
                 )
                 .padding([6, 10])
@@ -1152,15 +1318,15 @@ pub fn view_poly_context_menu<'a>(
                             icons::trash(
                                 12.0,
                                 if *can_remove {
-                                    theme::DANGER_RED_LIGHT
+                                    theme::danger_text()
                                 } else {
-                                    theme::TEXT_MUTED
+                                    theme::text_muted()
                                 },
                             ),
                             text(lbl).size(11.5).color(if *can_remove {
-                                theme::DANGER_RED_LIGHT
+                                theme::danger_text()
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             }),
                         ]
                         .spacing(7)
@@ -1189,7 +1355,7 @@ pub fn view_poly_context_menu<'a>(
         } => button(
             row![
                 icons::plus(12.0, Color::WHITE),
-                text("Add vertex here").size(12).color(theme::TEXT_PRIMARY),
+                text("Add vertex here").size(12).color(theme::text_primary()),
             ]
             .spacing(7)
             .align_y(alignment::Vertical::Center),
@@ -1219,17 +1385,17 @@ pub fn view_poly_context_menu<'a>(
                     icons::trash(
                         12.0,
                         if *can_remove {
-                            theme::DANGER_RED_LIGHT
+                            theme::danger_text()
                         } else {
-                            theme::TEXT_MUTED
+                            theme::text_muted()
                         },
                     ),
                     text(lbl)
                         .size(12)
                         .color(if *can_remove {
-                            theme::DANGER_RED_LIGHT
+                            theme::danger_text()
                         } else {
-                            theme::TEXT_MUTED
+                            theme::text_muted()
                         }),
                 ]
                 .spacing(7)
@@ -1398,35 +1564,58 @@ pub fn view_inline_canvas_rename<'a>(
         .into()
 }
 
-pub fn view_help_modal<'a>() -> Element<'a, Message> {
+pub fn view_help_modal<'a>(settings: &'a AppSettings) -> Element<'a, Message> {
     let section = |title: &'static str, body: &'static str| {
         column![
             text(title).size(12).color(theme::ACCENT_HOVER),
-            text(body).size(12).color(theme::TEXT_SECONDARY),
+            text(body).size(12).color(theme::text_secondary()),
         ]
         .spacing(4)
     };
 
-    let shortcut = |keys: &'static str, desc: &'static str| {
+    let shortcut = |keys: String, desc: &'static str| {
         row![
-            container(text(keys).size(11).font(Font::MONOSPACE).color(theme::TEXT_PRIMARY))
+            container(text(keys).size(11).font(Font::MONOSPACE).color(theme::text_primary()))
                 .padding([2, 7])
                 .style(theme::sub_surface)
-                .width(Length::Fixed(128.0)),
-            text(desc).size(12).color(theme::TEXT_SECONDARY),
+                .width(Length::Fixed(156.0)),
+            text(desc).size(12).color(theme::text_secondary()),
         ]
         .spacing(12)
         .align_y(alignment::Vertical::Center)
+    };
+
+    let kb_str = |a: ShortcutAction| -> String {
+        let s = settings.keybinds.joined_labels(a);
+        if s.is_empty() {
+            "—".into()
+        } else {
+            s
+        }
+    };
+    let kb_group = |actions: &[ShortcutAction]| -> String {
+        actions
+            .iter()
+            .map(|&a| {
+                let s = settings.keybinds.primary_label(a);
+                if s.is_empty() {
+                    "—".into()
+                } else {
+                    s
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
     };
 
     let card = container(
         column![
             row![
                 column![
-                    text("Architect.io — Reference Guide").size(16).color(theme::TEXT_PRIMARY),
+                    text("Architect.io — Reference Guide").size(16).color(theme::text_primary()),
                     text("Precision drafting desk controls, area lock, and multi-floor model")
                         .size(11)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 ]
                 .spacing(2),
                 space::horizontal(),
@@ -1444,45 +1633,71 @@ pub fn view_help_modal<'a>() -> Element<'a, Message> {
                 column![
                     section(
                         "DRAWING ROOMS & FREE-DRAW BOUNDARY SKETCH",
-                        "Rectangle, Triangle, and L-Room drag out their bounding box (minimum 0.50 m sides; L-Room minimum 1.00 m × 1.00 m). Circle draws centre-out. Free-Draw (P) works like Revit's boundary sketch: click corner-to-corner with full snapping, press Ctrl+Z to undo the last vertex, press Esc to discard an unclosed sketch, and click back on the first vertex to auto-close into a room. Double-click any free-draw room to drag vertices or right-click edges/vertices to add or remove points."
+                        "Rectangle, Triangle, and L-Room use 2-click placement: click the first corner, move freely to size the live preview, and click the opposite corner to place (minimum 0.50 m sides; L-Room minimum 1.00 m × 1.00 m). Circle clicks centre-out to radius. Free-Draw sketches straight walls corner-to-corner with full object snapping: hold Shift + Right-Click for a one-shot snap override (including Mid Between 2 Points), press Undo to remove the last vertex, press Esc to discard an unclosed sketch, and click back on the first vertex to auto-close into a room."
                     ),
                     section(
-                        "ROTATING ROOMS (WITH 45° SNAPPING)",
-                        "Select any room (except circles) and drag the circular rotation knob above it. Rotation magnetically snaps to 45° increments when Snap is on (hold Shift to lock strictly to 45° steps, or hold Alt to rotate freely)."
+                        "DRAG OR CLICK-MOVE EVERY SIDE & VERTEX",
+                        "Every draggable room handle — Rectangle sides & corners, Circle radius, L-Room sides & corners, Triangle vertices, Free-Draw vertices, and Glued wall seams — supports both press-and-drag AND click-once-to-attach (click once to follow your cursor, click again to place, Esc to cancel). Hold Shift + Right-Click while dragging or click-moving any shape's side or vertex to pick a one-shot snap override. Left-click vertex lock icons on Triangles or Free-Draw rooms to set vertex locks (or remove a polygon vertex); right-click an edge in vertex-edit mode to insert a vertex."
                     ),
                     section(
-                        "PER-FLOOR ANNOTATIONS",
-                        "Use the MARK section on the left rail to add Lines/Arrows (A), Text Notes (X), Scribbles (B), Highlighters (H), and Symbols (S) including the Break Arrow and filled/unfilled shapes. Annotations are stored per floor, never snap, can be colored freely in the inspector, and can be toggled on/off in the bottom status bar."
+                        "ROTATING ROOMS (HANDLE & 3-CLICK TOOL)",
+                        "Select any room (except circles) and drag the circular rotation knob above it, or use the 3-Click Rotate Tool to pick a pivot, reference direction, and target angle. Rotation snaps to 45° increments and visible geometry when Snap is on (hold Alt to rotate freely)."
                     ),
                     section(
-                        "GLUEING ROOM WALLS (LOCKED SHARED WALLS)",
-                        "Select Glue (G) and click any touching shared wall between two non-circle rooms to glue or unglue it in one click (or click two parallel walls on separate rooms). Dragging either room's handle or the glued seam grows one room while shrinking the other — and warns at your cursor if a room's locked area blocks the wall."
+                        "PER-FLOOR ANNOTATIONS & IMPORTED MEDIA",
+                        "Use the MARK section on the left rail to add multi-segment Lines/Arrows, Text Notes with optional snapping leaders, Scribbles, Highlighters, and Symbols, or click Import in the top bar to place PDF pages, PNG, or JPG images as per-floor annotations. Select imported media near its edges to calibrate its real-world scale with 2 points, adjust transparency, or reorder it behind or in front of rooms."
                     ),
                     section(
-                        "SIGNATURE FEATURE: FOOTPRINT AREA LOCK",
-                        "Lock a room's total area in the inspector — its area value turns bold green inside the room description. Dragging one dimension automatically compensates the other so area stays exact. Area lock is out of scope for free-draw rooms."
+                        "GLUEING ROOM WALLS & FOOTPRINT AREA LOCK",
+                        "Use Glue to lock shared walls between rooms so moving a wall grows one room while shrinking the other. Lock any room's area in the inspector (bold green inside the room label) so dragging one dimension automatically compensates the other. Customize auto-save, UI theme, canvas colour, and all keyboard shortcuts in Settings."
                     ),
-                    text("KEYBOARD & MOUSE SHORTCUTS")
+                    text("KEYBOARD & MOUSE SHORTCUTS (CUSTOMIZABLE IN SETTINGS)")
                         .size(11)
                         .color(theme::ACCENT_HOVER),
                     column![
-                        shortcut("V / R / C / T / L / P / G", "Select / Rect / Circle / Tri / L-Room / Free-Draw / Glue"),
-                        shortcut("A / X / B / H / S", "Annotate: Line / Text / Scribble / Highlighter / Symbol"),
-                        shortcut("Drag knob above room", "Rotate room (snaps to 45°; Alt for free rotation)"),
-                        shortcut("Double-click room", "Rename room inline (or edit vertices on Free-Draw rooms)"),
-                        shortcut("Right-click (edit)", "Add vertex on edge or remove vertex on Free-Draw room"),
-                        shortcut("Ctrl + Click", "Add or toggle room in multi-selection"),
-                        shortcut("Drag empty", "Marquee select (hold Ctrl to add)"),
-                        shortcut("Space + Drag", "Pan infinite canvas (or Middle-mouse drag)"),
-                        shortcut("Mouse Wheel / F", "Zoom at cursor (5% – 800%) / Fit plan (capped 100%)"),
-                        shortcut("Alt (hold)", "Suppress snapping during current drag"),
-                        shortcut("Arrow / Shift", "Nudge selected room(s) by 0.10 m / 1.00 m"),
-                        shortcut("Ctrl + C / Ctrl + V", "Copy & ghost-paste selected room(s) or annotation(s)"),
-                        shortcut("Ctrl + A / Ctrl + D", "Select all rooms / Duplicate anchor room"),
-                        shortcut("Delete / Backsp", "Delete selected annotation or room(s) on floor"),
-                        shortcut("Ctrl+Z / Ctrl+Y", "Undo / Redo (also deletes last vertex while sketching)"),
-                        shortcut("Ctrl + E", "Export current floor or all floors (PDF / PNG / SVG)"),
-                        shortcut("Escape", "Cancel sketch/drag, exit vertex edit, or clear selection"),
+                        shortcut(
+                            kb_group(&[
+                                ShortcutAction::ToolSelect,
+                                ShortcutAction::ToolRect,
+                                ShortcutAction::ToolCircle,
+                                ShortcutAction::ToolTri,
+                                ShortcutAction::ToolL,
+                                ShortcutAction::ToolFreeDraw,
+                                ShortcutAction::ToolGlue,
+                                ShortcutAction::ToolRotate,
+                            ]),
+                            "Select / Rect / Circle / Tri / L-Room / Free-Draw / Glue / Rotate"
+                        ),
+                        shortcut(
+                            kb_group(&[
+                                ShortcutAction::ToolAnnotLine,
+                                ShortcutAction::ToolAnnotText,
+                                ShortcutAction::ToolAnnotScribble,
+                                ShortcutAction::ToolAnnotHighlighter,
+                                ShortcutAction::ToolAnnotSymbol,
+                            ]),
+                            "Annotate: Line / Text / Scribble / Highlighter / Symbol"
+                        ),
+                        shortcut("Shift + Right-Click".into(), "One-shot snap override while Free-Drawing or dragging/click-moving any shape's side or vertex"),
+                        shortcut("Click handle once".into(), "Attach any room side, corner, radius, vertex, or glued seam to cursor (click again to place)"),
+                        shortcut("Ctrl + Drag".into(), "Duplicate selected room(s) or annotation(s) in place while dragging"),
+                        shortcut("Shift (hold drag)".into(), "Respect vertex lock axis when dragging a Polygon or Triangle corner"),
+                        shortcut("Left-click lock icon".into(), "Edit vertex area lock (or remove polygon vertex)"),
+                        shortcut("Right-click edge".into(), "Insert a vertex along a Free-Draw edge in vertex-edit mode"),
+                        shortcut("Ctrl + Click".into(), "Multi-select rooms, annotations, or both mixed together"),
+                        shortcut("Drag empty".into(), "Left → Right: window select (inside) · Right → Left: crossing select"),
+                        shortcut("Space + Drag".into(), "Pan infinite canvas (or Middle-mouse drag)"),
+                        shortcut(format!("Wheel / {}", kb_str(ShortcutAction::ZoomFit)), "Zoom at cursor (5% – 800%) / Fit plan (capped 100%)"),
+                        shortcut("Alt (hold)".into(), "Suppress snapping during current drag"),
+                        shortcut("Arrow / Shift".into(), "Nudge selected room(s) or annotation(s) by 0.10 m / 1.00 m"),
+                        shortcut(format!("{} / {}", kb_str(ShortcutAction::Copy), kb_str(ShortcutAction::Paste)), "Copy & ghost-paste selected room(s) or annotation(s)"),
+                        shortcut(format!("{} / {}", kb_str(ShortcutAction::SelectAll), kb_str(ShortcutAction::Duplicate)), "Select all rooms / Duplicate anchor room"),
+                        shortcut(kb_str(ShortcutAction::Delete), "Delete selected annotation(s) or room(s) on floor"),
+                        shortcut(format!("{} / {}", kb_str(ShortcutAction::Undo), kb_str(ShortcutAction::Redo)), "Undo / Redo (also deletes last vertex while sketching)"),
+                        shortcut(kb_str(ShortcutAction::Save), "Save project immediately"),
+                        shortcut(kb_str(ShortcutAction::Export), "Export current floor or all floors (PDF / PNG / SVG)"),
+                        shortcut(kb_str(ShortcutAction::OpenSettings), "Open Settings (auto-save, UI theme, canvas colour, keybinds)"),
+                        shortcut("Escape".into(), "Cancel active tool/override/drag, exit vertex edit, or clear selection"),
                     ]
                     .spacing(6),
                 ]
@@ -1576,7 +1791,7 @@ pub fn view_export_modal<'a>(
             button(
                 text(fmt.label())
                     .size(12)
-                    .color(if active { Color::WHITE } else { theme::TEXT_PRIMARY }),
+                    .color(if active { Color::WHITE } else { theme::text_primary() }),
             )
             .padding([8, 12])
             .width(Length::Fill)
@@ -1590,7 +1805,7 @@ pub fn view_export_modal<'a>(
     }
 
     let mut body = column![
-        text("FORMAT").size(10).color(theme::TEXT_MUTED),
+        text("FORMAT").size(10).color(theme::text_muted()),
         format_row,
     ]
     .spacing(8);
@@ -1606,7 +1821,7 @@ pub fn view_export_modal<'a>(
             ExportFormat::Png | ExportFormat::Svg => "All floors (1 sheet)".to_string(),
         };
 
-        body = body.push(text("FLOORS").size(10).color(theme::TEXT_MUTED));
+        body = body.push(text("FLOORS").size(10).color(theme::text_muted()));
         body = body.push(
             row![
                 button(text("Current floor").size(11))
@@ -1643,7 +1858,7 @@ pub fn view_export_modal<'a>(
 
     // PDF Page Size & Orientation (or Custom Width × Height + Unit)
     if opts.format == ExportFormat::Pdf {
-        body = body.push(text("PAGE SIZE").size(10).color(theme::TEXT_MUTED));
+        body = body.push(text("PAGE SIZE").size(10).color(theme::text_muted()));
         let size_picker = pick_list(
             PageSizePreset::ALL,
             Some(opts.page_size.preset),
@@ -1672,7 +1887,7 @@ pub fn view_export_modal<'a>(
                 container(
                     row![
                         column![
-                            text("Width").size(10).color(theme::TEXT_MUTED),
+                            text("Width").size(10).color(theme::text_muted()),
                             text_input("Width", &ui.custom_page_w_buf)
                                 .on_input(Message::ExportCustomPageWidthChanged)
                                 .padding([6, 8])
@@ -1684,7 +1899,7 @@ pub fn view_export_modal<'a>(
                         .spacing(3)
                         .width(Length::Fill),
                         column![
-                            text("Height").size(10).color(theme::TEXT_MUTED),
+                            text("Height").size(10).color(theme::text_muted()),
                             text_input("Height", &ui.custom_page_h_buf)
                                 .on_input(Message::ExportCustomPageHeightChanged)
                                 .padding([6, 8])
@@ -1696,7 +1911,7 @@ pub fn view_export_modal<'a>(
                         .spacing(3)
                         .width(Length::Fill),
                         column![
-                            text("Unit").size(10).color(theme::TEXT_MUTED),
+                            text("Unit").size(10).color(theme::text_muted()),
                             unit_picker,
                         ]
                         .spacing(3),
@@ -1744,7 +1959,7 @@ pub fn view_export_modal<'a>(
     // Drawing Scale Selector (Auto + standard presets 1:5..1:500 + Custom 1:N)
     body = body.push(
         row![
-            text("SCALE").size(10).color(theme::TEXT_MUTED),
+            text("SCALE").size(10).color(theme::text_muted()),
             space::horizontal(),
             text(if floor_count > 1 {
                 "All floors use the same scale"
@@ -1752,7 +1967,7 @@ pub fn view_export_modal<'a>(
                 "Architectural scale (1:N)"
             })
             .size(10)
-            .color(theme::TEXT_MUTED),
+            .color(theme::text_muted()),
         ]
         .align_y(alignment::Vertical::Center),
     );
@@ -1789,7 +2004,7 @@ pub fn view_export_modal<'a>(
                 text("1 :")
                     .size(12)
                     .font(Font::MONOSPACE)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(theme::text_secondary()),
                 text_input("e.g. 40", &ui.custom_scale_buf)
                     .on_input(Message::ExportCustomScaleChanged)
                     .padding([6, 8])
@@ -1811,7 +2026,7 @@ pub fn view_export_modal<'a>(
             container(
                 text(err.clone())
                     .size(11)
-                    .color(theme::DANGER_RED_LIGHT),
+                    .color(theme::danger_text()),
             )
             .padding([8, 10])
             .width(Length::Fill)
@@ -1866,10 +2081,10 @@ pub fn view_export_modal<'a>(
                 column![
                     text(summary_title)
                         .size(11.5)
-                        .color(theme::DRIFT_AMBER_LIGHT),
+                        .color(theme::drift_amber_text()),
                     text(detail_text)
                         .size(10.5)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                     row![
                         button(text(format!("Switch to {suggested_lbl}")).size(10.5))
                             .padding([4, 9])
@@ -1904,7 +2119,7 @@ pub fn view_export_modal<'a>(
 
     // Resolution selector for PNG
     if opts.format == ExportFormat::Png {
-        body = body.push(text("RESOLUTION").size(10).color(theme::TEXT_MUTED));
+        body = body.push(text("RESOLUTION").size(10).color(theme::text_muted()));
         let mut scale_row = row![].spacing(6);
         for sc in [PngScale::X1, PngScale::X2, PngScale::X3] {
             let active = opts.png_scale == sc;
@@ -1945,7 +2160,7 @@ pub fn view_export_modal<'a>(
             .into()
     };
 
-    body = body.push(text("SHEET OPTIONS").size(10).color(theme::TEXT_MUTED));
+    body = body.push(text("SHEET OPTIONS").size(10).color(theme::text_muted()));
     body = body.push(
         column![
             checkbox(opts.include_grid)
@@ -2031,7 +2246,7 @@ pub fn view_export_modal<'a>(
             text(spec_line)
                 .size(11)
                 .font(Font::MONOSPACE)
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::text_secondary()),
         )
         .padding([8, 10])
         .width(Length::Fill)
@@ -2051,10 +2266,10 @@ pub fn view_export_modal<'a>(
         column![
             row![
                 column![
-                    text("Export Floor Plan").size(16).color(theme::TEXT_PRIMARY),
+                    text("Export Floor Plan").size(16).color(theme::text_primary()),
                     text("Render architectural sheets as Vector PDF, PNG, or SVG")
                         .size(11)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 ]
                 .spacing(2),
                 space::horizontal(),
@@ -2078,8 +2293,8 @@ pub fn view_export_modal<'a>(
             row![
                 button(
                     row![
-                        icons::eye(13.0, theme::TEXT_PRIMARY),
-                        text("Preview").size(12).color(theme::TEXT_PRIMARY),
+                        icons::eye(13.0, theme::text_primary()),
+                        text("Preview").size(12).color(theme::text_primary()),
                     ]
                     .spacing(6)
                     .align_y(alignment::Vertical::Center),
@@ -2129,7 +2344,7 @@ pub fn view_toast<'a>(toast: &'a Toast) -> Element<'a, Message> {
     container(
         container(
             row![
-                text(&toast.message).size(12).color(theme::TEXT_PRIMARY),
+                text(&toast.message).size(12).color(theme::text_primary()),
                 button(text("×").size(12))
                     .padding([1, 5])
                     .style(theme::btn_ghost)
@@ -2167,4 +2382,541 @@ fn dot<'a>(color: Color) -> Element<'a, Message> {
             ..Default::default()
         })
         .into()
+}
+
+/// Preview modal for importing a PDF (with page selector), PNG, or JPG as a per-floor annotation.
+pub fn view_media_import_modal<'a>(modal: &'a MediaImportModalState) -> Element<'a, Message> {
+    let dim_lbl = format!("{} × {} px", modal.preview.px_w, modal.preview.px_h);
+
+    let preview_box = container(
+        image::Image::new(modal.preview.handle.clone())
+            .content_fit(ContentFit::Contain)
+            .width(Length::Fill)
+            .height(Length::Fixed(340.0)),
+    )
+    .padding(10)
+    .width(Length::Fill)
+    .center_x(Length::Fill)
+    .center_y(Length::Fixed(360.0))
+    .style(theme::sub_surface);
+
+    let mut content = column![
+        row![
+            column![
+                text("Import Media Annotation")
+                    .size(15)
+                    .color(theme::text_primary()),
+                text(format!("{} · {dim_lbl}", modal.file_name))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(theme::text_muted()),
+            ]
+            .spacing(2),
+            space::horizontal(),
+            button(text("✕").size(13))
+                .padding([5, 10])
+                .style(theme::btn_secondary)
+                .on_press(Message::ImportMediaCancel),
+        ]
+        .align_y(alignment::Vertical::Center),
+        container(space::horizontal())
+            .height(Length::Fixed(1.0))
+            .width(Length::Fill)
+            .style(theme::hairline_divider),
+        preview_box,
+    ]
+    .spacing(12);
+
+    if let ImportSourceKind::Pdf {
+        page_count,
+        selected_page,
+        ..
+    } = modal.kind
+    {
+        let has_prev = selected_page > 0;
+        let has_next = selected_page + 1 < page_count;
+        content = content.push(
+            container(
+                row![
+                    text("PDF PAGE").size(10).color(theme::text_muted()),
+                    space::horizontal(),
+                    button(text("← Prev").size(11.5))
+                        .padding([5, 11])
+                        .style(theme::btn_secondary)
+                        .on_press_maybe(has_prev.then_some(Message::ImportMediaPrevPage)),
+                    text(format!("Page {} of {}", selected_page + 1, page_count))
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .color(theme::text_primary()),
+                    button(text("Next →").size(11.5))
+                        .padding([5, 11])
+                        .style(theme::btn_secondary)
+                        .on_press_maybe(has_next.then_some(Message::ImportMediaNextPage)),
+                ]
+                .spacing(10)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(theme::sub_surface),
+        );
+    }
+
+    if let Some(err) = &modal.error {
+        content = content.push(
+            container(text(err).size(11.5).color(theme::danger_text()))
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgba(
+                        0.55, 0.14, 0.14, 0.22,
+                    ))),
+                    border: iced::Border {
+                        color: theme::DANGER_RED,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        );
+    }
+
+    content = content.push(
+        container(space::horizontal())
+            .height(Length::Fixed(1.0))
+            .width(Length::Fill)
+            .style(theme::hairline_divider),
+    );
+    content = content.push(
+        row![
+            text("Click Done, then left-click on the canvas to place")
+                .size(11)
+                .color(theme::text_muted()),
+            space::horizontal(),
+            button(text("Cancel").size(12))
+                .padding([7, 14])
+                .style(theme::btn_secondary)
+                .on_press(Message::ImportMediaCancel),
+            button(text("Done").size(12).color(Color::WHITE))
+                .padding([7, 18])
+                .style(theme::btn_primary)
+                .on_press(Message::ImportMediaConfirm),
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center),
+    );
+
+    let card = container(content)
+        .padding(18)
+        .width(Length::Fixed(560.0))
+        .style(theme::modal_card);
+
+    mouse_area(
+        container(mouse_area(card).on_press(Message::Noop))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::modal_backdrop),
+    )
+    .on_press(Message::ImportMediaCancel)
+    .into()
+}
+
+/// Modal prompting for the real-world length between two clicked calibration points on imported media.
+pub fn view_media_scale_modal<'a>(
+    cur_dist_m: f64,
+    unit: UnitSystem,
+    input_buf: &'a str,
+    err_opt: Option<&'a str>,
+) -> Element<'a, Message> {
+    let mut col = column![
+        row![
+            icons::scale_ruler(15.0, theme::ACCENT_HOVER),
+            text("Calibrate Media Scale")
+                .size(14.5)
+                .color(theme::text_primary()),
+            space::horizontal(),
+            button(text("✕").size(12))
+                .padding([4, 8])
+                .style(theme::btn_secondary)
+                .on_press(Message::CancelMediaScale),
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center),
+        text(format!(
+            "Measured span between your 2 points: {}. Enter the true real-world length:",
+            format_length(cur_dist_m, unit)
+        ))
+        .size(11.5)
+        .color(theme::text_secondary()),
+        text_input("e.g. 2m, 250cm, 10ft 6in", input_buf)
+            .id("media-scale-dist-input")
+            .on_input(Message::MediaScaleDistChanged)
+            .on_submit(Message::SubmitMediaScaleDist)
+            .padding([7, 10])
+            .size(13)
+            .font(Font::MONOSPACE)
+            .width(Length::Fill)
+            .style(theme::input_style(err_opt.is_some())),
+    ]
+    .spacing(10);
+
+    if let Some(err) = err_opt {
+        col = col.push(text(err).size(11).color(theme::danger_text()));
+    }
+
+    col = col.push(
+        row![
+            space::horizontal(),
+            button(text("Cancel").size(12))
+                .padding([6, 13])
+                .style(theme::btn_secondary)
+                .on_press(Message::CancelMediaScale),
+            button(text("Apply Scale").size(12).color(Color::WHITE))
+                .padding([6, 16])
+                .style(theme::btn_primary)
+                .on_press(Message::SubmitMediaScaleDist),
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center),
+    );
+
+    let card = container(col)
+        .padding(18)
+        .width(Length::Fixed(380.0))
+        .style(theme::modal_card);
+
+    mouse_area(
+        container(mouse_area(card).on_press(Message::Noop))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::modal_backdrop),
+    )
+    .on_press(Message::CancelMediaScale)
+    .into()
+}
+
+/// Cursor-anchored `Shift + Right-Click` one-shot snap override menu (Free-Draw, 2-click Draw,
+/// or dragging/click-moving any shape's side, corner, radius, vertex, or glued seam).
+pub fn view_free_draw_snap_override_menu<'a>(
+    screen_x: f32,
+    screen_y: f32,
+    active_override: Option<&'a FreeDrawSnapOverride>,
+) -> Element<'a, Message> {
+    let icon_col = theme::osnap_amber();
+    let is_m2p = matches!(
+        active_override,
+        Some(FreeDrawSnapOverride::MidBetweenTwoPoints { .. })
+    );
+    let is_none = matches!(active_override, Some(FreeDrawSnapOverride::None));
+
+    let mut list = column![
+        container(
+            text("SNAP OVERRIDE (THIS STEP)")
+                .size(9.5)
+                .font(Font::MONOSPACE)
+                .color(theme::text_muted()),
+        )
+        .padding([3, 8]),
+        button(
+            row![
+                container(icons::osnap_m2p(
+                    14.0,
+                    if is_m2p { Color::WHITE } else { theme::SNAP_TEAL }
+                ))
+                .width(Length::Fixed(18.0))
+                .center_x(Length::Fixed(18.0)),
+                text("Mid Between 2 Points")
+                    .size(11.5)
+                    .color(if is_m2p { Color::WHITE } else { theme::text_primary() }),
+            ]
+            .spacing(7)
+            .align_y(alignment::Vertical::Center),
+        )
+        .width(Length::Fill)
+        .padding([6, 9])
+        .style(if is_m2p {
+            theme::btn_primary
+        } else {
+            theme::btn_ghost
+        })
+        .on_press(Message::SelectFreeDrawSnapOverride(Some(
+            FreeDrawSnapOverride::MidBetweenTwoPoints {
+                first_pt: None,
+                preview_pt: Vec2::ZERO,
+            },
+        ))),
+        container(space::horizontal())
+            .height(Length::Fixed(1.0))
+            .width(Length::Fill)
+            .style(theme::hairline_divider),
+    ]
+    .spacing(1);
+
+    for &kind in SnapOptionKind::ALL {
+        let active = matches!(active_override, Some(FreeDrawSnapOverride::Only(k)) if *k == kind);
+        let ic_col = if active { Color::WHITE } else { icon_col };
+        let ic = match kind {
+            SnapOptionKind::Vertex => icons::osnap_vertex(14.0, ic_col),
+            SnapOptionKind::Midpoint => icons::osnap_midpoint(14.0, ic_col),
+            SnapOptionKind::Center => icons::osnap_center(14.0, ic_col),
+            SnapOptionKind::Intersection => icons::osnap_intersection(14.0, ic_col),
+            SnapOptionKind::Edge => icons::osnap_edge(14.0, ic_col),
+            SnapOptionKind::Extension => icons::osnap_extension(14.0, ic_col),
+            SnapOptionKind::Perpendicular => icons::osnap_perpendicular(14.0, ic_col),
+            SnapOptionKind::Parallel => icons::osnap_parallel(14.0, ic_col),
+            SnapOptionKind::Grid => icons::osnap_grid(14.0, ic_col),
+        };
+        list = list.push(
+            button(
+                row![
+                    container(ic)
+                        .width(Length::Fixed(18.0))
+                        .center_x(Length::Fixed(18.0)),
+                    text(kind.label())
+                        .size(11.5)
+                        .color(if active {
+                            Color::WHITE
+                        } else {
+                            theme::text_primary()
+                        }),
+                ]
+                .spacing(7)
+                .align_y(alignment::Vertical::Center),
+            )
+            .width(Length::Fill)
+            .padding([5, 9])
+            .style(if active {
+                theme::btn_primary
+            } else {
+                theme::btn_ghost
+            })
+            .on_press(Message::SelectFreeDrawSnapOverride(Some(
+                FreeDrawSnapOverride::Only(kind),
+            ))),
+        );
+    }
+
+    list = list.push(
+        container(space::horizontal())
+            .height(Length::Fixed(1.0))
+            .width(Length::Fill)
+            .style(theme::hairline_divider),
+    );
+    list = list.push(
+        button(
+            row![
+                container(icons::osnap_none(
+                    14.0,
+                    if is_none {
+                        Color::WHITE
+                    } else {
+                        theme::text_secondary()
+                    }
+                ))
+                .width(Length::Fixed(18.0))
+                .center_x(Length::Fixed(18.0)),
+                text("None (Off)")
+                    .size(11.5)
+                    .color(if is_none {
+                        Color::WHITE
+                    } else {
+                        theme::text_secondary()
+                    }),
+            ]
+            .spacing(7)
+            .align_y(alignment::Vertical::Center),
+        )
+        .width(Length::Fill)
+        .padding([5, 9])
+        .style(if is_none {
+            theme::btn_primary
+        } else {
+            theme::btn_ghost
+        })
+        .on_press(Message::SelectFreeDrawSnapOverride(Some(
+            FreeDrawSnapOverride::None,
+        ))),
+    );
+
+    if active_override.is_some() {
+        list = list.push(
+            button(
+                text("Clear Override (Use Running Snaps)")
+                    .size(10.5)
+                    .color(theme::ACCENT_HOVER),
+            )
+            .width(Length::Fill)
+            .padding([5, 9])
+            .style(theme::btn_ghost)
+            .on_press(Message::SelectFreeDrawSnapOverride(None)),
+        );
+    }
+
+    let card = container(list)
+        .width(Length::Fixed(214.0))
+        .padding(Padding::from([5, 4]))
+        .style(theme::modal_card);
+
+    let pad_left = screen_x.max(8.0);
+    let pad_top = (screen_y - 12.0).max(8.0);
+
+    mouse_area(
+        container(mouse_area(card).on_press(Message::Noop))
+            .padding(Padding {
+                top: pad_top,
+                right: 0.0,
+                bottom: 0.0,
+                left: pad_left,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(Message::CloseFreeDrawSnapMenu)
+    .into()
+}
+
+/// Safety modal shown when leaving or closing with unsaved changes (either because auto-save is
+/// off or because writing to disk failed).
+pub fn view_unsaved_leave_modal<'a>(
+    err_msg: Option<&'a str>,
+    target_label: &'a str,
+) -> Element<'a, Message> {
+    let is_err = err_msg.is_some();
+    let mut body = column![
+        text(if is_err {
+            "Could Not Save Project"
+        } else {
+            "You Have Unsaved Changes"
+        })
+        .size(15)
+        .color(if is_err {
+            theme::danger_text()
+        } else {
+            theme::drift_amber_text()
+        }),
+        text(if is_err {
+            format!(
+                "Architect.io could not save your latest edits to disk before {target_label}. Choose how to proceed so your work is not lost:"
+            )
+        } else {
+            format!(
+                "Auto-save is off and this project has unsaved edits. Save your changes before {target_label}?"
+            )
+        })
+        .size(12)
+        .color(theme::text_secondary()),
+    ]
+    .spacing(12);
+
+    if let Some(err) = err_msg {
+        body = body.push(
+            container(
+                text(err)
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(theme::danger_text()),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(theme::sub_surface),
+        );
+    }
+
+    let primary_lbl = if is_err {
+        "Retry Save".to_string()
+    } else {
+        format!("Save & {target_label}")
+    };
+
+    body = body.push(
+        row![
+            button(text(primary_lbl).size(12).color(Color::WHITE))
+                .padding([7, 14])
+                .style(theme::btn_primary)
+                .on_press(Message::UnsavedRetrySave),
+            button(text("Save Copy As…").size(12))
+                .padding([7, 12])
+                .style(theme::btn_secondary)
+                .on_press(Message::UnsavedSaveCopyAs),
+            space::horizontal(),
+            button(text("Return to Editor").size(12))
+                .padding([7, 12])
+                .style(theme::btn_secondary)
+                .on_press(Message::UnsavedCancelLeave),
+            button(text(format!("Discard & {target_label}")).size(12))
+                .padding([7, 12])
+                .style(theme::btn_danger)
+                .on_press(Message::UnsavedDiscardAndLeave),
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center),
+    );
+
+    let card = container(body)
+        .padding(20)
+        .width(Length::Fixed(520.0))
+        .style(theme::modal_card);
+
+    mouse_area(
+        container(mouse_area(card).on_press(Message::Noop))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::modal_backdrop),
+    )
+    .on_press(Message::UnsavedCancelLeave)
+    .into()
+}
+
+/// Confirmation modal when deleting a floor would leave orphan 'Open to below' presences on other floors.
+pub fn view_delete_floor_orphan_modal<'a>(
+    floor_name: &'a str,
+    orphan_room_names: &'a [String],
+) -> Element<'a, Message> {
+    let names_str = orphan_room_names.join(", ");
+    let card = container(
+        column![
+            text(format!("Delete \"{floor_name}\" With Shared Openings?"))
+                .size(15)
+                .color(theme::drift_amber_text()),
+            text(format!(
+                "This floor contains the only occupied room for: {names_str}. Deleting it will leave their \"Open to below\" openings on other floor(s) without an occupied room underneath."
+            ))
+            .size(12)
+            .color(theme::text_secondary()),
+            row![
+                space::horizontal(),
+                button(text("Cancel").size(12))
+                    .padding([7, 14])
+                    .style(theme::btn_secondary)
+                    .on_press(Message::CancelDeleteFloorOrphan),
+                button(text("Delete Floor Anyway").size(12))
+                    .padding([7, 14])
+                    .style(theme::btn_danger)
+                    .on_press(Message::ConfirmDeleteFloorOrphan),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
+        ]
+        .spacing(12),
+    )
+    .padding(20)
+    .width(Length::Fixed(460.0))
+    .style(theme::modal_card);
+
+    mouse_area(
+        container(mouse_area(card).on_press(Message::Noop))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::modal_backdrop),
+    )
+    .on_press(Message::CancelDeleteFloorOrphan)
+    .into()
 }

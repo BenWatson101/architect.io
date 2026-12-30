@@ -18,10 +18,10 @@ use crate::history::HistoryStack;
 use crate::model::{
     new_id, now_ms, Annotation, AnnotationKind, AppSettings, ArrowEnd, BBox, Category, Floor,
     Footprint, LeaderAnchorMode, LeaderAttachment, LeaderTextAttachment, Presence, PresenceRole,
-    Project, ShapeGeometry, ShapeKind, SymbolKind, Vec2, VertexLock, WallGlue, WallRef,
-    DEFAULT_LEADER_GAP_PX,
+    Project, ShapeGeometry, ShapeKind, SnapOptionKind, SnapOptions, SymbolKind, Vec2, VertexLock,
+    WallGlue, WallRef, DEFAULT_LEADER_GAP_PX,
 };
-use crate::snap::{SnapContext, SnapHit, SnapKind};
+use crate::snap::{SnapContext, SnapGuide, SnapHit, SnapKind};
 use crate::units::format_area_compact;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -133,7 +133,7 @@ impl Default for AnnotationToolConfig {
     }
 }
 
-/// Snapshot stored on the in-app clipboard for Revit-style Ctrl+C / Ctrl+V ghost placement.
+/// Snapshot stored on the in-app clipboard for Ctrl+C / Ctrl+V ghost placement.
 #[derive(Debug, Clone)]
 pub enum ClipboardContent {
     Rooms {
@@ -148,25 +148,47 @@ pub enum ClipboardContent {
         /// Combined world bounding box of all copied annotations at copy time.
         bbox: BBox,
     },
+    Mixed {
+        rooms: Vec<(Footprint, PresenceRole)>,
+        internal_glues: Vec<(usize, usize, usize, usize)>,
+        annotations: Vec<Annotation>,
+        bbox: BBox,
+    },
 }
 
 impl ClipboardContent {
     pub fn bbox(&self) -> BBox {
         match self {
-            ClipboardContent::Rooms { bbox, .. } | ClipboardContent::Annotations { bbox, .. } => {
-                *bbox
-            }
+            ClipboardContent::Rooms { bbox, .. }
+            | ClipboardContent::Annotations { bbox, .. }
+            | ClipboardContent::Mixed { bbox, .. } => *bbox,
         }
     }
 
     pub fn is_rooms(&self) -> bool {
-        matches!(self, ClipboardContent::Rooms { .. })
+        matches!(
+            self,
+            ClipboardContent::Rooms { .. } | ClipboardContent::Mixed { .. }
+        )
     }
 
     pub fn count(&self) -> usize {
         match self {
             ClipboardContent::Rooms { items, .. } => items.len(),
             ClipboardContent::Annotations { items, .. } => items.len(),
+            ClipboardContent::Mixed {
+                rooms, annotations, ..
+            } => rooms.len() + annotations.len(),
+        }
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        match self {
+            ClipboardContent::Rooms { items, .. } => (items.len(), 0),
+            ClipboardContent::Annotations { items, .. } => (0, items.len()),
+            ClipboardContent::Mixed {
+                rooms, annotations, ..
+            } => (rooms.len(), annotations.len()),
         }
     }
 }
@@ -187,6 +209,52 @@ pub enum AnnotHandle {
     /// Dedicated move handle beside an unattached-leader text box: drags ONLY the text position
     /// while leaving the leader tip fixed in world space.
     TextMoveOnly,
+    /// Aspect-ratio-locked corner resize handles on imported Media (`0=TL, 1=TR, 2=BR, 3=BL`).
+    MediaCorner(usize),
+}
+
+/// One-shot single-vertex snap override opened via `Shift + Right-Click` while sketching a Free-Draw room.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FreeDrawSnapOverride {
+    /// Force ONLY this specific OSNAP kind for the next vertex placement.
+    Only(SnapOptionKind),
+    /// Disable all snapping for the next vertex placement.
+    None,
+    /// Two-click midpoint override: pick P1 -> pick P2 -> immediately place vertex at `(P1 + P2) / 2`.
+    MidBetweenTwoPoints {
+        first_pt: Option<Vec2>,
+        preview_pt: Vec2,
+    },
+}
+
+/// Render-order actions for imported Media annotations (stepping cleanly across the room layer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaOrderAction {
+    Bottom,
+    MoveBack,
+    MoveFront,
+    Top,
+}
+
+/// Interactive ghost outline following the cursor after choosing a PDF/PNG/JPG file to import.
+#[derive(Debug, Clone)]
+pub struct MediaPlacePreview {
+    pub name: String,
+    pub png_base64: String,
+    pub px_w: u32,
+    pub px_h: u32,
+    pub center_world: Vec2,
+    pub w_m: f64,
+    pub h_m: f64,
+}
+
+/// Interactive two-point calibration tool for scaling an imported Media annotation to real dimensions.
+#[derive(Debug, Clone)]
+pub struct MediaScaleDraft {
+    pub annot_id: String,
+    pub p1: Option<Vec2>,
+    pub p2: Option<Vec2>,
+    pub preview_pt: Vec2,
 }
 
 #[derive(Debug, Clone)]
@@ -203,7 +271,7 @@ pub struct FreeDrawDraft {
     pub invalid_segment: bool,
 }
 
-/// Interactive Revit-style vertex lock badge rendered next to each editable vertex of a
+/// Interactive vertex lock badge rendered next to each editable vertex of a
 /// Free-Draw (`Poly`, in vertex-edit mode) or Triangle (`Tri`, when selected) room.
 #[derive(Debug, Clone)]
 pub struct VertexLockBadge {
@@ -212,6 +280,7 @@ pub struct VertexLockBadge {
     pub vertex_pos: Vec2,
     pub badge_pos: Vec2,
     pub lock: VertexLock,
+    pub is_manual: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,14 +404,42 @@ pub struct GlueSeamHit {
     pub seg_b: Vec2,
 }
 
+/// Active wall glue visualization segment on the current floor:
+/// - `separated == false`: two glued walls overlap/touch -> solid purple seam along `[seg_a, seg_b]`
+/// - `separated == true`: two glued walls were resized apart along their shared plane -> dashed
+///   purple connector from the closest vertex on room A (`seg_a`) to the closest vertex on room B
+///   (`seg_b`) with the padlock badge at its midpoint!
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveGlueSeam {
+    pub glue_id: String,
+    pub wall_a: WallRef,
+    pub wall_b: WallRef,
+    pub seg_a: Vec2,
+    pub seg_b: Vec2,
+    pub separated: bool,
+}
+
+/// Target clicked while holding `Ctrl` during a Move gesture: releasing without dragging
+/// toggles this item in multi-selection (preserving rooms + annotations together), whereas
+/// dragging >2.5 px clones the selected item(s) in place!
+#[derive(Debug, Clone)]
+pub enum CtrlDupTarget {
+    Room(String),
+    Annot(String),
+}
+
 #[derive(Debug, Clone)]
 pub enum DragGesture {
     Move {
         p0: Vec2,
         anchor_fp_id: String,
         orig_geoms: Vec<(String, ShapeGeometry)>,
+        /// Co-selected per-floor annotations moving (or Ctrl+Drag duplicating) alongside rooms!
+        orig_annots: Vec<(String, Annotation)>,
         pre_snapshot: Project,
         moved: bool,
+        ctrl_duplicate_from: Option<CtrlDupTarget>,
+        duplicated_yet: bool,
     },
     Resize {
         p0: Vec2,
@@ -351,6 +448,10 @@ pub enum DragGesture {
         g0: ShapeGeometry,
         pre_snapshot: Project,
         moved: bool,
+        /// `true` once the user clicked & released a room side/corner/radius/vertex handle without
+        /// dragging (or invoked Shift+Right-Click snap override mid-drag) so it tracks the cursor
+        /// freely until the next left-click (or Esc cancel)!
+        click_move: bool,
     },
     GlueWallDrag {
         p0: Vec2,
@@ -360,6 +461,9 @@ pub enum DragGesture {
         seam_half_span: f64,
         pre_snapshot: Project,
         moved: bool,
+        /// `true` when clicking & releasing a glued wall seam without dragging so the glued wall
+        /// follows the cursor until the next left-click (or Esc cancel).
+        click_move: bool,
     },
     Rotate {
         fp_id: String,
@@ -408,6 +512,8 @@ pub enum DragGesture {
         origs: Vec<(String, Annotation)>,
         pre_snapshot: Project,
         moved: bool,
+        ctrl_duplicate_from: Option<String>,
+        duplicated_yet: bool,
     },
     AnnotHandleDrag {
         annot_id: String,
@@ -446,7 +552,7 @@ struct ResizeEvalResult {
     drift: Option<f64>,
 }
 
-/// Active Revit-style 3-click Rotate tool state:
+/// Active 3-click Rotate tool state:
 /// 1) Click pivot point/vertex -> `PickingRefRay`
 /// 2) Click second point/vertex to establish reference ray -> `Rotating`
 /// 3) Move mouse (with live angle arc + 45° snap) and click to commit rotation!
@@ -482,15 +588,21 @@ pub struct EditorState {
     pub selection: Vec<String>,
     pub hovered_presence_id: Option<String>,
     pub hovered_handle: Option<Handle>,
-    /// Active Free-Draw boundary sketch (Revit-style polyline before auto-closing).
+    /// Active Free-Draw boundary sketch (polyline before auto-closing).
     pub free_draw_draft: Option<FreeDrawDraft>,
-    /// Active N-click Revit-style detail line annotation draft (Esc finishes at last click).
+    /// Single-vertex snap override opened via `Shift + Right-Click` during Free-Draw.
+    pub free_draw_snap_override: Option<FreeDrawSnapOverride>,
+    /// Active N-click detail line annotation draft (Esc finishes at last click).
     pub annot_line_draft: Option<AnnotLineDraft>,
+    /// Interactive ghost outline when placing an imported PDF/PNG/JPG annotation.
+    pub media_place_preview: Option<MediaPlacePreview>,
+    /// Interactive 2-point scale calibration tool on a selected Media annotation.
+    pub media_scale_draft: Option<MediaScaleDraft>,
     /// Footprint ID currently in double-click polygon vertex-edit mode.
     pub editing_poly_fp_id: Option<String>,
     pub hovered_poly_edge: Option<usize>,
     pub poly_drag_rejected: bool,
-    /// Hovered Revit-style vertex lock badge index (on active Poly vertex-edit or selected Tri).
+    /// Hovered vertex lock badge index (on active Poly vertex-edit or selected Tri).
     pub hovered_vertex_lock_idx: Option<usize>,
     /// Active custom-axis reference wall picker: `(fp_id, vertex_idx)` awaiting click on any room wall.
     pub pending_custom_axis_lock: Option<(String, usize)>,
@@ -498,7 +610,7 @@ pub struct EditorState {
     pub hovered_custom_axis_edge: Option<(Vec2, Vec2)>,
     /// Pending first wall selected during two-click Glue tool interaction.
     pub pending_glue_wall: Option<WallRef>,
-    /// Active Revit-style 3-click Rotate tool draft (`Tool::Rotate`).
+    /// Active 3-click Rotate tool draft (`Tool::Rotate`).
     pub rotate_draft: Option<RotateToolDraft>,
     /// Currently hovered glued seam (in Select tool) or glueable wall/seam (in Glue tool).
     pub hovered_glue_seam: Option<GlueSeamHit>,
@@ -513,7 +625,7 @@ pub struct EditorState {
     pub pending_text_placement: Option<Vec2>,
     /// In-app clipboard populated by Ctrl+C (rooms or annotations, preserving multi-select layouts).
     pub clipboard: Option<ClipboardContent>,
-    /// Live Revit-style ghost outline following cursor after Ctrl+V until left-click or Esc.
+    /// Live ghost outline following cursor after Ctrl+V until left-click or Esc.
     pub paste_preview: Option<PastePreview>,
     pub viewports: HashMap<String, Viewport>,
     pub fitted_floors: HashSet<String>,
@@ -552,7 +664,10 @@ impl EditorState {
             hovered_presence_id: None,
             hovered_handle: None,
             free_draw_draft: None,
+            free_draw_snap_override: None,
             annot_line_draft: None,
+            media_place_preview: None,
+            media_scale_draft: None,
             editing_poly_fp_id: None,
             hovered_poly_edge: None,
             poly_drag_rejected: false,
@@ -685,7 +800,7 @@ impl EditorState {
         self.gesture.is_some()
     }
 
-    /// True only when an active pointer drag is actively mutating geometry (not plain click/pan/marquee).
+    /// True only when an active drag or interactive rotation is mutating uncommitted preview geometry.
     pub fn is_mutating_drag(&self) -> bool {
         matches!(
             self.gesture,
@@ -699,7 +814,80 @@ impl EditorState {
                 | Some(DragGesture::AnnotDrawSymbol { .. })
                 | Some(DragGesture::AnnotMove { moved: true, .. })
                 | Some(DragGesture::AnnotHandleDrag { moved: true, .. })
+        ) || matches!(
+            self.rotate_draft,
+            Some(RotateToolDraft {
+                stage: RotateToolStage::Rotating { .. }
+            })
         )
+    }
+
+    /// Last committed `Project` snapshot (Edge Case 3): during any uncommitted live drag or
+    /// 3-click rotation preview, returns the pre-gesture snapshot so autosave never persists
+    /// cancelled preview geometry to disk!
+    pub fn committed_project(&self) -> &Project {
+        match &self.gesture {
+            Some(DragGesture::Move { pre_snapshot, .. })
+            | Some(DragGesture::Resize { pre_snapshot, .. })
+            | Some(DragGesture::GlueWallDrag { pre_snapshot, .. })
+            | Some(DragGesture::Rotate { pre_snapshot, .. })
+            | Some(DragGesture::MoveRoomLabel { pre_snapshot, .. })
+            | Some(DragGesture::AnnotMove { pre_snapshot, .. })
+            | Some(DragGesture::AnnotHandleDrag { pre_snapshot, .. }) => pre_snapshot,
+            _ => match &self.rotate_draft {
+                Some(RotateToolDraft {
+                    stage: RotateToolStage::Rotating { pre_snapshot, .. },
+                }) => pre_snapshot.as_ref(),
+                _ => &self.project,
+            },
+        }
+    }
+
+    pub fn is_mixed_selection(&self) -> bool {
+        !self.selection.is_empty() && !self.selected_annotations.is_empty()
+    }
+
+    pub fn is_click_moving_vertex(&self) -> bool {
+        matches!(
+            self.gesture,
+            Some(
+                DragGesture::Resize {
+                    click_move: true,
+                    ..
+                } | DragGesture::GlueWallDrag {
+                    click_move: true,
+                    ..
+                }
+            )
+        )
+    }
+
+    /// Returns `true` whenever `Shift + Right-Click` can open the one-shot Snap Override menu:
+    /// Free-Draw sketching, 2-click room placement, or dragging/click-moving ANY room side/vertex!
+    pub fn supports_snap_override(&self) -> bool {
+        self.tool == Tool::FreeDraw
+            || self.tool.draw_kind().is_some()
+            || matches!(
+                self.gesture,
+                Some(
+                    DragGesture::Resize { .. }
+                        | DragGesture::GlueWallDrag { .. }
+                        | DragGesture::Draw { .. }
+                )
+            )
+    }
+
+    /// Promotes an active hold-drag (`Resize` or `GlueWallDrag`) to click-move mode when the user
+    /// triggers `Shift + Right-Click` mid-drag, so releasing LMB to pick a snap override option
+    /// keeps the side or vertex smoothly attached to the cursor!
+    pub fn promote_active_drag_to_click_move(&mut self) {
+        match &mut self.gesture {
+            Some(DragGesture::Resize { click_move, .. })
+            | Some(DragGesture::GlueWallDrag { click_move, .. }) => {
+                *click_move = true;
+            }
+            _ => {}
+        }
     }
 
     pub fn anchor_annotation_id(&self) -> Option<&str> {
@@ -725,7 +913,7 @@ impl EditorState {
 
     /// World-space interactive handles for a single selected annotation, accounting for annotative text scale.
     pub fn active_annot_handles_scaled(&self, text_scale: f64) -> Vec<(AnnotHandle, Vec2)> {
-        if self.selected_annotations.len() != 1 {
+        if self.selected_annotations.len() != 1 || !self.selection.is_empty() {
             return Vec::new();
         }
         if self.tool != Tool::Select && self.tool != Tool::AnnotText {
@@ -787,6 +975,12 @@ impl EditorState {
                 }
                 out
             }
+            AnnotationKind::Media { x, y, w, h, .. } if self.tool == Tool::Select => vec![
+                (AnnotHandle::MediaCorner(0), Vec2::new(*x, *y)),
+                (AnnotHandle::MediaCorner(1), Vec2::new(*x + *w, *y)),
+                (AnnotHandle::MediaCorner(2), Vec2::new(*x + *w, *y + *h)),
+                (AnnotHandle::MediaCorner(3), Vec2::new(*x, *y + *h)),
+            ],
             _ => Vec::new(),
         }
     }
@@ -843,7 +1037,7 @@ impl EditorState {
 
     /// Single-room resize, rotation, and label-drag handles respecting current text scale & visibility.
     pub fn active_handles_scaled(&self, settings: &AppSettings) -> Vec<Handle> {
-        if self.selection.len() != 1 || self.tool != Tool::Select {
+        if self.selection.len() != 1 || !self.selected_annotations.is_empty() || self.tool != Tool::Select {
             return Vec::new();
         }
         let Some(pr) = self.anchor_presence() else {
@@ -941,11 +1135,11 @@ impl EditorState {
     // Per-Vertex Area Lock Badges, Smart Auto-Lock Inference & Custom Axis Picker
     // -------------------------------------------------------------------------
 
-    /// Revit-style vertex lock badges currently visible on canvas:
+    /// Vertex lock badges currently visible on canvas:
     /// - For Free-Draw (`Poly`) rooms: shown in Vertex & Lock Edit Mode (`editing_poly_fp_id`).
     /// - For Triangle (`Tri`) rooms: shown whenever a single Triangle is selected in Select mode.
     pub fn active_vertex_lock_badges(&self) -> Vec<VertexLockBadge> {
-        if self.tool != Tool::Select || self.selection.len() != 1 {
+        if self.tool != Tool::Select || self.selection.len() != 1 || !self.selected_annotations.is_empty() {
             return Vec::new();
         }
         let Some(fp) = self.anchor_footprint() else {
@@ -1006,6 +1200,7 @@ impl EditorState {
                 vertex_pos: curr,
                 badge_pos: Vec2::new(curr.x + bx * off, curr.y + by * off),
                 lock: fp.vertex_lock(i),
+                is_manual: fp.is_vertex_lock_manual(i),
             });
         }
         out
@@ -1078,6 +1273,48 @@ impl EditorState {
             "Vertex {} set to {}",
             vertex_idx + 1,
             lock.label()
+        )))
+    }
+
+    /// Preview what `Automatic` mode would infer right now for vertex `vertex_idx` on `fp_id`.
+    pub fn preview_auto_vertex_lock(&self, fp_id: &str, vertex_idx: usize) -> VertexLock {
+        let Some(fp) = self.project.footprint(fp_id) else {
+            return VertexLock::Unlocked;
+        };
+        let pt = match &fp.geometry {
+            ShapeGeometry::Poly { pts } => pts.get(vertex_idx).copied(),
+            ShapeGeometry::Tri { v } => v.get(vertex_idx).copied(),
+            _ => None,
+        };
+        let Some(pt) = pt else {
+            return VertexLock::Unlocked;
+        };
+        self.infer_single_vertex_lock(fp_id, pt)
+    }
+
+    /// Switch a vertex back to Automatic lock inference (`vertex_locks_manual[idx] = false`)
+    /// and immediately re-detect its constraint from touching neighbor geometry across all floors.
+    pub fn set_vertex_lock_automatic(&mut self, fp_id: &str, vertex_idx: usize) -> Option<Toast> {
+        let fp = self.project.footprint(fp_id)?;
+        if vertex_idx >= fp.vertex_count() {
+            return None;
+        }
+        self.pending_custom_axis_lock = None;
+        self.hovered_custom_axis_edge = None;
+        let detected = self.preview_auto_vertex_lock(fp_id, vertex_idx);
+        if !fp.is_vertex_lock_manual(vertex_idx) && fp.vertex_lock(vertex_idx) == detected {
+            return None;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(m) = self.project.footprint_mut(fp_id) {
+            m.reset_vertex_lock_to_auto(vertex_idx, detected);
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+        Some(Toast::info(format!(
+            "Vertex {} set to Automatic ({})",
+            vertex_idx + 1,
+            detected.label()
         )))
     }
 
@@ -1160,61 +1397,89 @@ impl EditorState {
         )))
     }
 
-    /// Infer smart per-vertex lock for a single world point `pt` against all OTHER rooms on the active floor:
+    /// Infer smart per-vertex lock for a single world point `pt` against all OTHER rooms on the active floor
+    /// (Edge Case 13: 100% deterministic and independent of layer/room ordering!):
     /// - Lies on another room's vertex -> `VertexLock::Fixed` ("Free lock").
-    /// - Lies on two non-parallel edges of other rooms -> `VertexLock::Fixed`.
-    /// - Lies on a straight edge of another room -> `VertexLock::from_edge_auto(a, b)` (X / Y / Custom axis).
+    /// - Lies on any pair of non-parallel edges (`|u_a × u_b| > 0.02`) -> `VertexLock::Fixed`.
+    /// - Lies on one or more mutually-parallel edges -> deterministic mean axis direction (X / Y / Custom).
     /// - Otherwise -> `VertexLock::Unlocked`.
+    ///
+    /// Intersects touching neighbor contacts across EVERY floor where `fp_id` appears
+    /// (Edge Case 18 — Option B: Cross-Floor Intersection!). Order-independent & deterministic.
     fn infer_single_vertex_lock(&self, fp_id: &str, pt: Vec2) -> VertexLock {
         const TOL: f64 = 1e-3;
-        let Some(floor) = self.active_floor() else {
-            return VertexLock::Unlocked;
-        };
-        let mut matched_axis: Option<(Vec2, VertexLock)> = None;
-        for pr in &floor.rooms {
-            if pr.fp_id == fp_id {
+        let mut edge_dirs: Vec<Vec2> = Vec::new();
+        let mut seen_other_fps: HashSet<String> = HashSet::new();
+
+        for floor in &self.project.floors {
+            if !floor.rooms.iter().any(|r| r.fp_id == fp_id) {
                 continue;
             }
-            let Some(other) = self.project.footprint(&pr.fp_id) else {
-                continue;
-            };
-            let Some(poly) = other.geometry.outline_polygon() else {
-                continue;
-            };
-            // Priority 1: vertex-on-vertex -> Free lock (`Fixed`)
-            for &v in &poly {
-                if pt.dist(v) <= TOL {
-                    return VertexLock::Fixed;
-                }
-            }
-            // Priority 2: vertex-on-edge -> Axis lock oriented to that wall
-            let n = poly.len();
-            for i in 0..n {
-                let a = poly[i];
-                let b = poly[(i + 1) % n];
-                let elen = a.dist(b);
-                if elen <= 1e-6 {
+            for pr in &floor.rooms {
+                if pr.fp_id == fp_id || !seen_other_fps.insert(pr.fp_id.clone()) {
                     continue;
                 }
-                let (_, t, d) = project_point_to_segment(pt, a, b);
-                if d <= TOL && t > 1e-4 && t < 1.0 - 1e-4 {
-                    let u = Vec2::new((b.x - a.x) / elen, (b.y - a.y) / elen);
-                    if let Some((prev_u, _)) = matched_axis {
-                        // Lying on two non-parallel walls fixes the vertex in both directions!
-                        if (prev_u.x * u.y - prev_u.y * u.x).abs() > 0.02 {
-                            return VertexLock::Fixed;
+                let Some(other) = self.project.footprint(&pr.fp_id) else {
+                    continue;
+                };
+                let Some(poly) = other.geometry.outline_polygon() else {
+                    continue;
+                };
+                // Priority 1: vertex-on-vertex on ANY shared floor -> Free lock (`Fixed`)
+                for &v in &poly {
+                    if pt.dist(v) <= TOL {
+                        return VertexLock::Fixed;
+                    }
+                }
+                // Priority 2: collect ALL touching interior edge directions across ALL floors
+                let n = poly.len();
+                for i in 0..n {
+                    let a = poly[i];
+                    let b = poly[(i + 1) % n];
+                    let elen = a.dist(b);
+                    if elen <= 1e-6 {
+                        continue;
+                    }
+                    let (_, t, d) = project_point_to_segment(pt, a, b);
+                    if d <= TOL && t > 1e-4 && t < 1.0 - 1e-4 {
+                        let mut ux = (b.x - a.x) / elen;
+                        let mut uy = (b.y - a.y) / elen;
+                        if uy < -1e-9 || (uy.abs() <= 1e-9 && ux < 0.0) {
+                            ux = -ux;
+                            uy = -uy;
                         }
-                    } else if let Some(lock) = VertexLock::from_edge_auto(a, b) {
-                        matched_axis = Some((u, lock));
+                        edge_dirs.push(Vec2::new(ux, uy));
                     }
                 }
             }
         }
-        matched_axis.map(|(_, lock)| lock).unwrap_or(VertexLock::Unlocked)
+        if edge_dirs.is_empty() {
+            return VertexLock::Unlocked;
+        }
+        // Check EVERY pair of touching edges across ALL floors so drawing/floor order NEVER affects Fixed vs Axis!
+        for i in 0..edge_dirs.len() {
+            for j in (i + 1)..edge_dirs.len() {
+                let u = edge_dirs[i];
+                let v = edge_dirs[j];
+                if (u.x * v.y - u.y * v.x).abs() > 0.02 {
+                    return VertexLock::Fixed;
+                }
+            }
+        }
+        // All touching edges across all floors are mutually parallel: deterministic 2θ circular mean
+        let mut c2 = 0.0;
+        let mut s2 = 0.0;
+        for u in &edge_dirs {
+            c2 += u.x * u.x - u.y * u.y;
+            s2 += 2.0 * u.x * u.y;
+        }
+        let theta = 0.5 * s2.atan2(c2);
+        let rep = Vec2::new(theta.cos(), theta.sin());
+        VertexLock::from_edge_auto(Vec2::ZERO, rep).unwrap_or(VertexLock::Unlocked)
     }
 
     /// Auto-generate smart per-vertex locks for a Free-Draw (`Poly`) or Triangle (`Tri`) room
-    /// based on how its vertices currently touch/snap to neighboring rooms on the active floor.
+    /// by intersecting neighbor contacts across all floors where it appears (Option B).
     /// Manually set vertex locks (`vertex_locks_manual[i] == true`) are NEVER overwritten.
     pub fn auto_infer_vertex_locks(&mut self, fp_id: &str) {
         let pts: Vec<Vec2> = match self.project.footprint(fp_id).map(|f| &f.geometry) {
@@ -1230,6 +1495,222 @@ impl EditorState {
             fp.ensure_vertex_locks_len();
             for (i, lock) in inferred.into_iter().enumerate() {
                 fp.set_vertex_lock_auto(i, lock);
+            }
+        }
+    }
+
+    /// Refresh automatically inferred vertex locks for EVERY Free-Draw (`Poly`) and Triangle (`Tri`)
+    /// room on the active floor (and via cross-floor Option B inference for shared footprints).
+    /// Manual vertex locks (`vertex_locks_manual[i] == true`) are 100% preserved.
+    pub fn refresh_active_floor_auto_vertex_locks(&mut self) {
+        let Some(floor) = self.active_floor() else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        let fp_ids: Vec<String> = floor
+            .rooms
+            .iter()
+            .filter_map(|pr| {
+                if !seen.insert(pr.fp_id.clone()) {
+                    return None;
+                }
+                let is_vert_shape = self.project.footprint(&pr.fp_id).is_some_and(|fp| {
+                    matches!(fp.geometry, ShapeGeometry::Poly { .. } | ShapeGeometry::Tri { .. })
+                });
+                is_vert_shape.then(|| pr.fp_id.clone())
+            })
+            .collect();
+        for fp_id in fp_ids {
+            self.auto_infer_vertex_locks(&fp_id);
+        }
+    }
+
+    /// Refresh automatically inferred vertex locks across ALL floors (used after multi-floor
+    /// mutations such as deleting a floor, deleting a room everywhere, or adding/removing a presence).
+    pub fn refresh_all_floors_auto_vertex_locks(&mut self) {
+        let fp_ids: Vec<String> = self
+            .project
+            .footprints
+            .iter()
+            .filter(|fp| matches!(fp.geometry, ShapeGeometry::Poly { .. } | ShapeGeometry::Tri { .. }))
+            .map(|fp| fp.id.clone())
+            .collect();
+        for fp_id in fp_ids {
+            self.auto_infer_vertex_locks(&fp_id);
+        }
+    }
+
+    /// Intersect per-vertex locks with every stationary glued edge on `fp_id` (excluding edges in
+    /// `exclude_edges`) so area-locked vertex drags and numeric solves keep even short glued seams
+    /// strictly collinear without moving their endpoints off the glued wall line (Edge Case 7)!
+    fn effective_vertex_locks_with_stationary_glues(
+        &self,
+        fp_id: &str,
+        geom: &ShapeGeometry,
+        base_locks: &[VertexLock],
+        exclude_edges: &[usize],
+    ) -> Vec<VertexLock> {
+        let mut effective = base_locks.to_vec();
+        let Some(poly) = geom.outline_polygon() else {
+            return effective;
+        };
+        let n = poly.len();
+        if effective.len() < n {
+            effective.resize(n, VertexLock::Unlocked);
+        }
+        for e_idx in 0..n {
+            if exclude_edges.contains(&e_idx) {
+                continue;
+            }
+            let is_glued = self.project.glues.iter().any(|g| {
+                (g.a.fp_id == fp_id && g.a.edge_index == e_idx)
+                    || (g.b.fp_id == fp_id && g.b.edge_index == e_idx)
+            });
+            if !is_glued {
+                continue;
+            }
+            let a = poly[e_idx];
+            let b = poly[(e_idx + 1) % n];
+            let Some(edge_lock) = VertexLock::from_edge_auto(a, b) else {
+                continue;
+            };
+            let Some(eu) = edge_lock.axis_unit() else {
+                continue;
+            };
+            for vi in [e_idx, (e_idx + 1) % n] {
+                effective[vi] = match effective[vi] {
+                    VertexLock::Unlocked => edge_lock,
+                    VertexLock::Fixed => VertexLock::Fixed,
+                    other => {
+                        if other
+                            .axis_unit()
+                            .is_some_and(|ou| (ou.x * eu.y - ou.y * eu.x).abs() <= 1e-3)
+                        {
+                            other
+                        } else {
+                            VertexLock::Fixed
+                        }
+                    }
+                };
+            }
+        }
+        effective
+    }
+
+    /// Remap all text leader attachments referencing `fp_id` across ALL floors when a vertex is
+    /// inserted at `after_idx + 1` along edge `seg_a -> seg_b` (Edge Case 4).
+    fn remap_leaders_on_poly_insert(
+        &mut self,
+        fp_id: &str,
+        after_idx: usize,
+        seg_a: Vec2,
+        seg_b: Vec2,
+        inserted_pt: Vec2,
+    ) {
+        let total = seg_a.dist(seg_b).max(1e-9);
+        let split_s = (seg_a.dist(inserted_pt) / total).clamp(1e-6, 1.0 - 1e-6);
+        for floor in &mut self.project.floors {
+            for an in &mut floor.annotations {
+                if let AnnotationKind::Text {
+                    leader_attach: Some(att),
+                    ..
+                } = &mut an.kind
+                    && att.fp_id == fp_id
+                {
+                    match att.mode {
+                        LeaderAnchorMode::Vertex { index } if index > after_idx => {
+                            att.mode = LeaderAnchorMode::Vertex { index: index + 1 };
+                        }
+                        LeaderAnchorMode::Edge { index, t } => {
+                            if index > after_idx {
+                                att.mode = LeaderAnchorMode::Edge {
+                                    index: index + 1,
+                                    t,
+                                };
+                            } else if index == after_idx {
+                                if (t - split_s).abs() <= 1e-4 {
+                                    att.mode = LeaderAnchorMode::Vertex {
+                                        index: after_idx + 1,
+                                    };
+                                } else if t < split_s {
+                                    att.mode = LeaderAnchorMode::Edge {
+                                        index: after_idx,
+                                        t: (t / split_s).clamp(0.0, 1.0),
+                                    };
+                                } else {
+                                    att.mode = LeaderAnchorMode::Edge {
+                                        index: after_idx + 1,
+                                        t: ((t - split_s) / (1.0 - split_s)).clamp(0.0, 1.0),
+                                    };
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remap all text leader attachments referencing `fp_id` across ALL floors when vertex
+    /// `vertex_idx` is removed from `orig_pts` (Edge Case 4): surviving corners/edges keep their
+    /// exact identity; targets that disappear detach cleanly at their last visible world position.
+    fn remap_leaders_on_poly_remove(
+        &mut self,
+        fp_id: &str,
+        vertex_idx: usize,
+        orig_pts: &[Vec2],
+    ) {
+        let orig_n = orig_pts.len();
+        if orig_n < 3 || vertex_idx >= orig_n {
+            return;
+        }
+        let prev_edge = (vertex_idx + orig_n - 1) % orig_n;
+        for floor in &mut self.project.floors {
+            for an in &mut floor.annotations {
+                if let AnnotationKind::Text {
+                    leader_tip,
+                    leader_attach,
+                    ..
+                } = &mut an.kind
+                {
+                    let Some(att) = leader_attach.as_mut() else {
+                        continue;
+                    };
+                    if att.fp_id != fp_id {
+                        continue;
+                    }
+                    match att.mode {
+                        LeaderAnchorMode::Vertex { index } => {
+                            if index == vertex_idx {
+                                *leader_tip = Some(orig_pts[vertex_idx]);
+                                *leader_attach = None;
+                            } else if index > vertex_idx {
+                                att.mode = LeaderAnchorMode::Vertex { index: index - 1 };
+                            }
+                        }
+                        LeaderAnchorMode::Edge { index, t } => {
+                            if index == vertex_idx || index == prev_edge {
+                                if index < orig_n {
+                                    let a = orig_pts[index];
+                                    let b = orig_pts[(index + 1) % orig_n];
+                                    let tt = t.clamp(0.0, 1.0);
+                                    *leader_tip = Some(Vec2::new(
+                                        a.x + (b.x - a.x) * tt,
+                                        a.y + (b.y - a.y) * tt,
+                                    ));
+                                }
+                                *leader_attach = None;
+                            } else if index > vertex_idx {
+                                att.mode = LeaderAnchorMode::Edge {
+                                    index: index - 1,
+                                    t,
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -1347,6 +1828,8 @@ impl EditorState {
             true
         });
         self.project.prune_invalid_glues();
+        self.remap_leaders_on_poly_insert(fp_id, after_idx, a, b, proj);
+        self.refresh_active_floor_auto_vertex_locks();
         self.commit_snapshot(before, fl.clone(), fl);
         Ok(Toast::info("Vertex added (Ctrl+Z to undo)"))
     }
@@ -1504,7 +1987,10 @@ impl EditorState {
             }
             true
         });
+        let orig_pts_for_remap = pts.clone();
         self.project.prune_invalid_glues();
+        self.remap_leaders_on_poly_remove(fp_id, vertex_idx, &orig_pts_for_remap);
+        self.refresh_active_floor_auto_vertex_locks();
         self.live_drift = None;
         self.commit_snapshot(before, fl.clone(), fl);
         Ok(Toast::info(if adjusted_for_lock {
@@ -1914,15 +2400,18 @@ impl EditorState {
             let _ = self.finish_annot_line();
             self.cancel_gesture();
             self.cancel_paste();
+            self.cancel_media_placement();
+            self.cancel_media_scale();
             self.cancel_rotate_tool();
             self.free_draw_draft = None;
+            self.free_draw_snap_override = None;
             self.exit_poly_vertex_edit();
             self.pending_text_placement = None;
             self.pending_glue_wall = None;
             self.hovered_glue_seam = None;
             self.glue_drag_warning = None;
             self.tool = tool;
-            // Revit-style UX: entering Rotate keeps any currently selected room(s) ready to rotate!
+            // Entering Rotate keeps any currently selected room(s) ready to rotate!
             if tool != Tool::Rotate {
                 self.selection.clear();
             }
@@ -1935,8 +2424,8 @@ impl EditorState {
     pub fn select_presence(&mut self, pr_id: &str, additive_toggle: bool) {
         self.live_drift = None;
         self.preview_fill_hex = None;
-        self.selected_annotations.clear();
         if additive_toggle {
+            // Ctrl+Click supports mixed room + annotation multi-select (do NOT clear selected_annotations!).
             self.exit_poly_vertex_edit();
             if let Some(pos) = self.selection.iter().position(|id| id == pr_id) {
                 self.selection.remove(pos);
@@ -1944,6 +2433,7 @@ impl EditorState {
                 self.selection.push(pr_id.to_string());
             }
         } else {
+            self.selected_annotations.clear();
             self.selection = vec![pr_id.to_string()];
             if let Some(ref edit_fp) = self.editing_poly_fp_id
                 && self.anchor_footprint().is_none_or(|fp| &fp.id != edit_fp)
@@ -1959,11 +2449,11 @@ impl EditorState {
     }
 
     pub fn toggle_select_annotation(&mut self, annot_id: &str, additive_toggle: bool) {
-        self.selection.clear();
         self.exit_poly_vertex_edit();
         self.live_drift = None;
         self.preview_fill_hex = None;
         if additive_toggle {
+            // Ctrl+Click supports mixed room + annotation multi-select (do NOT clear room selection!).
             if let Some(pos) = self
                 .selected_annotations
                 .iter()
@@ -1974,6 +2464,7 @@ impl EditorState {
                 self.selected_annotations.push(annot_id.to_string());
             }
         } else {
+            self.selection.clear();
             self.selected_annotations = vec![annot_id.to_string()];
         }
         self.prune_stale_selection();
@@ -2037,6 +2528,19 @@ impl EditorState {
         show_annotations: bool,
         text_scale: f64,
     ) -> Option<String> {
+        self.hit_test_annotation_band(world, show_annotations, text_scale, false)
+            .or_else(|| self.hit_test_annotation_band(world, show_annotations, text_scale, true))
+    }
+
+    /// Hit-test annotations in either the foreground band (`background_media = false`, drawn above rooms)
+    /// or the background media band (`background_media = true`, drawn behind rooms).
+    fn hit_test_annotation_band(
+        &self,
+        world: Vec2,
+        show_annotations: bool,
+        text_scale: f64,
+        background_media: bool,
+    ) -> Option<String> {
         if !show_annotations {
             return None;
         }
@@ -2044,6 +2548,9 @@ impl EditorState {
         let zoom = self.viewport().zoom.max(1e-6);
         let tol = (SHAPE_EDGE_HIT_PX + 2.0) / zoom;
         for an in floor.annotations.iter().rev() {
+            if an.is_background_media() != background_media {
+                continue;
+            }
             if an.hit_test_in_project(
                 &self.project,
                 &self.active_floor_id,
@@ -2081,8 +2588,17 @@ impl EditorState {
                 HandleId::RoomLabel => HANDLE_HIT_RADIUS_PX + 2.5,
                 _ => HANDLE_HIT_RADIUS_PX,
             };
-            if dist <= radius && best.is_none_or(|(bd, _)| dist < bd) {
-                best = Some((dist, h));
+            if dist <= radius {
+                // On very short edges where a vertex handle and midpoint handle overlap,
+                // keep vertices cleanly selectable over midpoints unless the midpoint is far closer.
+                let eff_dist = if matches!(h.id, HandleId::PolyMid(_)) {
+                    dist + 3.0
+                } else {
+                    dist
+                };
+                if best.is_none_or(|(bd, _)| eff_dist < bd) {
+                    best = Some((eff_dist, h));
+                }
             }
         }
         best.map(|(_, h)| h)
@@ -2102,7 +2618,7 @@ impl EditorState {
     }
 
     // -------------------------------------------------------------------------
-    // Wall Glue Tool & Coupled Reference-Plane Solver (Revit-style locked walls)
+    // Wall Glue Tool & Coupled Reference-Plane Solver (locked shared walls)
     // -------------------------------------------------------------------------
 
     /// BFS component of all `WallRef`s bound to `start` on the same shared wall plane.
@@ -2166,9 +2682,11 @@ impl EditorState {
         })
     }
 
-    /// All active wall-glue seams whose rooms both appear on the active floor, along with their
-    /// shared visual segment `(seg_a, seg_b)`.
-    pub fn active_floor_glue_seams(&self) -> Vec<(String, WallRef, WallRef, Vec2, Vec2)> {
+    /// All active wall-glue seams whose rooms both appear on the active floor:
+    /// - Touching / overlapping walls -> `separated: false` (solid purple seam along overlap)
+    /// - Separated / corner-touching collinear walls -> `separated: true` (dashed purple connector
+    ///   between the two closest wall vertices + padlock badge so the active glue is never invisible!)
+    pub fn active_floor_glue_seams(&self) -> Vec<ActiveGlueSeam> {
         let Some(floor) = self.active_floor() else {
             return Vec::new();
         };
@@ -2190,14 +2708,38 @@ impl EditorState {
             ) else {
                 continue;
             };
-            let (seg_a, seg_b) = shared_collinear_overlap(a1, a2, b1, b2, 0.25).unwrap_or_else(
-                || {
-                    let ma = Vec2::new((a1.x + a2.x) * 0.5, (a1.y + a2.y) * 0.5);
-                    let mb = Vec2::new((b1.x + b2.x) * 0.5, (b1.y + b2.y) * 0.5);
-                    (ma, mb)
-                },
-            );
-            out.push((g.id.clone(), g.a.clone(), g.b.clone(), seg_a, seg_b));
+            if let Some((seg_a, seg_b)) = shared_collinear_overlap(a1, a2, b1, b2, 0.02)
+                && seg_a.dist(seg_b) >= 1e-4
+            {
+                out.push(ActiveGlueSeam {
+                    glue_id: g.id.clone(),
+                    wall_a: g.a.clone(),
+                    wall_b: g.b.clone(),
+                    seg_a,
+                    seg_b,
+                    separated: false,
+                });
+            } else {
+                // Walls no longer overlap physically (e.g. resized apart along their glued plane):
+                // connect the closest vertex on wall A to the closest vertex on wall B!
+                let pairs = [(a1, b1), (a1, b2), (a2, b1), (a2, b2)];
+                let (va, vb) = pairs
+                    .into_iter()
+                    .min_by(|(p1, q1), (p2, q2)| {
+                        p1.dist(*q1)
+                            .partial_cmp(&p2.dist(*q2))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap_or((a1, b1));
+                out.push(ActiveGlueSeam {
+                    glue_id: g.id.clone(),
+                    wall_a: g.a.clone(),
+                    wall_b: g.b.clone(),
+                    seg_a: va,
+                    seg_b: vb,
+                    separated: true,
+                });
+            }
         }
         out
     }
@@ -2226,11 +2768,20 @@ impl EditorState {
             .collect()
     }
 
-    /// Glue two straight walls `a` and `b` together. If parallel with a gap, smoothly aligns `b`
-    /// (and any rooms already glued to `b`) flush onto `a`'s wall plane before locking them.
+    /// Glue two straight walls `a` and `b` together. Both rooms must be present on the active floor
+    /// (Edge Case 5), and after allowed translation their endpoints must align within tight model
+    /// collinearity tolerance (Edge Case 17 — never silently rotating clusters!).
     pub fn glue_walls(&mut self, a: WallRef, b: WallRef) -> Result<Toast, String> {
         if a.fp_id == b.fp_id {
             return Err("Pick walls on two different rooms to glue".into());
+        }
+        // Edge Case 5: require both selected walls to be present on the active floor.
+        let both_on_active = self.active_floor().is_some_and(|fl| {
+            fl.rooms.iter().any(|r| r.fp_id == a.fp_id)
+                && fl.rooms.iter().any(|r| r.fp_id == b.fp_id)
+        });
+        if !both_on_active {
+            return Err("Both rooms must appear on the current floor to glue walls".into());
         }
         if self.project.glues.iter().any(|g| g.connects(&a, &b)) {
             return Err("These two walls are already glued".into());
@@ -2262,39 +2813,51 @@ impl EditorState {
         let vx = (b2.x - b1.x) / blen;
         let vy = (b2.y - b1.y) / blen;
         let cross = (ux * vy - uy * vx).abs();
-        if cross > 0.035 {
+        if cross > 0.015 {
             return Err("Walls must be parallel to glue together".into());
         }
 
-        // Perpendicular gap from wall B onto wall A's line
+        // Perpendicular gap from wall B's midpoint onto wall A's supporting line
         let nx = -uy;
         let ny = ux;
         let b_mid = Vec2::new((b1.x + b2.x) * 0.5, (b1.y + b2.y) * 0.5);
         let signed_gap = (a1.x - b_mid.x) * nx + (a1.y - b_mid.y) * ny;
+        let shift_dx = nx * signed_gap;
+        let shift_dy = ny * signed_gap;
+
+        // Edge Case 17: Verify that after translating B onto A's line, BOTH endpoints of BOTH walls
+        // lie within 1.5 cm of each other's supporting line (rejecting e.g. 20m walls differing by 1°
+        // whose ends diverge by 17.45 cm!).
+        let b1_s = Vec2::new(b1.x + shift_dx, b1.y + shift_dy);
+        let b2_s = Vec2::new(b2.x + shift_dx, b2.y + shift_dy);
+        let end_err_ok = walls_collinearity_error(a1, a2, b1_s, b2_s)
+            .is_some_and(|(c, dist)| c <= 0.015 && dist <= 0.015);
+        if !end_err_ok {
+            return Err("Walls must be parallel to glue together (ends diverge too far)".into());
+        }
 
         let before = self.project.clone();
         let fl = self.active_floor_id.clone();
 
-        // If separated by a small/large perpendicular gap, shift B's glued cluster flush onto A's plane
+        // If separated by a perpendicular gap, shift B's glued cluster flush onto A's plane
         // (unless A and B are already in the same glued cluster, in which case they must already be collinear!).
         if signed_gap.abs() > 1e-4 {
             let b_cluster = self.glued_room_cluster(std::slice::from_ref(&b.fp_id));
             if b_cluster.iter().any(|id| id == &a.fp_id) {
-                if signed_gap.abs() > 0.08 {
+                if signed_gap.abs() > 0.015 {
                     return Err("Rooms are already linked elsewhere and not aligned".into());
                 }
             } else {
-                let dx = nx * signed_gap;
-                let dy = ny * signed_gap;
                 for cid in &b_cluster {
                     if let Some(fp) = self.project.footprint_mut(cid) {
-                        fp.geometry = fp.geometry.translate(dx, dy);
+                        fp.geometry = fp.geometry.translate(shift_dx, shift_dy);
                     }
                 }
             }
         }
 
         self.project.glues.push(WallGlue::new(a, b));
+        self.refresh_active_floor_auto_vertex_locks();
         self.commit_snapshot(before, fl.clone(), fl);
         Ok(Toast::success(format!(
             "Glued {} ↔ {}",
@@ -2352,20 +2915,23 @@ impl EditorState {
         let world = vp.s2w(screen_x, screen_y);
         let tol = 11.0 / vp.zoom.max(1e-3);
         let mut best: Option<(f64, GlueSeamHit)> = None;
-        for (gid, wa, wb, seg_a, seg_b) in self.active_floor_glue_seams() {
-            let (_, d) = closest_point_on_segment(world, seg_a, seg_b);
-            let mid = Vec2::new((seg_a.x + seg_b.x) * 0.5, (seg_a.y + seg_b.y) * 0.5);
+        for seam in self.active_floor_glue_seams() {
+            let (_, d) = closest_point_on_segment(world, seam.seg_a, seam.seg_b);
+            let mid = Vec2::new(
+                (seam.seg_a.x + seam.seg_b.x) * 0.5,
+                (seam.seg_a.y + seam.seg_b.y) * 0.5,
+            );
             let d_badge = world.dist(mid);
             let eff = d.min(d_badge);
             if eff <= tol && best.as_ref().is_none_or(|(bd, _)| eff < *bd) {
                 best = Some((
                     eff,
                     GlueSeamHit {
-                        glue_id: Some(gid),
-                        wall_a: wa,
-                        wall_b: Some(wb),
-                        seg_a,
-                        seg_b,
+                        glue_id: Some(seam.glue_id),
+                        wall_a: seam.wall_a,
+                        wall_b: Some(seam.wall_b),
+                        seg_a: seam.seg_a,
+                        seg_b: seam.seg_b,
                     },
                 ));
             }
@@ -2785,16 +3351,92 @@ impl EditorState {
     }
 
     // -------------------------------------------------------------------------
-    // Free-Draw boundary sketch helpers (Revit-style polyline -> auto-close)
+    // Free-Draw boundary sketch helpers (polyline -> auto-close + single-vertex overrides)
     // -------------------------------------------------------------------------
 
-    fn free_draw_snap_point(&mut self, world: Vec2, settings: &AppSettings) -> Vec2 {
+    /// Activate or clear a one-shot snap override (`Shift + Right-Click`) during Free-Draw,
+    /// 2-click room creation, or dragging/click-moving ANY shape's side or vertex!
+    pub fn set_free_draw_snap_override(
+        &mut self,
+        override_mode: Option<FreeDrawSnapOverride>,
+    ) -> Option<Toast> {
+        let label = match &override_mode {
+            None => {
+                self.free_draw_snap_override = None;
+                return None;
+            }
+            Some(FreeDrawSnapOverride::None) => "Snap override: Off (this step)".to_string(),
+            Some(FreeDrawSnapOverride::Only(kind)) => {
+                format!("Snap override: {} (this step)", kind.label())
+            }
+            Some(FreeDrawSnapOverride::MidBetweenTwoPoints { .. }) => {
+                "Mid Between 2 Points: click 1st point".to_string()
+            }
+        };
+        self.free_draw_snap_override = override_mode;
+        Some(Toast::info(label))
+    }
+
+    fn snap_m2p_pick_point(&mut self, world: Vec2, settings: &AppSettings) -> Vec2 {
         let snap_on = settings.snap && !self.alt_held;
         if !snap_on {
             self.active_snaps.clear();
             return world;
         }
+        use crate::geometry::SnapProvider;
         let mut snap_ctx = self.build_snap_ctx(&[], true, settings);
+        let pt = snap_ctx.snap_point(world);
+        self.active_snaps = snap_ctx.take_hits();
+        pt
+    }
+
+    /// Resolve effective `(snap_enabled, settings, forced_single_kind)` for any active one-shot
+    /// snap override during Resize, GlueWallDrag, or 2-click room Draw.
+    fn effective_snap_for_override(
+        &self,
+        settings: &AppSettings,
+    ) -> (bool, AppSettings, Option<SnapOptionKind>) {
+        match self.free_draw_snap_override {
+            Some(FreeDrawSnapOverride::None) => (false, settings.clone(), None),
+            Some(FreeDrawSnapOverride::Only(kind)) => {
+                let mut opts = SnapOptions::none();
+                opts.toggle(kind);
+                if kind == SnapOptionKind::Intersection && settings.snap_options.extension {
+                    opts.extension = true;
+                }
+                let eff = AppSettings {
+                    snap: true,
+                    grid: kind == SnapOptionKind::Grid,
+                    snap_options: opts,
+                    ..settings.clone()
+                };
+                (true, eff, Some(kind))
+            }
+            Some(FreeDrawSnapOverride::MidBetweenTwoPoints { .. }) | None => {
+                (settings.snap && !self.alt_held, settings.clone(), None)
+            }
+        }
+    }
+
+    fn free_draw_snap_point_with_opts(
+        &mut self,
+        world: Vec2,
+        snap_on: bool,
+        grid_on: bool,
+        snap_options: SnapOptions,
+        settings: &AppSettings,
+    ) -> Vec2 {
+        if !snap_on {
+            self.active_snaps.clear();
+            return world;
+        }
+        let eff_settings = AppSettings {
+            snap: true,
+            grid: grid_on,
+            snap_options,
+            ..settings.clone()
+        };
+        let mut snap_ctx = self.build_snap_ctx(&[], true, &eff_settings);
         if let Some(draft) = &self.free_draw_draft {
             snap_ctx.add_extra_points(&draft.pts);
             if let Some(&last) = draft.pts.last() {
@@ -2819,8 +3461,38 @@ impl EditorState {
         pt
     }
 
+    fn free_draw_snap_point(&mut self, world: Vec2, settings: &AppSettings) -> Vec2 {
+        match self.free_draw_snap_override.clone() {
+            Some(FreeDrawSnapOverride::None) => {
+                self.active_snaps.clear();
+                world
+            }
+            Some(FreeDrawSnapOverride::Only(kind)) => {
+                let mut opts = SnapOptions::none();
+                opts.toggle(kind);
+                // When Intersection override is chosen, also enable Extension if global Extension is on
+                // so two-extension-line intersections work cleanly too.
+                if kind == SnapOptionKind::Intersection && settings.snap_options.extension {
+                    opts.extension = true;
+                }
+                let grid_on = kind == SnapOptionKind::Grid;
+                self.free_draw_snap_point_with_opts(world, true, grid_on, opts, settings)
+            }
+            Some(FreeDrawSnapOverride::MidBetweenTwoPoints { .. }) | None => {
+                let snap_on = settings.snap && !self.alt_held;
+                self.free_draw_snap_point_with_opts(
+                    world,
+                    snap_on,
+                    settings.grid,
+                    settings.snap_options,
+                    settings,
+                )
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // Revit-style 3-click Rotate Tool (Click 1 pivot -> Click 2 ref ray -> Click 3 confirm)
+    // 3-click Rotate Tool (Click 1 pivot -> Click 2 ref ray -> Click 3 confirm)
     // -------------------------------------------------------------------------
 
     pub fn cancel_rotate_tool(&mut self) -> bool {
@@ -3058,7 +3730,6 @@ impl EditorState {
                 stage:
                     RotateToolStage::Rotating {
                         delta_angle_rad,
-                        orig_geoms,
                         pre_snapshot,
                         ..
                     },
@@ -3066,9 +3737,7 @@ impl EditorState {
                 self.active_snaps.clear();
                 let pre_snapshot = *pre_snapshot;
                 if self.project != pre_snapshot {
-                    for (id, _) in &orig_geoms {
-                        self.auto_infer_vertex_locks(id);
-                    }
+                    self.refresh_active_floor_auto_vertex_locks();
                     let fl = self.active_floor_id.clone();
                     self.commit_snapshot(pre_snapshot, fl.clone(), fl);
                 }
@@ -3080,6 +3749,7 @@ impl EditorState {
     }
 
     pub fn free_draw_undo_vertex(&mut self) -> Option<Toast> {
+        self.free_draw_snap_override = None;
         let draft = self.free_draw_draft.as_mut()?;
         draft.pts.pop();
         if draft.pts.is_empty() {
@@ -3096,6 +3766,10 @@ impl EditorState {
     }
 
     pub fn cancel_free_draw(&mut self) -> bool {
+        if self.free_draw_snap_override.take().is_some() {
+            self.active_snaps.clear();
+            return true;
+        }
         if self.free_draw_draft.take().is_some() {
             self.active_snaps.clear();
             return true;
@@ -3103,23 +3777,24 @@ impl EditorState {
         false
     }
 
-    fn handle_free_draw_click(
+    fn place_free_draw_vertex(
         &mut self,
-        screen_x: f64,
-        screen_y: f64,
-        settings: &AppSettings,
+        snapped: Vec2,
+        screen_x: Option<f64>,
+        screen_y: Option<f64>,
     ) -> Option<Toast> {
         let vp = self.viewport();
-        let world = vp.s2w(screen_x, screen_y);
-        let snapped = self.free_draw_snap_point(world, settings);
-
         // Check if closing back onto the first vertex (auto-close when >= 3 vertices).
         if let Some(draft) = &self.free_draw_draft
             && draft.pts.len() >= 3
         {
             let first = draft.pts[0];
-            let (fx, fy) = vp.w2s(first);
-            let close_px = (f64::from(fx) - screen_x).hypot(f64::from(fy) - screen_y);
+            let close_px = if let (Some(sx), Some(sy)) = (screen_x, screen_y) {
+                let (fx, fy) = vp.w2s(first);
+                (f64::from(fx) - sx).hypot(f64::from(fy) - sy)
+            } else {
+                f64::INFINITY
+            };
             let is_close = close_px <= 12.0 || snapped.dist(first) <= 1e-4;
             if is_close {
                 if polyline_segment_intersects_existing(&draft.pts, first, true)
@@ -3132,6 +3807,7 @@ impl EditorState {
                 }
                 let pts = draft.pts.clone();
                 self.free_draw_draft = None;
+                self.free_draw_snap_override = None;
                 self.active_snaps.clear();
 
                 let before = self.project.clone();
@@ -3145,7 +3821,7 @@ impl EditorState {
                 if let Some(floor) = self.project.floor_mut(&fl_id) {
                     floor.rooms.push(pr);
                 }
-                self.auto_infer_vertex_locks(&fp_id);
+                self.refresh_active_floor_auto_vertex_locks();
                 self.tool = Tool::Select;
                 self.selection = vec![pr_id];
                 self.commit_snapshot(before, fl_id.clone(), fl_id);
@@ -3178,8 +3854,50 @@ impl EditorState {
         None
     }
 
+    fn handle_free_draw_click(
+        &mut self,
+        screen_x: f64,
+        screen_y: f64,
+        settings: &AppSettings,
+    ) -> Option<Toast> {
+        let vp = self.viewport();
+        let world = vp.s2w(screen_x, screen_y);
+
+        // Two-click "Mid Between 2 Points" single-vertex override:
+        // Click 1 records P1; Click 2 immediately places the vertex at exact `(P1 + P2) / 2`!
+        if let Some(FreeDrawSnapOverride::MidBetweenTwoPoints { first_pt, .. }) =
+            self.free_draw_snap_override.clone()
+        {
+            let picked = self.free_draw_snap_point(world, settings);
+            match first_pt {
+                None => {
+                    self.free_draw_snap_override =
+                        Some(FreeDrawSnapOverride::MidBetweenTwoPoints {
+                            first_pt: Some(picked),
+                            preview_pt: picked,
+                        });
+                    return Some(Toast::info("Mid Between 2 Points: click 2nd point"));
+                }
+                Some(p1) => {
+                    let mid = Vec2::new((p1.x + picked.x) * 0.5, (p1.y + picked.y) * 0.5);
+                    self.free_draw_snap_override = None;
+                    self.active_snaps.clear();
+                    return self.place_free_draw_vertex(mid, None, None);
+                }
+            }
+        }
+
+        let snapped = self.free_draw_snap_point(world, settings);
+        let res = self.place_free_draw_vertex(snapped, Some(screen_x), Some(screen_y));
+        // Single-vertex snap override clears immediately once this vertex is placed!
+        if !matches!(res, Some(Toast { level: ToastLevel::Error, .. })) {
+            self.free_draw_snap_override = None;
+        }
+        res
+    }
+
     // -------------------------------------------------------------------------
-    // N-click Detail Line Annotation helpers (Revit-style polyline; Esc finishes)
+    // N-click Detail Line Annotation helpers (polyline; Esc finishes)
     // -------------------------------------------------------------------------
 
     fn handle_annot_line_click(&mut self, screen_x: f64, screen_y: f64) -> Option<Toast> {
@@ -3390,6 +4108,94 @@ impl EditorState {
             return self.commit_paste();
         }
 
+        // Active imported Media placement outline: left-click places the PDF/PNG/JPG annotation!
+        if self.media_place_preview.is_some() {
+            self.update_media_placement(world);
+            return self.commit_media_placement();
+        }
+
+        // Active click-to-move side / corner / radius / vertex / glued-wall:
+        // If Mid Between 2 Points snap override is active, Click 1 sets P1 and Click 2 snaps & commits!
+        if matches!(
+            self.gesture,
+            Some(
+                DragGesture::Resize {
+                    click_move: true,
+                    ..
+                } | DragGesture::GlueWallDrag {
+                    click_move: true,
+                    ..
+                }
+            )
+        ) {
+            if let Some(FreeDrawSnapOverride::MidBetweenTwoPoints { first_pt, .. }) =
+                self.free_draw_snap_override.clone()
+            {
+                let picked = self.snap_m2p_pick_point(world, settings);
+                match first_pt {
+                    None => {
+                        self.free_draw_snap_override =
+                            Some(FreeDrawSnapOverride::MidBetweenTwoPoints {
+                                first_pt: Some(picked),
+                                preview_pt: picked,
+                            });
+                        return Some(Toast::info("Mid Between 2 Points: click 2nd point"));
+                    }
+                    Some(p1) => {
+                        let mid = Vec2::new((p1.x + picked.x) * 0.5, (p1.y + picked.y) * 0.5);
+                        self.free_draw_snap_override = Some(FreeDrawSnapOverride::None);
+                        let (msx, msy) = vp.w2s(mid);
+                        self.pointer_move(f64::from(msx), f64::from(msy), settings);
+                        self.free_draw_snap_override = None;
+                    }
+                }
+            } else {
+                self.pointer_move(screen_x, screen_y, settings);
+            }
+            if self.poly_drag_rejected {
+                return Some(Toast::warning(
+                    "Cannot place vertex here — lines cannot overlap (Esc to cancel)",
+                ));
+            }
+            self.free_draw_snap_override = None;
+            if let Some(
+                DragGesture::Resize { pre_snapshot, .. }
+                | DragGesture::GlueWallDrag { pre_snapshot, .. },
+            ) = self.gesture.take()
+            {
+                self.active_snaps.clear();
+                self.poly_drag_rejected = false;
+                self.glue_drag_warning = None;
+                if self.project != pre_snapshot {
+                    self.refresh_active_floor_auto_vertex_locks();
+                    let fl = self.active_floor_id.clone();
+                    self.commit_snapshot(pre_snapshot, fl.clone(), fl);
+                }
+            }
+            return None;
+        }
+
+        // Active 2-point Media scale calibration: click P1 -> click P2 (then UI prompts for length)!
+        if let Some(ref mut scale) = self.media_scale_draft {
+            if scale.p1.is_none() {
+                scale.p1 = Some(world);
+                scale.preview_pt = world;
+                return Some(Toast::info("Scale Media: click 2nd reference point"));
+            } else if scale.p2.is_none() {
+                if scale.p1.is_some_and(|p1| p1.dist(world) <= 1e-4) {
+                    return Some(Toast::warning(
+                        "Pick a 2nd point away from the 1st point",
+                    ));
+                }
+                scale.p2 = Some(world);
+                scale.preview_pt = world;
+                return Some(Toast::info(
+                    "Enter the real-world distance between the two points",
+                ));
+            }
+            return None;
+        }
+
         // Free-Draw boundary sketch tool (click-by-click polyline with auto-close).
         if self.tool == Tool::FreeDraw {
             return self.handle_free_draw_click(screen_x, screen_y, settings);
@@ -3400,7 +4206,7 @@ impl EditorState {
             return self.handle_glue_click(screen_x, screen_y);
         }
 
-        // Revit-style 3-click Rotate tool (pivot -> reference ray -> target angle).
+        // 3-click Rotate tool (pivot -> reference ray -> target angle).
         if self.tool == Tool::Rotate {
             return self.handle_rotate_tool_click(screen_x, screen_y, settings);
         }
@@ -3460,17 +4266,87 @@ impl EditorState {
             _ => {}
         }
 
-        // Standard shape draw tools: start shape draft (snapping start point unless Alt held).
+        // Standard shape draw tools (Rect, Circle, Tri, L): 2-click creation!
+        // Click 1 sets the start corner (or Circle center); move mouse freely; Click 2 places the room!
+        // Also honours one-shot Shift+Right-Click snap overrides (including Mid Between 2 Points).
         if let Some(kind) = self.tool.draw_kind() {
-            let snap_on = settings.snap && !self.alt_held;
-            let mut snap_ctx = self.build_snap_ctx(&[], snap_on, settings);
-            let start = if snap_on {
-                use crate::geometry::SnapProvider;
-                snap_ctx.snap_point(world)
+            let resolved_pt = if let Some(FreeDrawSnapOverride::MidBetweenTwoPoints {
+                first_pt,
+                ..
+            }) = self.free_draw_snap_override.clone()
+            {
+                let picked = self.snap_m2p_pick_point(world, settings);
+                match first_pt {
+                    None => {
+                        self.free_draw_snap_override =
+                            Some(FreeDrawSnapOverride::MidBetweenTwoPoints {
+                                first_pt: Some(picked),
+                                preview_pt: picked,
+                            });
+                        return Some(Toast::info("Mid Between 2 Points: click 2nd point"));
+                    }
+                    Some(p1) => {
+                        self.free_draw_snap_override = None;
+                        self.active_snaps.clear();
+                        Vec2::new((p1.x + picked.x) * 0.5, (p1.y + picked.y) * 0.5)
+                    }
+                }
             } else {
-                world
+                let (eff_snap_on, eff_settings, _) = self.effective_snap_for_override(settings);
+                let mut snap_ctx = self.build_snap_ctx(&[], eff_snap_on, &eff_settings);
+                let pt = if eff_snap_on {
+                    use crate::geometry::SnapProvider;
+                    snap_ctx.snap_point(world)
+                } else {
+                    world
+                };
+                self.active_snaps = snap_ctx.take_hits();
+                pt
             };
-            self.active_snaps = snap_ctx.take_hits();
+
+            if let Some(DragGesture::Draw {
+                kind: active_kind,
+                start,
+                ..
+            }) = self.gesture.clone()
+            {
+                let end = resolved_pt;
+                let final_geom = ShapeGeometry::draft_from_drag(active_kind, start, end);
+                if !final_geom.is_valid_draft() {
+                    let min_msg = match active_kind {
+                        ShapeKind::L => "L-room must be at least 1.00 m × 1.00 m",
+                        ShapeKind::Circle => "Circle radius must be at least 0.50 m",
+                        _ => "Room must be at least 0.50 m on each side",
+                    };
+                    return Some(Toast::error(min_msg));
+                }
+                self.gesture = None;
+                self.free_draw_snap_override = None;
+                self.active_snaps.clear();
+                let before = self.project.clone();
+                let fl_id = self.active_floor_id.clone();
+                let next_num = self.project.footprints.len() + 1;
+                let fp = Footprint::new(format!("Room {next_num}"), final_geom);
+                let fp_id = fp.id.clone();
+                let pr = Presence::new(&fp_id, PresenceRole::Occupied);
+                let pr_id = pr.id.clone();
+                self.project.footprints.push(fp);
+                if let Some(floor) = self.project.floor_mut(&fl_id) {
+                    floor.rooms.push(pr);
+                }
+                self.refresh_active_floor_auto_vertex_locks();
+                self.tool = Tool::Select;
+                self.selected_annotations.clear();
+                self.selection = vec![pr_id];
+                self.commit_snapshot(before, fl_id.clone(), fl_id);
+                return Some(Toast::success(format!(
+                    "{} created",
+                    active_kind.display_name()
+                )));
+            }
+
+            self.free_draw_snap_override = None;
+            let start = resolved_pt;
             let draft = ShapeGeometry::draft_from_drag(kind, start, start);
             self.gesture = Some(DragGesture::Draw {
                 kind,
@@ -3555,37 +4431,42 @@ impl EditorState {
                     g0: fp.geometry,
                     pre_snapshot: self.project.clone(),
                     moved: false,
+                    click_move: false,
                 });
                 return None;
             }
         }
 
-        // 2b) Direct drag on any glued wall seam (works for Rect, L, Tri, and Free-Draw walls!).
+        // 2b) Direct drag on any glued wall seam (touching OR separated dashed connector!).
         if self.editing_poly_fp_id.is_none()
             && let Some(seam) = self.hit_test_existing_glue_seam(screen_x, screen_y)
         {
-            let dx = seam.seg_b.x - seam.seg_a.x;
-            let dy = seam.seg_b.y - seam.seg_a.y;
-            let slen = dx.hypot(dy);
-            let (normal, origin, half_span) = if slen > 1e-6 {
-                (
-                    Vec2::new(-dy / slen, dx / slen),
-                    Vec2::new(
-                        (seam.seg_a.x + seam.seg_b.x) * 0.5,
-                        (seam.seg_a.y + seam.seg_b.y) * 0.5,
-                    ),
-                    slen * 0.5,
-                )
-            } else if let Some(fp) = self.project.footprint(&seam.wall_a.fp_id)
+            // Always derive the wall plane normal from `wall_a`'s actual geometry so both
+            // overlapping seams AND separated vertex-to-vertex connectors drag perpendicular to the wall!
+            let (normal, origin, half_span) = if let Some(fp) =
+                self.project.footprint(&seam.wall_a.fp_id)
                 && let Some((a1, a2)) = fp.geometry.wall_edge(seam.wall_a.edge_index)
                 && a1.dist(a2) > 1e-6
             {
                 let l = a1.dist(a2);
-                (
-                    Vec2::new(-(a2.y - a1.y) / l, (a2.x - a1.x) / l),
-                    Vec2::new((a1.x + a2.x) * 0.5, (a1.y + a2.y) * 0.5),
-                    l * 0.5,
-                )
+                let n = Vec2::new(-(a2.y - a1.y) / l, (a2.x - a1.x) / l);
+                let slen = seam.seg_a.dist(seam.seg_b);
+                if slen > 1e-6 {
+                    (
+                        n,
+                        Vec2::new(
+                            (seam.seg_a.x + seam.seg_b.x) * 0.5,
+                            (seam.seg_a.y + seam.seg_b.y) * 0.5,
+                        ),
+                        slen * 0.5,
+                    )
+                } else {
+                    (
+                        n,
+                        Vec2::new((a1.x + a2.x) * 0.5, (a1.y + a2.y) * 0.5),
+                        l * 0.5,
+                    )
+                }
             } else {
                 (Vec2::new(1.0, 0.0), world, 0.5)
             };
@@ -3597,54 +4478,27 @@ impl EditorState {
                 seam_half_span: half_span,
                 pre_snapshot: self.project.clone(),
                 moved: false,
+                click_move: false,
             });
             return None;
         }
 
-        // 3) Hit test annotations (when visible & not currently editing polygon vertices).
+        // 3) Hit test FOREGROUND annotations (drawn above rooms; edge-only for Media!).
         if self.editing_poly_fp_id.is_none()
-            && let Some(annot_id) = self.hit_test_annotation_scaled(
+            && let Some(annot_id) = self.hit_test_annotation_band(
                 world,
                 settings.show_annotations,
                 settings.text_size_scale(),
+                false,
             )
         {
-            if ctrl_held {
-                self.toggle_select_annotation(&annot_id, true);
-                return None;
-            }
-            if !self.is_annotation_selected(&annot_id) {
-                self.select_annotation(&annot_id);
-            }
-            let origs: Vec<(String, Annotation)> = self
-                .active_floor()
-                .map(|fl| {
-                    self.selected_annotations
-                        .iter()
-                        .filter_map(|id| {
-                            fl.annotations
-                                .iter()
-                                .find(|a| &a.id == id)
-                                .map(|a| (a.id.clone(), a.clone()))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !origs.is_empty() {
-                self.gesture = Some(DragGesture::AnnotMove {
-                    p0: world,
-                    origs,
-                    pre_snapshot: self.project.clone(),
-                    moved: false,
-                });
-            }
+            self.start_select_annotation_down(annot_id, world, ctrl_held);
             return None;
         }
 
         // 4) Hit test rooms front-to-back.
         if let Some(hit_pr_id) = self.hit_test_presence(world) {
             self.preview_fill_hex = None;
-            self.selected_annotations.clear();
             // If clicking a different room while in polygon vertex-edit mode, exit vertex-edit mode.
             if let Some(ref edit_fp) = self.editing_poly_fp_id {
                 let hit_fp = self
@@ -3660,10 +4514,27 @@ impl EditorState {
                 }
             }
             if ctrl_held {
-                self.select_presence(&hit_pr_id, true);
+                // Defer Ctrl+Click multi-select toggle until pointer_up (if !moved),
+                // so Ctrl+Drag (> 2.5px) smoothly clones and drags fresh duplicates!
+                let anchor_fp_id = self
+                    .active_floor()
+                    .and_then(|f| f.rooms.iter().find(|r| r.id == hit_pr_id))
+                    .map(|r| r.fp_id.clone())
+                    .unwrap_or_default();
+                self.gesture = Some(DragGesture::Move {
+                    p0: world,
+                    anchor_fp_id,
+                    orig_geoms: Vec::new(),
+                    orig_annots: Vec::new(),
+                    pre_snapshot: self.project.clone(),
+                    moved: false,
+                    ctrl_duplicate_from: Some(CtrlDupTarget::Room(hit_pr_id)),
+                    duplicated_yet: false,
+                });
                 return None;
             }
             if !self.is_presence_selected(&hit_pr_id) {
+                self.selected_annotations.clear();
                 self.selection = vec![hit_pr_id.clone()];
             }
             let selected_fps = self.selected_footprint_ids();
@@ -3683,14 +4554,31 @@ impl EditorState {
                             .map(|fp| (fp.id.clone(), fp.geometry.clone()))
                     })
                     .collect();
+                let orig_annots = self.selected_annotations_snapshot();
                 self.gesture = Some(DragGesture::Move {
                     p0: world,
                     anchor_fp_id,
                     orig_geoms,
+                    orig_annots,
                     pre_snapshot: self.project.clone(),
                     moved: false,
+                    ctrl_duplicate_from: None,
+                    duplicated_yet: false,
                 });
             }
+            return None;
+        }
+
+        // 4b) Hit test BACKGROUND Media edges (drawn behind rooms; edge-only selection!).
+        if self.editing_poly_fp_id.is_none()
+            && let Some(annot_id) = self.hit_test_annotation_band(
+                world,
+                settings.show_annotations,
+                settings.text_size_scale(),
+                true,
+            )
+        {
+            self.start_select_annotation_down(annot_id, world, ctrl_held);
             return None;
         }
 
@@ -3708,6 +4596,114 @@ impl EditorState {
             dragged: false,
         });
         None
+    }
+
+    fn selected_annotations_snapshot(&self) -> Vec<(String, Annotation)> {
+        self.active_floor()
+            .map(|fl| {
+                self.selected_annotations
+                    .iter()
+                    .filter_map(|id| {
+                        fl.annotations
+                            .iter()
+                            .find(|a| &a.id == id)
+                            .map(|a| (a.id.clone(), a.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn start_select_annotation_down(&mut self, annot_id: String, world: Vec2, ctrl_held: bool) {
+        if ctrl_held {
+            if !self.selection.is_empty() {
+                let anchor_fp_id = self
+                    .selected_footprint_ids()
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                self.gesture = Some(DragGesture::Move {
+                    p0: world,
+                    anchor_fp_id,
+                    orig_geoms: Vec::new(),
+                    orig_annots: Vec::new(),
+                    pre_snapshot: self.project.clone(),
+                    moved: false,
+                    ctrl_duplicate_from: Some(CtrlDupTarget::Annot(annot_id)),
+                    duplicated_yet: false,
+                });
+            } else {
+                let ids_to_move: Vec<String> = if self.is_annotation_selected(&annot_id) {
+                    self.selected_annotations.clone()
+                } else {
+                    vec![annot_id.clone()]
+                };
+                let origs: Vec<(String, Annotation)> = self
+                    .active_floor()
+                    .map(|fl| {
+                        ids_to_move
+                            .iter()
+                            .filter_map(|id| {
+                                fl.annotations
+                                    .iter()
+                                    .find(|a| &a.id == id)
+                                    .map(|a| (a.id.clone(), a.clone()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.gesture = Some(DragGesture::AnnotMove {
+                    p0: world,
+                    origs,
+                    pre_snapshot: self.project.clone(),
+                    moved: false,
+                    ctrl_duplicate_from: Some(annot_id),
+                    duplicated_yet: false,
+                });
+            }
+            return;
+        }
+
+        if self.is_annotation_selected(&annot_id) && !self.selection.is_empty() {
+            let selected_fps = self.selected_footprint_ids();
+            let anchor_fp_id = selected_fps.first().cloned().unwrap_or_default();
+            let cluster_fps = self.glued_room_cluster(&selected_fps);
+            let orig_geoms: Vec<(String, ShapeGeometry)> = cluster_fps
+                .iter()
+                .filter_map(|id| {
+                    self.project
+                        .footprint(id)
+                        .map(|fp| (fp.id.clone(), fp.geometry.clone()))
+                })
+                .collect();
+            let orig_annots = self.selected_annotations_snapshot();
+            self.gesture = Some(DragGesture::Move {
+                p0: world,
+                anchor_fp_id,
+                orig_geoms,
+                orig_annots,
+                pre_snapshot: self.project.clone(),
+                moved: false,
+                ctrl_duplicate_from: None,
+                duplicated_yet: false,
+            });
+            return;
+        }
+
+        if !self.is_annotation_selected(&annot_id) {
+            self.select_annotation(&annot_id);
+        }
+        let origs = self.selected_annotations_snapshot();
+        if !origs.is_empty() {
+            self.gesture = Some(DragGesture::AnnotMove {
+                p0: world,
+                origs,
+                pre_snapshot: self.project.clone(),
+                moved: false,
+                ctrl_duplicate_from: None,
+                duplicated_yet: false,
+            });
+        }
     }
 
     pub fn pointer_move(&mut self, screen_x: f64, screen_y: f64, settings: &AppSettings) {
@@ -3729,18 +4725,63 @@ impl EditorState {
                 return;
             }
 
-            // Free-draw live rubber-band & snapping preview
+            // Active imported Media outline placement: outline with corner-to-corner X tracks cursor!
+            if self.media_place_preview.is_some() {
+                self.update_media_placement(world);
+                self.active_snaps.clear();
+                self.hovered_handle = None;
+                self.hovered_presence_id = None;
+                self.hovered_annotation_id = None;
+                self.hovered_annot_handle = None;
+                self.hovered_glue_seam = None;
+                self.hovered_poly_edge = None;
+                return;
+            }
+
+            // Active 2-point Media scale calibration live preview
+            if let Some(ref mut scale) = self.media_scale_draft {
+                if scale.p2.is_none() {
+                    scale.preview_pt = world;
+                }
+                self.active_snaps.clear();
+                self.hovered_handle = None;
+                self.hovered_presence_id = None;
+                self.hovered_annotation_id = None;
+                self.hovered_annot_handle = None;
+                self.hovered_glue_seam = None;
+                self.hovered_poly_edge = None;
+                return;
+            }
+
+            // Free-draw live rubber-band & snapping preview (including Mid Between 2 Points!)
             if self.tool == Tool::FreeDraw {
                 let snapped = self.free_draw_snap_point(world, settings);
+                let mut effective_target = snapped;
+                let mut is_m2p_mid = false;
+                if let Some(FreeDrawSnapOverride::MidBetweenTwoPoints {
+                    first_pt,
+                    preview_pt,
+                }) = &mut self.free_draw_snap_override
+                {
+                    *preview_pt = snapped;
+                    if let Some(p1) = *first_pt {
+                        effective_target =
+                            Vec2::new((p1.x + snapped.x) * 0.5, (p1.y + snapped.y) * 0.5);
+                        is_m2p_mid = true;
+                    }
+                }
                 if let Some(draft) = &mut self.free_draw_draft {
                     let mut closing_hover = false;
-                    let mut target = snapped;
+                    let mut target = effective_target;
                     if draft.pts.len() >= 3 {
                         let first = draft.pts[0];
-                        let (fx, fy) = vp.w2s(first);
-                        let close_px =
-                            (f64::from(fx) - screen_x).hypot(f64::from(fy) - screen_y);
-                        if close_px <= 12.0 || snapped.dist(first) <= 1e-4 {
+                        let close_px = if is_m2p_mid {
+                            f64::INFINITY
+                        } else {
+                            let (fx, fy) = vp.w2s(first);
+                            (f64::from(fx) - screen_x).hypot(f64::from(fy) - screen_y)
+                        };
+                        if close_px <= 12.0 || effective_target.dist(first) <= 1e-4 {
                             closing_hover = true;
                             target = first;
                         }
@@ -3883,15 +4924,144 @@ impl EditorState {
                 p0,
                 anchor_fp_id,
                 orig_geoms,
+                orig_annots,
                 moved,
+                ctrl_duplicate_from,
+                duplicated_yet,
                 ..
             } => {
                 let raw_dx = world.x - p0.x;
                 let raw_dy = world.y - p0.y;
-                if (raw_dx.hypot(raw_dy)) * vp.zoom > 2.0 {
+                if (raw_dx.hypot(raw_dy)) * vp.zoom > 2.5 {
                     *moved = true;
                 }
                 if *moved {
+                    // Ctrl+Drag duplication: lazily clone the dragged room(s) and/or co-selected
+                    // annotation(s) + internal glues on first drag > 2.5 px, leaving originals untouched!
+                    if let Some(target) = ctrl_duplicate_from.clone()
+                        && !*duplicated_yet
+                    {
+                        *duplicated_yet = true;
+                        let fl_id = self.active_floor_id.clone();
+                        let (src_prs, src_an_ids): (Vec<String>, Vec<String>) = match &target {
+                            CtrlDupTarget::Room(pr_id) if self.is_presence_selected(pr_id) => {
+                                (self.selection.clone(), self.selected_annotations.clone())
+                            }
+                            CtrlDupTarget::Annot(an_id) if self.is_annotation_selected(an_id) => {
+                                (self.selection.clone(), self.selected_annotations.clone())
+                            }
+                            CtrlDupTarget::Room(pr_id) => (vec![pr_id.clone()], Vec::new()),
+                            CtrlDupTarget::Annot(an_id) => (Vec::new(), vec![an_id.clone()]),
+                        };
+
+                        let mut src_items: Vec<(String, Footprint, PresenceRole)> = Vec::new();
+                        let mut fp_idx_map: HashMap<String, usize> = HashMap::new();
+                        if let Some(floor) = self.project.floor(&fl_id).cloned() {
+                            for pr_id in &src_prs {
+                                if let Some(pr) = floor.rooms.iter().find(|r| &r.id == pr_id)
+                                    && let Some(fp) = self.project.footprint(&pr.fp_id)
+                                    && !fp_idx_map.contains_key(&fp.id)
+                                {
+                                    let idx = src_items.len();
+                                    fp_idx_map.insert(fp.id.clone(), idx);
+                                    src_items.push((fp.id.clone(), fp.clone(), pr.role));
+                                }
+                            }
+                        }
+                        let mut internal_glues = Vec::new();
+                        for g in &self.project.glues {
+                            if let (Some(&ia), Some(&ib)) =
+                                (fp_idx_map.get(&g.a.fp_id), fp_idx_map.get(&g.b.fp_id))
+                            {
+                                internal_glues.push((ia, g.a.edge_index, ib, g.b.edge_index));
+                            }
+                        }
+                        let mut new_fp_ids = Vec::with_capacity(src_items.len());
+                        let mut new_pr_ids = Vec::with_capacity(src_items.len());
+                        let mut new_orig_geoms = Vec::with_capacity(src_items.len());
+                        let mut old_to_new_fp: HashMap<String, String> = HashMap::new();
+                        let mut new_anchor = String::new();
+                        for (old_id, orig_fp, role) in src_items {
+                            let mut clone_fp = orig_fp;
+                            clone_fp.id = new_id("fp");
+                            let cid = clone_fp.id.clone();
+                            let geom = clone_fp.geometry.clone();
+                            let pr = Presence::new(&cid, role);
+                            let pid = pr.id.clone();
+                            if old_id == *anchor_fp_id {
+                                new_anchor = cid.clone();
+                            }
+                            old_to_new_fp.insert(old_id, cid.clone());
+                            self.project.footprints.push(clone_fp);
+                            if let Some(floor) = self.project.floor_mut(&fl_id) {
+                                floor.rooms.push(pr);
+                            }
+                            new_fp_ids.push(cid.clone());
+                            new_pr_ids.push(pid);
+                            new_orig_geoms.push((cid, geom));
+                        }
+                        for (ia, ea, ib, eb) in internal_glues {
+                            if let (Some(fa), Some(fb)) = (new_fp_ids.get(ia), new_fp_ids.get(ib)) {
+                                self.project.glues.push(WallGlue::new(
+                                    WallRef {
+                                        fp_id: fa.clone(),
+                                        edge_index: ea,
+                                    },
+                                    WallRef {
+                                        fp_id: fb.clone(),
+                                        edge_index: eb,
+                                    },
+                                ));
+                            }
+                        }
+                        if new_anchor.is_empty()
+                            && let Some(first_id) = new_fp_ids.first()
+                        {
+                            new_anchor = first_id.clone();
+                        }
+
+                        let mut new_an_ids = Vec::with_capacity(src_an_ids.len());
+                        let mut new_orig_annots = Vec::with_capacity(src_an_ids.len());
+                        if let Some(floor_snap) = self.project.floor(&fl_id).cloned() {
+                            for an_id in &src_an_ids {
+                                if let Some(orig_an) =
+                                    floor_snap.annotations.iter().find(|a| &a.id == an_id)
+                                {
+                                    let mut cloned = orig_an.clone();
+                                    if let AnnotationKind::Text {
+                                        has_leader: true,
+                                        leader_tip,
+                                        leader_attach,
+                                        ..
+                                    } = &mut cloned.kind
+                                        && let Some(att) = leader_attach.as_mut()
+                                    {
+                                        if let Some(mapped_fp) = old_to_new_fp.get(&att.fp_id) {
+                                            att.fp_id = mapped_fp.clone();
+                                        } else {
+                                            *leader_tip =
+                                                orig_an.resolved_leader_tip(&self.project, &fl_id);
+                                            *leader_attach = None;
+                                        }
+                                    }
+                                    cloned.id = new_id("an");
+                                    let cid = cloned.id.clone();
+                                    if let Some(floor) = self.project.floor_mut(&fl_id) {
+                                        floor.annotations.push(cloned.clone());
+                                    }
+                                    new_an_ids.push(cid.clone());
+                                    new_orig_annots.push((cid, cloned));
+                                }
+                            }
+                        }
+
+                        *anchor_fp_id = new_anchor;
+                        *orig_geoms = new_orig_geoms;
+                        *orig_annots = new_orig_annots;
+                        self.selection = new_pr_ids;
+                        self.selected_annotations = new_an_ids;
+                    }
+
                     let exclude: Vec<String> = orig_geoms.iter().map(|(id, _)| id.clone()).collect();
                     let anchor_geom = orig_geoms
                         .iter()
@@ -3911,6 +5081,17 @@ impl EditorState {
                             fp.geometry = g0.translate(dx, dy);
                         }
                     }
+                    if !orig_annots.is_empty()
+                        && let Some(fl) = self.project.floor_mut(&self.active_floor_id)
+                    {
+                        for (id, orig_an) in orig_annots.iter() {
+                            let mut updated = orig_an.clone();
+                            updated.translate(dx, dy);
+                            if let Some(slot) = fl.annotations.iter_mut().find(|a| &a.id == id) {
+                                *slot = updated;
+                            }
+                        }
+                    }
                 }
             }
             DragGesture::Resize {
@@ -3920,8 +5101,35 @@ impl EditorState {
                 g0,
                 pre_snapshot,
                 moved,
+                click_move,
             } => {
-                if world.dist(*p0) * vp.zoom > 1.5 {
+                // Handle active Mid Between 2 Points one-shot snap override on any shape resize!
+                let mut m2p_target: Option<Vec2> = None;
+                if let Some(FreeDrawSnapOverride::MidBetweenTwoPoints { first_pt, .. }) =
+                    self.free_draw_snap_override.clone()
+                {
+                    let picked = self.snap_m2p_pick_point(world, settings);
+                    if let Some(FreeDrawSnapOverride::MidBetweenTwoPoints { preview_pt, .. }) =
+                        &mut self.free_draw_snap_override
+                    {
+                        *preview_pt = picked;
+                    }
+                    if let Some(p1) = first_pt {
+                        m2p_target = Some(Vec2::new((p1.x + picked.x) * 0.5, (p1.y + picked.y) * 0.5));
+                    } else {
+                        self.gesture = Some(gesture);
+                        return;
+                    }
+                }
+
+                let mut target_world = m2p_target.unwrap_or(world);
+                let (mut eff_snap_on, eff_settings, only_kind) = if m2p_target.is_some() {
+                    (false, settings.clone(), None)
+                } else {
+                    self.effective_snap_for_override(settings)
+                };
+
+                if *click_move || m2p_target.is_some() || world.dist(*p0) * vp.zoom > 1.5 {
                     *moved = true;
                 }
                 if *moved {
@@ -3955,6 +5163,40 @@ impl EditorState {
                                 }
                             }
                             coupled_components.push((e_idx, comp));
+                        }
+                    }
+
+                    // For explicit one-shot point overrides (`Only(Vertex | Midpoint | Center | Intersection)`,
+                    // or any non-grid override on Circle radius), pre-snap the cursor directly so hovering
+                    // an off-axis target aligns a Rect/L side, Circle radius, or vertex straight onto it!
+                    let mut direct_override_hits: Option<Vec<SnapHit>> = None;
+                    if let Some(ok) = only_kind {
+                        let pre_snap_cursor = matches!(
+                            ok,
+                            SnapOptionKind::Vertex
+                                | SnapOptionKind::Midpoint
+                                | SnapOptionKind::Center
+                                | SnapOptionKind::Intersection
+                        ) || (matches!(g0, ShapeGeometry::Circle { .. })
+                            && ok != SnapOptionKind::Grid);
+                        if pre_snap_cursor {
+                            use crate::geometry::SnapProvider;
+                            let pre_excl = if matches!(handle, HandleId::Vertex(_))
+                                && !coupled_components.is_empty()
+                            {
+                                vec![fp_id.clone()]
+                            } else {
+                                exclude.clone()
+                            };
+                            let mut pre_ctx =
+                                self.build_snap_ctx(&pre_excl, true, &eff_settings);
+                            let q = pre_ctx.snap_point(world);
+                            let pre_hits = pre_ctx.take_hits();
+                            if !pre_hits.is_empty() {
+                                target_world = q;
+                                eff_snap_on = false;
+                                direct_override_hits = Some(pre_hits);
+                            }
                         }
                     }
 
@@ -3995,7 +5237,8 @@ impl EditorState {
                                     let raw_t = if shift_pins_to_origin {
                                         0.0
                                     } else {
-                                        (world.x - v0.x) * d.x + (world.y - v0.y) * d.y
+                                        (target_world.x - v0.x) * d.x
+                                            + (target_world.y - v0.y) * d.y
                                     };
                                     {
                                         let projected = Vec2::new(v0.x + d.x * raw_t, v0.y + d.y * raw_t);
@@ -4003,34 +5246,57 @@ impl EditorState {
                                         // to the glued partner's corners, midpoints, and perpendicular walls!
                                         let mut slide_pt = if shift_pins_to_origin {
                                             v0
-                                        } else if snap_on {
+                                        } else if eff_snap_on {
                                             use crate::geometry::SnapProvider;
                                             let mut snap_ctx = self.build_snap_ctx(
                                                 std::slice::from_ref(fp_id),
                                                 true,
-                                                settings,
+                                                &eff_settings,
                                             );
-                                            if let ShapeGeometry::Poly { pts } = &*g0 {
-                                                let n = pts.len();
-                                                let other_pts: Vec<Vec2> = pts
-                                                    .iter()
-                                                    .enumerate()
-                                                    .filter_map(|(idx, &pt)| (idx != vi).then_some(pt))
-                                                    .collect();
-                                                snap_ctx.add_extra_points(&other_pts);
-                                                let non_adj_edges: Vec<(Vec2, Vec2)> = (0..n)
-                                                    .filter_map(|i| {
+                                            match &*g0 {
+                                                ShapeGeometry::Poly { pts } if vi < pts.len() && pts.len() >= 3 => {
+                                                    let n = pts.len();
+                                                    let prev_i = (vi + n - 1) % n;
+                                                    let next_i = (vi + 1) % n;
+                                                    snap_ctx.set_ref_anchors(&[pts[prev_i], pts[next_i]]);
+                                                    let other_pts: Vec<Vec2> = pts
+                                                        .iter()
+                                                        .enumerate()
+                                                        .filter_map(|(idx, &pt)| (idx != vi).then_some(pt))
+                                                        .collect();
+                                                    snap_ctx.add_extra_points(&other_pts);
+                                                    let mut adj_edges = Vec::new();
+                                                    let mut non_adj_edges = Vec::new();
+                                                    for i in 0..n {
                                                         let j = (i + 1) % n;
-                                                        (i != vi && j != vi)
-                                                            .then_some((pts[i], pts[j]))
-                                                    })
-                                                    .collect();
-                                                snap_ctx.add_extra_edges(&non_adj_edges);
+                                                        if i == vi || j == vi {
+                                                            continue;
+                                                        }
+                                                        if j == prev_i || i == next_i {
+                                                            adj_edges.push((pts[i], pts[j]));
+                                                        }
+                                                        non_adj_edges.push((pts[i], pts[j]));
+                                                    }
+                                                    snap_ctx.add_adjacent_ref_edges(&adj_edges);
+                                                    snap_ctx.add_extra_edges(&non_adj_edges);
+                                                }
+                                                ShapeGeometry::Tri { v } if vi < 3 => {
+                                                    let prev = v[(vi + 2) % 3];
+                                                    let next = v[(vi + 1) % 3];
+                                                    snap_ctx.set_ref_anchors(&[prev, next]);
+                                                    snap_ctx.add_extra_points(&[prev, next]);
+                                                    snap_ctx.add_adjacent_ref_edges(&[(prev, next)]);
+                                                    snap_ctx.add_extra_edges(&[(prev, next)]);
+                                                }
+                                                _ => {}
                                             }
                                             let q = snap_ctx.snap_on_line(projected, v0, d.x, d.y);
                                             self.active_snaps = snap_ctx.take_hits();
                                             q
                                         } else {
+                                            if let Some(hits) = direct_override_hits.take() {
+                                                self.active_snaps = hits;
+                                            }
                                             projected
                                         };
 
@@ -4157,8 +5423,25 @@ impl EditorState {
                             }
                         }
                     } else {
-                        let res = if snap_on {
-                            let mut snap_ctx = self.build_snap_ctx(&exclude, true, settings);
+                        // Edge Case 7: incorporate stationary glued wall directions into effective
+                        // vertex locks BEFORE solving so short glued seams on long polygon walls
+                        // stay strictly collinear during area-locked vertex drags!
+                        let effective_locks = if matches!(
+                            g0,
+                            ShapeGeometry::Poly { .. } | ShapeGeometry::Tri { .. }
+                        ) {
+                            self.effective_vertex_locks_with_stationary_glues(
+                                fp_id,
+                                g0,
+                                &vertex_locks,
+                                &moved_edges,
+                            )
+                        } else {
+                            vertex_locks.clone()
+                        };
+
+                        let mut res = if eff_snap_on {
+                            let mut snap_ctx = self.build_snap_ctx(&exclude, true, &eff_settings);
                             // When dragging a polygon or triangle vertex, register adjacent vertices
                             // as Perpendicular/Parallel anchors AND non-adjacent edges as snap targets!
                             if let HandleId::Vertex(vi) = *handle {
@@ -4199,36 +5482,321 @@ impl EditorState {
                                     }
                                     _ => {}
                                 }
+                            } else if let HandleId::PolyMid(edge_i) = *handle
+                                && let Some(pts) = g0.outline_polygon()
+                                && edge_i < pts.len()
+                                && pts.len() >= 3
+                            {
+                                let n = pts.len();
+                                let ej = (edge_i + 1) % n;
+                                let other_pts: Vec<Vec2> = pts
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(idx, &pt)| {
+                                        (idx != edge_i && idx != ej).then_some(pt)
+                                    })
+                                    .collect();
+                                snap_ctx.add_extra_points(&other_pts);
+                                let mut non_adj_edges = Vec::new();
+                                for i in 0..n {
+                                    let j = (i + 1) % n;
+                                    if i == edge_i || j == edge_i || i == ej || j == ej {
+                                        continue;
+                                    }
+                                    non_adj_edges.push((pts[i], pts[j]));
+                                }
+                                snap_ctx.add_extra_edges(&non_adj_edges);
                             }
-                            let r = ShapeGeometry::drag_handle_with_constraints(
+                            let visible_ref_edges = snap_ctx.visible_reference_edges();
+                            let tol_world = snap_ctx.tol_world();
+                            let mut r = ShapeGeometry::drag_handle_with_constraints(
                                 g0,
                                 *handle,
-                                world,
+                                target_world,
                                 *p0,
                                 locked,
                                 target_area,
                                 &mut snap_ctx,
-                                &vertex_locks,
+                                &effective_locks,
                                 frozen_edges,
                                 self.shift_held,
                             );
-                            self.active_snaps = snap_ctx.take_hits();
+                            let mut hits = snap_ctx.take_hits();
+
+                            // Post-compensation Perpendicular (⊥) & Parallel (//) refinement for
+                            // area-locked Poly & Tri vertex drags where an adjacent vertex ALSO moves
+                            // during area compensation (e.g. Shift axis-lock sliding parallel to a
+                            // neighbor wall while the adjacent vertex slides along that same wall!).
+                            // NEVER run when `Shift` is held on a `Fixed` (Free-locked) vertex!
+                            let shift_pins_fixed_vertex = self.shift_held
+                                && match handle {
+                                    HandleId::Vertex(vi) => {
+                                        effective_locks
+                                            .get(*vi)
+                                            .copied()
+                                            .unwrap_or(VertexLock::Unlocked)
+                                            == VertexLock::Fixed
+                                    }
+                                    HandleId::PolyMid(ei) => {
+                                        let n = g0.outline_polygon().map_or(0, |p| p.len());
+                                        n >= 3
+                                            && effective_locks
+                                                .get(*ei)
+                                                .copied()
+                                                .unwrap_or(VertexLock::Unlocked)
+                                                == VertexLock::Fixed
+                                            && effective_locks
+                                                .get((*ei + 1) % n)
+                                                .copied()
+                                                .unwrap_or(VertexLock::Unlocked)
+                                                == VertexLock::Fixed
+                                    }
+                                    _ => false,
+                                };
+                            if shift_pins_fixed_vertex {
+                                hits.clear();
+                            }
+                            if locked
+                                && !shift_pins_fixed_vertex
+                                && m2p_target.is_none()
+                                && direct_override_hits.is_none()
+                                && (eff_settings.snap_options.perpendicular
+                                    || eff_settings.snap_options.parallel)
+                                && let HandleId::Vertex(vi) = *handle
+                                && !visible_ref_edges.is_empty()
+                                && let Some((orig_pts, min_area, is_tri)) = match &*g0 {
+                                    ShapeGeometry::Poly { pts } if vi < pts.len() => {
+                                        Some((pts.clone(), MIN_POLY_AREA, false))
+                                    }
+                                    ShapeGeometry::Tri { v } if vi < 3 => {
+                                        Some((v.to_vec(), 0.05, true))
+                                    }
+                                    _ => None,
+                                }
+                            {
+                                let n = orig_pts.len();
+                                let prev_i = (vi + n - 1) % n;
+                                let next_i = (vi + 1) % n;
+                                let movable_nbs: Vec<usize> = [prev_i, next_i]
+                                    .into_iter()
+                                    .filter(|&nb| {
+                                        effective_locks
+                                            .get(nb)
+                                            .copied()
+                                            .unwrap_or(VertexLock::Unlocked)
+                                            != VertexLock::Fixed
+                                    })
+                                    .collect();
+                                let direct_pt_snap = hits.iter().any(|h| {
+                                    matches!(
+                                        h.kind,
+                                        SnapKind::Vertex
+                                            | SnapKind::Midpoint
+                                            | SnapKind::Center
+                                            | SnapKind::Intersection
+                                    )
+                                });
+                                if !movable_nbs.is_empty() && !direct_pt_snap {
+                                    let my_lock = effective_locks
+                                        .get(vi)
+                                        .copied()
+                                        .unwrap_or(VertexLock::Unlocked);
+                                    let axis_constraint = if self.shift_held {
+                                        my_lock.axis_unit()
+                                    } else {
+                                        None
+                                    };
+                                    let orig_pt = orig_pts[vi];
+                                    let base_pt = if let Some(u) = axis_constraint {
+                                        let t0 = (target_world.x - orig_pt.x) * u.x
+                                            + (target_world.y - orig_pt.y) * u.y;
+                                        Vec2::new(orig_pt.x + u.x * t0, orig_pt.y + u.y * t0)
+                                    } else {
+                                        target_world
+                                    };
+                                    let solve_for_v = |cand_v: Vec2| -> Option<Vec<Vec2>> {
+                                        let mut prop = orig_pts.clone();
+                                        prop[vi] = cand_v;
+                                        let mut fm = vec![false; n];
+                                        fm[vi] = true;
+                                        let sol = solve_polygon_area_lock(
+                                            &orig_pts,
+                                            &prop,
+                                            &fm,
+                                            &effective_locks,
+                                            target_area,
+                                            min_area,
+                                        );
+                                        (sol.exact && sol.pts.len() == n).then_some(sol.pts)
+                                    };
+                                    // Best post-compensation snap: (dist_from_base, nb_on_edge_bonus, solved_pts, SnapHit)
+                                    let mut best_post: Option<(f64, bool, Vec<Vec2>, SnapHit)> = None;
+                                    for &nb_i in &movable_nbs {
+                                        for &(ea, eb) in &visible_ref_edges {
+                                            let elen = ea.dist(eb);
+                                            if elen <= 1e-6 {
+                                                continue;
+                                            }
+                                            let e_dir =
+                                                Vec2::new((eb.x - ea.x) / elen, (eb.y - ea.y) / elen);
+                                            let e_norm = Vec2::new(-e_dir.y, e_dir.x);
+
+                                            let mut modes: Vec<(SnapKind, Vec2)> = Vec::with_capacity(2);
+                                            if eff_settings.snap_options.perpendicular {
+                                                // Want `(v - nb) · e_dir == 0` (segment ⊥ edge)
+                                                modes.push((SnapKind::Perpendicular, e_dir));
+                                            }
+                                            if eff_settings.snap_options.parallel {
+                                                // Want `(v - nb) · e_norm == 0` (segment // edge)
+                                                modes.push((SnapKind::Parallel, e_norm));
+                                            }
+
+                                            for (kind, check_axis) in modes {
+                                                let move_dir = axis_constraint.unwrap_or(check_axis);
+                                                let eval_f = |s: f64| -> Option<(f64, Vec<Vec2>)> {
+                                                    let v_s = Vec2::new(
+                                                        base_pt.x + move_dir.x * s,
+                                                        base_pt.y + move_dir.y * s,
+                                                    );
+                                                    let pts_s = solve_for_v(v_s)?;
+                                                    let nb_s = pts_s[nb_i];
+                                                    let err = (v_s.x - nb_s.x) * check_axis.x
+                                                        + (v_s.y - nb_s.y) * check_axis.y;
+                                                    Some((err, pts_s))
+                                                };
+                                                let Some((mut f0, pts0_s)) = eval_f(0.0) else {
+                                                    continue;
+                                                };
+                                                if kind == SnapKind::Parallel {
+                                                    // Skip edges collinear with `nb`
+                                                    let nb0 = pts0_s[nb_i];
+                                                    let line_d = ((nb0.x - ea.x) * e_norm.x
+                                                        + (nb0.y - ea.y) * e_norm.y)
+                                                        .abs();
+                                                    if line_d <= 1e-3 {
+                                                        continue;
+                                                    }
+                                                }
+                                                // Quick proximity reject before secant iterations
+                                                if f0.abs() > tol_world * 3.0 {
+                                                    continue;
+                                                }
+                                                let mut s0 = 0.0;
+                                                let mut s1 = if f0.abs() <= 1e-7 {
+                                                    0.0
+                                                } else {
+                                                    let dot_mc = move_dir.x * check_axis.x
+                                                        + move_dir.y * check_axis.y;
+                                                    if dot_mc.abs() < 1e-3 {
+                                                        continue;
+                                                    }
+                                                    (-f0 / dot_mc).clamp(-tol_world * 1.5, tol_world * 1.5)
+                                                };
+                                                let mut solved_final: Option<(f64, Vec<Vec2>)> = None;
+                                                if f0.abs() <= 1e-6 {
+                                                    solved_final = Some((0.0, pts0_s));
+                                                } else {
+                                                    for _ in 0..5 {
+                                                        let Some((f1, pts1_s)) = eval_f(s1) else {
+                                                            break;
+                                                        };
+                                                        if f1.abs() <= 1e-5 {
+                                                            solved_final = Some((s1, pts1_s));
+                                                            break;
+                                                        }
+                                                        let df = f1 - f0;
+                                                        if df.abs() <= 1e-12 {
+                                                            break;
+                                                        }
+                                                        let next_s = s1 - f1 * (s1 - s0) / df;
+                                                        if !next_s.is_finite()
+                                                            || next_s.abs() > tol_world * 2.5
+                                                        {
+                                                            break;
+                                                        }
+                                                        s0 = s1;
+                                                        f0 = f1;
+                                                        s1 = next_s;
+                                                    }
+                                                }
+                                                if let Some((s_star, pts_star)) = solved_final {
+                                                    let dist = s_star.abs();
+                                                    let v_star = pts_star[vi];
+                                                    let nb_star = pts_star[nb_i];
+                                                    // Prefer reference edges that `nb_star` literally touches
+                                                    // (e.g. a neighbor wall the adjacent vertex slides along!).
+                                                    let nb_on_edge = closest_point_on_segment(nb_star, ea, eb)
+                                                        .0
+                                                        .dist(nb_star)
+                                                        <= 0.025;
+                                                    let better = match &best_post {
+                                                        None => true,
+                                                        Some((bd, b_on, _, _)) => {
+                                                            (nb_on_edge && !*b_on)
+                                                                || (nb_on_edge == *b_on && dist < *bd)
+                                                        }
+                                                    };
+                                                    if dist <= tol_world
+                                                        && v_star.dist(nb_star) > 0.10
+                                                        && better
+                                                    {
+                                                        best_post = Some((
+                                                            dist,
+                                                            nb_on_edge,
+                                                            pts_star,
+                                                            SnapHit {
+                                                                point: v_star,
+                                                                kind,
+                                                                guides: vec![SnapGuide {
+                                                                    from: nb_star,
+                                                                    to: v_star,
+                                                                    kind,
+                                                                }],
+                                                                highlight_edge: Some((ea, eb)),
+                                                            },
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some((_, _, pts_star, hit_star)) = best_post {
+                                        r.geometry = if is_tri {
+                                            ShapeGeometry::Tri {
+                                                v: [pts_star[0], pts_star[1], pts_star[2]],
+                                            }
+                                        } else {
+                                            ShapeGeometry::Poly { pts: pts_star }
+                                        };
+                                        r.rejected = false;
+                                        r.reject_reason = None;
+                                        r.drift = None;
+                                        hits = vec![hit_star];
+                                    }
+                                }
+                            }
+
+                            self.active_snaps = hits;
                             r
                         } else {
+                            if let Some(hits) = direct_override_hits.take() {
+                                self.active_snaps = hits;
+                            }
                             let mut no_snap = NoSnap;
                             ShapeGeometry::drag_handle_with_constraints(
                                 g0,
                                 *handle,
-                                world,
+                                target_world,
                                 *p0,
                                 locked,
                                 target_area,
                                 &mut no_snap,
-                                &vertex_locks,
+                                &effective_locks,
                                 frozen_edges,
                                 self.shift_held,
                             )
                         };
+                        let _ = &mut res;
 
                         if res.rejected {
                             if matches!(g0, ShapeGeometry::Poly { .. }) {
@@ -4314,26 +5882,26 @@ impl EditorState {
                                         fp_id,
                                         h_a,
                                         &cur_g,
-                                        world,
+                                        target_world,
                                         *p0,
                                         locked,
                                         target_area,
                                         &primary_label,
-                                        snap_on,
-                                        settings,
+                                        eff_snap_on,
+                                        &eff_settings,
                                     );
                                     let try_b = self.evaluate_handle_resize_step(
                                         &cur_snapshot,
                                         fp_id,
                                         h_b,
                                         &cur_g,
-                                        world,
+                                        target_world,
                                         *p0,
                                         locked,
                                         target_area,
                                         &primary_label,
-                                        snap_on,
-                                        settings,
+                                        eff_snap_on,
+                                        &eff_settings,
                                     );
                                     let chosen = match (try_a, try_b) {
                                         (Ok(a), Err(_)) => Some(a),
@@ -4401,18 +5969,63 @@ impl EditorState {
                 seam_half_span,
                 pre_snapshot,
                 moved,
+                click_move,
             } => {
-                if world.dist(*p0) * vp.zoom > 1.5 {
+                // Honour Mid Between 2 Points & single-step snap overrides on glued walls too!
+                let mut m2p_target: Option<Vec2> = None;
+                if let Some(FreeDrawSnapOverride::MidBetweenTwoPoints { first_pt, .. }) =
+                    self.free_draw_snap_override.clone()
+                {
+                    let picked = self.snap_m2p_pick_point(world, settings);
+                    if let Some(FreeDrawSnapOverride::MidBetweenTwoPoints { preview_pt, .. }) =
+                        &mut self.free_draw_snap_override
+                    {
+                        *preview_pt = picked;
+                    }
+                    if let Some(p1) = first_pt {
+                        m2p_target = Some(Vec2::new((p1.x + picked.x) * 0.5, (p1.y + picked.y) * 0.5));
+                    } else {
+                        self.gesture = Some(gesture);
+                        return;
+                    }
+                }
+                let mut target_world = m2p_target.unwrap_or(world);
+                let (mut eff_snap_on, eff_settings, only_kind) = if m2p_target.is_some() {
+                    (false, settings.clone(), None)
+                } else {
+                    self.effective_snap_for_override(settings)
+                };
+
+                if *click_move || m2p_target.is_some() || world.dist(*p0) * vp.zoom > 1.5 {
                     *moved = true;
                 }
                 if *moved {
                     let comp = self.glued_wall_plane_component(primary_wall);
                     let exclude: Vec<String> = comp.iter().map(|w| w.fp_id.clone()).collect();
-                    let raw_delta = (world.x - seam_origin.x) * plane_normal.x
-                        + (world.y - seam_origin.y) * plane_normal.y;
-                    let snapped_delta = if snap_on {
+                    if let Some(ok) = only_kind
+                        && matches!(
+                            ok,
+                            SnapOptionKind::Vertex
+                                | SnapOptionKind::Midpoint
+                                | SnapOptionKind::Center
+                                | SnapOptionKind::Intersection
+                        )
+                    {
                         use crate::geometry::SnapProvider;
-                        let mut snap_ctx = self.build_snap_ctx(&exclude, true, settings);
+                        let mut pre_ctx = self.build_snap_ctx(&exclude, true, &eff_settings);
+                        let q = pre_ctx.snap_point(world);
+                        let pre_hits = pre_ctx.take_hits();
+                        if !pre_hits.is_empty() {
+                            target_world = q;
+                            eff_snap_on = false;
+                            self.active_snaps = pre_hits;
+                        }
+                    }
+                    let raw_delta = (target_world.x - seam_origin.x) * plane_normal.x
+                        + (target_world.y - seam_origin.y) * plane_normal.y;
+                    let snapped_delta = if eff_snap_on {
+                        use crate::geometry::SnapProvider;
+                        let mut snap_ctx = self.build_snap_ctx(&exclude, true, &eff_settings);
                         let d = snap_ctx.snap_along_axis(
                             *seam_origin,
                             *plane_normal,
@@ -4538,14 +6151,33 @@ impl EditorState {
                 start,
                 current,
             } => {
-                let end = if snap_on {
-                    use crate::geometry::SnapProvider;
-                    let mut snap_ctx = self.build_snap_ctx(&[], true, settings);
-                    let pt = snap_ctx.snap_point(world);
-                    self.active_snaps = snap_ctx.take_hits();
-                    pt
+                let end = if let Some(FreeDrawSnapOverride::MidBetweenTwoPoints { first_pt, .. }) =
+                    self.free_draw_snap_override.clone()
+                {
+                    let picked = self.snap_m2p_pick_point(world, settings);
+                    if let Some(FreeDrawSnapOverride::MidBetweenTwoPoints { preview_pt, .. }) =
+                        &mut self.free_draw_snap_override
+                    {
+                        *preview_pt = picked;
+                    }
+                    if let Some(p1) = first_pt {
+                        Vec2::new((p1.x + picked.x) * 0.5, (p1.y + picked.y) * 0.5)
+                    } else {
+                        self.gesture = Some(gesture);
+                        return;
+                    }
                 } else {
-                    world
+                    let (eff_snap_on, eff_settings, _) =
+                        self.effective_snap_for_override(settings);
+                    if eff_snap_on {
+                        use crate::geometry::SnapProvider;
+                        let mut snap_ctx = self.build_snap_ctx(&[], true, &eff_settings);
+                        let pt = snap_ctx.snap_point(world);
+                        self.active_snaps = snap_ctx.take_hits();
+                        pt
+                    } else {
+                        world
+                    }
                 };
                 *current = ShapeGeometry::draft_from_drag(*kind, *start, end);
             }
@@ -4582,21 +6214,55 @@ impl EditorState {
                 p0,
                 origs,
                 moved,
+                ctrl_duplicate_from,
+                duplicated_yet,
                 ..
             } => {
                 let dx = world.x - p0.x;
                 let dy = world.y - p0.y;
-                if dx.hypot(dy) * vp.zoom > 2.0 {
+                if dx.hypot(dy) * vp.zoom > 2.5 {
                     *moved = true;
                 }
-                if *moved
-                    && let Some(fl) = self.project.floor_mut(&self.active_floor_id)
-                {
-                    for (id, orig) in origs.iter() {
-                        let mut updated = orig.clone();
-                        updated.translate(dx, dy);
-                        if let Some(slot) = fl.annotations.iter_mut().find(|a| &a.id == id) {
-                            *slot = updated;
+                if *moved {
+                    // Ctrl+Drag duplication for annotations: lazily clone on first drag > 2.5 px!
+                    if ctrl_duplicate_from.is_some() && !*duplicated_yet {
+                        *duplicated_yet = true;
+                        let fl_id = self.active_floor_id.clone();
+                        let mut new_origs = Vec::with_capacity(origs.len());
+                        let mut new_ids = Vec::with_capacity(origs.len());
+                        for (_, orig_an) in origs.iter() {
+                            let mut cloned = orig_an.clone();
+                            // Detach any geometry-bound text leader while keeping its live tip
+                            if let AnnotationKind::Text {
+                                has_leader: true,
+                                leader_tip,
+                                leader_attach,
+                                ..
+                            } = &mut cloned.kind
+                                && leader_attach.is_some()
+                            {
+                                *leader_tip = orig_an.resolved_leader_tip(&self.project, &fl_id);
+                                *leader_attach = None;
+                            }
+                            cloned.id = new_id("an");
+                            let cid = cloned.id.clone();
+                            if let Some(floor) = self.project.floor_mut(&fl_id) {
+                                floor.annotations.push(cloned.clone());
+                            }
+                            new_ids.push(cid.clone());
+                            new_origs.push((cid, cloned));
+                        }
+                        *origs = new_origs;
+                        self.selection.clear();
+                        self.selected_annotations = new_ids;
+                    }
+                    if let Some(fl) = self.project.floor_mut(&self.active_floor_id) {
+                        for (id, orig) in origs.iter() {
+                            let mut updated = orig.clone();
+                            updated.translate(dx, dy);
+                            if let Some(slot) = fl.annotations.iter_mut().find(|a| &a.id == id) {
+                                *slot = updated;
+                            }
                         }
                     }
                 }
@@ -4684,6 +6350,46 @@ impl EditorState {
                                 *pos = Vec2::new(orig_pos.x + dx, orig_pos.y + dy);
                             }
                         }
+                        (
+                            AnnotationKind::Media {
+                                x,
+                                y,
+                                w,
+                                h,
+                                px_w,
+                                px_h,
+                                ..
+                            },
+                            AnnotHandle::MediaCorner(ci),
+                        ) => {
+                            if let AnnotationKind::Media {
+                                x: ox,
+                                y: oy,
+                                w: ow,
+                                h: oh,
+                                ..
+                            } = orig.kind
+                            {
+                                let aspect = (f64::from(*px_w) / f64::from((*px_h).max(1)))
+                                    .clamp(0.05, 20.0);
+                                // Anchor opposite corner so proportional scaling stays rock-solid!
+                                let (ax, ay, sx, sy) = match ci {
+                                    0 => (ox + ow, oy + oh, -1.0, -1.0), // dragging TL, anchor BR
+                                    1 => (ox, oy + oh, 1.0, -1.0),       // dragging TR, anchor BL
+                                    2 => (ox, oy, 1.0, 1.0),             // dragging BR, anchor TL
+                                    _ => (ox + ow, oy, -1.0, 1.0),       // dragging BL, anchor TR
+                                };
+                                let raw_w = ((world.x - ax) * sx).max(0.25);
+                                let raw_h = ((world.y - ay) * sy).max(0.25);
+                                let scale = (raw_w / ow).max(raw_h / oh).max(0.25 / ow.min(oh));
+                                let nw = (ow * scale).max(0.25);
+                                let nh = (nw / aspect).max(0.25);
+                                *w = nw;
+                                *h = nh;
+                                *x = if sx < 0.0 { ax - nw } else { ax };
+                                *y = if sy < 0.0 { ay - nh } else { ay };
+                            }
+                        }
                         _ => {}
                     }
                     if let Some(fl) = self.project.floor_mut(&self.active_floor_id)
@@ -4710,27 +6416,102 @@ impl EditorState {
     }
 
     pub fn pointer_up(&mut self) -> Option<Toast> {
+        // Click-to-form rooms (`Rect`, `Circle`, `Tri`, `L`): Click 1 starts `Draw`,
+        // mouse release keeps the live preview active until Click 2 in `pointer_down`!
+        if matches!(self.gesture, Some(DragGesture::Draw { .. })) {
+            return None;
+        }
+        // Click-to-move ANY room side / corner / radius / vertex / glued-wall:
+        // clicking & releasing without dragging arms `click_move = true` so the handle
+        // follows the cursor until the next left-click (or Esc cancel), while holding &
+        // dragging commits immediately on release!
+        match &mut self.gesture {
+            Some(DragGesture::Resize {
+                moved, click_move, ..
+            })
+            | Some(DragGesture::GlueWallDrag {
+                moved, click_move, ..
+            }) => {
+                if *click_move {
+                    return None;
+                }
+                if !*moved {
+                    *click_move = true;
+                    return None;
+                }
+            }
+            _ => {}
+        }
+
         let gesture = self.gesture.take()?;
         self.active_snaps.clear();
         self.poly_drag_rejected = false;
         self.glue_drag_warning = None;
+        if matches!(
+            gesture,
+            DragGesture::Resize { .. } | DragGesture::GlueWallDrag { .. }
+        ) {
+            self.free_draw_snap_override = None;
+        }
 
         match gesture {
             DragGesture::Pan { .. } => None,
             DragGesture::Move {
-                orig_geoms,
                 pre_snapshot,
                 moved,
+                ctrl_duplicate_from,
+                duplicated_yet,
                 ..
             } => {
-                if moved && self.project != pre_snapshot {
-                    // Auto-infer smart vertex locks for any moved Free-Draw / Triangle rooms
-                    // based on how their vertices now snap onto neighboring rooms!
-                    for (fp_id, _) in &orig_geoms {
-                        self.auto_infer_vertex_locks(fp_id);
+                if !moved {
+                    match ctrl_duplicate_from {
+                        Some(CtrlDupTarget::Room(clicked_pr)) => {
+                            self.select_presence(&clicked_pr, true);
+                        }
+                        Some(CtrlDupTarget::Annot(clicked_an)) => {
+                            self.toggle_select_annotation(&clicked_an, true);
+                        }
+                        None => {}
+                    }
+                    return None;
+                }
+                if self.project != pre_snapshot {
+                    if !self.selection.is_empty() {
+                        self.refresh_active_floor_auto_vertex_locks();
                     }
                     let fl = self.active_floor_id.clone();
                     self.commit_snapshot(pre_snapshot, fl.clone(), fl);
+                    if duplicated_yet {
+                        let r_cnt = self.selection.len();
+                        let a_cnt = self.selected_annotations.len();
+                        if r_cnt > 0 && a_cnt > 0 {
+                            return Some(Toast::success(format!(
+                                "Duplicated {r_cnt} room(s) & {a_cnt} annotation(s)"
+                            )));
+                        }
+                        if a_cnt > 0 {
+                            return Some(Toast::success(if a_cnt > 1 {
+                                "Duplicated annotations"
+                            } else {
+                                "Duplicated annotation"
+                            }));
+                        }
+                        let any_opening = self.active_floor().is_some_and(|fl| {
+                            self.selection.iter().any(|pid| {
+                                fl.rooms
+                                    .iter()
+                                    .find(|r| &r.id == pid)
+                                    .is_some_and(|r| r.role == PresenceRole::OpenToBelow)
+                            })
+                        });
+                        return Some(Toast::success(if any_opening {
+                            "Duplicated standalone opening (not linked to an occupied floor)"
+                        } else if r_cnt > 1 {
+                            "Duplicated rooms"
+                        } else {
+                            "Duplicated room"
+                        }));
+                    }
                 }
                 None
             }
@@ -4748,13 +6529,15 @@ impl EditorState {
                 pre_snapshot,
                 moved,
                 ..
+            } => {
+                if moved && self.project != pre_snapshot {
+                    self.refresh_active_floor_auto_vertex_locks();
+                    let fl = self.active_floor_id.clone();
+                    self.commit_snapshot(pre_snapshot, fl.clone(), fl);
+                }
+                None
             }
-            | DragGesture::MoveRoomLabel {
-                pre_snapshot,
-                moved,
-                ..
-            }
-            | DragGesture::AnnotMove {
+            DragGesture::MoveRoomLabel {
                 pre_snapshot,
                 moved,
                 ..
@@ -4770,32 +6553,33 @@ impl EditorState {
                 }
                 None
             }
-            DragGesture::Draw { kind, current, .. } => {
-                if !current.is_valid_draft() {
-                    let min_msg = match kind {
-                        ShapeKind::L => "L-room must be at least 1.00 m × 1.00 m",
-                        ShapeKind::Circle => "Circle radius must be at least 0.50 m",
-                        _ => "Room must be at least 0.50 m on each side",
-                    };
-                    return Some(Toast::error(min_msg));
+            DragGesture::AnnotMove {
+                pre_snapshot,
+                moved,
+                ctrl_duplicate_from,
+                duplicated_yet,
+                ..
+            } => {
+                if !moved {
+                    if let Some(clicked_an) = ctrl_duplicate_from {
+                        self.toggle_select_annotation(&clicked_an, true);
+                    }
+                    return None;
                 }
-                let before = self.project.clone();
-                let fl_id = self.active_floor_id.clone();
-                let next_num = self.project.footprints.len() + 1;
-                let fp = Footprint::new(format!("Room {next_num}"), current);
-                let fp_id = fp.id.clone();
-                let pr = Presence::new(&fp_id, PresenceRole::Occupied);
-                let pr_id = pr.id.clone();
-                self.project.footprints.push(fp);
-                if let Some(floor) = self.project.floor_mut(&fl_id) {
-                    floor.rooms.push(pr);
+                if self.project != pre_snapshot {
+                    let fl = self.active_floor_id.clone();
+                    self.commit_snapshot(pre_snapshot, fl.clone(), fl);
+                    if duplicated_yet {
+                        return Some(Toast::success(if self.selected_annotations.len() > 1 {
+                            "Duplicated annotations"
+                        } else {
+                            "Duplicated annotation"
+                        }));
+                    }
                 }
-                self.auto_infer_vertex_locks(&fp_id);
-                self.tool = Tool::Select;
-                self.selection = vec![pr_id];
-                self.commit_snapshot(before, fl_id.clone(), fl_id);
-                Some(Toast::success(format!("{} created", kind.display_name())))
+                None
             }
+            DragGesture::Draw { .. } => None,
             DragGesture::Marquee {
                 start,
                 current,
@@ -4804,9 +6588,11 @@ impl EditorState {
             } => {
                 if dragged {
                     let rect = BBox::from_points(start, current);
-                    // AutoCAD directional selection:
+                    // Directional box selection:
                     // Left -> Right = Window (must be 100% contained inside the box)
                     // Right -> Left = Crossing (any overlapping / touching portion selects the room)
+                    // Annotations are excluded from box select; Ctrl+marquee preserves any
+                    // already-selected annotations.
                     let left_to_right = current.x >= start.x;
                     let mut newly_selected = if additive {
                         self.selection.clone()
@@ -4827,7 +6613,7 @@ impl EditorState {
                             }
                         }
                     }
-                    if !newly_selected.is_empty() || !additive {
+                    if !additive {
                         self.selected_annotations.clear();
                     }
                     self.selection = newly_selected;
@@ -4921,6 +6707,7 @@ impl EditorState {
         self.live_drift = None;
         self.poly_drag_rejected = false;
         self.glue_drag_warning = None;
+        self.free_draw_snap_override = None;
         match gesture {
             DragGesture::Move { pre_snapshot, .. }
             | DragGesture::Resize { pre_snapshot, .. }
@@ -4966,8 +6753,13 @@ impl EditorState {
         }
         self.cancel_gesture();
         self.cancel_rotate_tool();
+        self.cancel_media_placement();
+        self.cancel_media_scale();
         self.free_draw_draft = None;
+        self.free_draw_snap_override = None;
         self.annot_line_draft = None;
+        self.pending_glue_wall = None;
+        self.hovered_glue_seam = None;
         self.exit_poly_vertex_edit();
         self.pending_text_placement = None;
         self.active_floor_id = floor_id.to_string();
@@ -4984,8 +6776,13 @@ impl EditorState {
     pub fn add_floor(&mut self) -> Toast {
         self.cancel_gesture();
         self.cancel_rotate_tool();
+        self.cancel_media_placement();
+        self.cancel_media_scale();
         self.free_draw_draft = None;
+        self.free_draw_snap_override = None;
         self.annot_line_draft = None;
+        self.pending_glue_wall = None;
+        self.hovered_glue_seam = None;
         self.exit_poly_vertex_edit();
         self.pending_text_placement = None;
         let before = self.project.clone();
@@ -5000,6 +6797,45 @@ impl EditorState {
         self.live_drift = None;
         self.commit_snapshot(before, before_fl, new_id);
         Toast::success(format!("{name} added — double-click its tab to rename"))
+    }
+
+    /// Labels of footprints whose ONLY remaining occupied presence lives on `floor_id` while at
+    /// least one `OpenToBelow` opening remains on another floor (Edge Case 19 warning check).
+    pub fn deleting_floor_orphans_openings(&self, floor_id: &str) -> Vec<String> {
+        let Some(target) = self.project.floor(floor_id) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for pr in &target.rooms {
+            if pr.role != PresenceRole::Occupied || !seen.insert(pr.fp_id.clone()) {
+                continue;
+            }
+            let mut other_occ = 0usize;
+            let mut other_open = 0usize;
+            for fl in &self.project.floors {
+                if fl.id == floor_id {
+                    continue;
+                }
+                for r in &fl.rooms {
+                    if r.fp_id == pr.fp_id {
+                        match r.role {
+                            PresenceRole::Occupied => other_occ += 1,
+                            PresenceRole::OpenToBelow => other_open += 1,
+                        }
+                    }
+                }
+            }
+            if other_occ == 0 && other_open > 0 {
+                let lbl = self
+                    .project
+                    .footprint(&pr.fp_id)
+                    .map(|f| f.label.clone())
+                    .unwrap_or_else(|| "Room".into());
+                out.push(lbl);
+            }
+        }
+        out
     }
 
     pub fn rename_floor(&mut self, floor_id: &str, new_name: &str) -> Result<(), String> {
@@ -5031,7 +6867,13 @@ impl EditorState {
         let Some(idx) = self.project.floor_index(floor_id) else {
             return Err("Floor not found".into());
         };
+        let orphaned = self.deleting_floor_orphans_openings(floor_id);
         self.cancel_gesture();
+        self.cancel_rotate_tool();
+        self.cancel_media_placement();
+        self.cancel_media_scale();
+        self.pending_glue_wall = None;
+        self.hovered_glue_seam = None;
         let before = self.project.clone();
         let before_fl = self.active_floor_id.clone();
         let removed_name = self.project.floors[idx].name.clone();
@@ -5046,14 +6888,23 @@ impl EditorState {
             .collect();
         self.project.footprints.retain(|fp| referenced.contains(&fp.id));
         self.project.prune_invalid_glues();
+        self.refresh_all_floors_auto_vertex_locks();
 
         let next_idx = idx.saturating_sub(1).min(self.project.floors.len() - 1);
         let after_fl = self.project.floors[next_idx].id.clone();
         self.active_floor_id = after_fl.clone();
         self.selection.clear();
+        self.selected_annotations.clear();
         self.live_drift = None;
         self.commit_snapshot(before, before_fl, after_fl);
-        Ok(Toast::info(format!("Deleted {removed_name}")))
+        if !orphaned.is_empty() {
+            Ok(Toast::warning(format!(
+                "Deleted {removed_name} — opening(s) for {} no longer have an occupied room below",
+                orphaned.join(", ")
+            )))
+        } else {
+            Ok(Toast::info(format!("Deleted {removed_name}")))
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -5061,34 +6912,33 @@ impl EditorState {
     // -------------------------------------------------------------------------
 
     pub fn nudge_selection(&mut self, dx: f64, dy: f64) {
-        if !self.selected_annotations.is_empty() {
-            let before = self.project.clone();
-            let fl = self.active_floor_id.clone();
-            let ids = self.selected_annotations.clone();
-            if let Some(floor) = self.project.floor_mut(&fl) {
-                for an in &mut floor.annotations {
-                    if ids.iter().any(|id| id == &an.id) {
-                        an.translate(dx, dy);
-                    }
-                }
-            }
-            self.commit_snapshot(before, fl.clone(), fl);
-            return;
-        }
         let fp_ids = self.selected_footprint_ids();
-        if fp_ids.is_empty() {
+        let annot_ids = self.selected_annotations.clone();
+        if fp_ids.is_empty() && annot_ids.is_empty() {
             return;
         }
-        let cluster_ids = self.glued_room_cluster(&fp_ids);
         let before = self.project.clone();
         let fl = self.active_floor_id.clone();
-        for id in &cluster_ids {
-            if let Some(fp) = self.project.footprint_mut(id) {
-                fp.geometry = fp.geometry.translate(dx, dy);
+
+        if !fp_ids.is_empty() {
+            let cluster_ids = self.glued_room_cluster(&fp_ids);
+            for id in &cluster_ids {
+                if let Some(fp) = self.project.footprint_mut(id) {
+                    fp.geometry = fp.geometry.translate(dx, dy);
+                }
             }
         }
-        for id in &cluster_ids {
-            self.auto_infer_vertex_locks(id);
+        if !annot_ids.is_empty()
+            && let Some(floor) = self.project.floor_mut(&fl)
+        {
+            for an in &mut floor.annotations {
+                if annot_ids.iter().any(|id| id == &an.id) {
+                    an.translate(dx, dy);
+                }
+            }
+        }
+        if !fp_ids.is_empty() {
+            self.refresh_active_floor_auto_vertex_locks();
         }
         self.commit_snapshot(before, fl.clone(), fl);
     }
@@ -5104,98 +6954,58 @@ impl EditorState {
         copy_fp.label = format!("{} copy", copy_fp.label);
         copy_fp.geometry = copy_fp.geometry.translate(0.6, 0.6);
         let new_fp_id = copy_fp.id.clone();
-        let new_pr = Presence::new(&new_fp_id, PresenceRole::Occupied);
+        // Edge Case 19: preserve PresenceRole (never silently convert an opening into occupied area!)
+        let role = anchor_pr.role;
+        let new_pr = Presence::new(&new_fp_id, role);
         let new_pr_id = new_pr.id.clone();
 
         self.project.footprints.push(copy_fp);
         if let Some(floor) = self.project.floor_mut(&fl) {
             floor.rooms.push(new_pr);
         }
+        // Edge Case 12: refresh automatic locks identically to Paste while preserving manual locks!
+        self.refresh_active_floor_auto_vertex_locks();
         self.selection = vec![new_pr_id];
         self.commit_snapshot(before, fl.clone(), fl);
-        Some(Toast::success("Room duplicated"))
+        if role == PresenceRole::OpenToBelow {
+            Some(Toast::warning(
+                "Duplicated standalone opening (not linked to an occupied floor)",
+            ))
+        } else {
+            Some(Toast::success("Room duplicated"))
+        }
     }
 
     // -------------------------------------------------------------------------
-    // Copy & Paste (Revit-style ghost outline following cursor, bottom-left anchor)
+    // Copy & Paste (ghost outline following cursor, bottom-left anchor)
     // -------------------------------------------------------------------------
 
-    /// Copy selected room(s) or selected annotation(s) onto the in-app clipboard.
+    /// Copy selected room(s), selected annotation(s), or a mixed selection of BOTH onto the clipboard.
     pub fn copy_selection(&mut self) -> Option<Toast> {
         let floor = self.active_floor()?.clone();
 
-        if !self.selected_annotations.is_empty() {
-            let mut items = Vec::new();
-            let mut acc_bb: Option<BBox> = None;
-            for an_id in &self.selected_annotations {
-                if let Some(an) = floor.annotations.iter().find(|a| &a.id == an_id) {
-                    let mut cloned = an.clone();
-                    // Detach any geometry-pinned text leader while preserving its live world tip
-                    // so pasting moves the text & leader cleanly together.
-                    if let AnnotationKind::Text {
-                        has_leader: true,
-                        leader_tip,
-                        leader_attach,
-                        ..
-                    } = &mut cloned.kind
-                        && leader_attach.is_some()
-                    {
-                        let tip = an.resolved_leader_tip(&self.project, &self.active_floor_id);
-                        *leader_tip = tip;
-                        *leader_attach = None;
-                    }
-                    let bb = cloned.bbox();
-                    acc_bb = Some(match acc_bb {
-                        None => bb,
-                        Some(prev) => prev.union(bb),
-                    });
-                    items.push(cloned);
-                }
+        let mut room_items: Vec<(Footprint, PresenceRole)> = Vec::new();
+        let mut fp_index: HashMap<String, usize> = HashMap::new();
+        let mut acc_bb: Option<BBox> = None;
+
+        for pr_id in &self.selection {
+            if let Some(pr) = floor.rooms.iter().find(|r| &r.id == pr_id)
+                && let Some(fp) = self.project.footprint(&pr.fp_id)
+                && !fp_index.contains_key(&fp.id)
+            {
+                let idx = room_items.len();
+                fp_index.insert(fp.id.clone(), idx);
+                let bb = fp.geometry.bbox();
+                acc_bb = Some(match acc_bb {
+                    None => bb,
+                    Some(prev) => prev.union(bb),
+                });
+                room_items.push((fp.clone(), pr.role));
             }
-            if items.is_empty() {
-                return None;
-            }
-            let count = items.len();
-            self.clipboard = Some(ClipboardContent::Annotations {
-                items,
-                bbox: acc_bb.unwrap_or(BBox {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 1.0,
-                    h: 1.0,
-                }),
-            });
-            return Some(Toast::info(if count == 1 {
-                "Copied 1 annotation (Ctrl+V to paste)".into()
-            } else {
-                format!("Copied {count} annotations (Ctrl+V to paste)")
-            }));
         }
 
-        if !self.selection.is_empty() {
-            let mut items: Vec<(Footprint, PresenceRole)> = Vec::new();
-            let mut fp_index: HashMap<String, usize> = HashMap::new();
-            let mut acc_bb: Option<BBox> = None;
-            for pr_id in &self.selection {
-                if let Some(pr) = floor.rooms.iter().find(|r| &r.id == pr_id)
-                    && let Some(fp) = self.project.footprint(&pr.fp_id)
-                    && !fp_index.contains_key(&fp.id)
-                {
-                    let idx = items.len();
-                    fp_index.insert(fp.id.clone(), idx);
-                    let bb = fp.geometry.bbox();
-                    acc_bb = Some(match acc_bb {
-                        None => bb,
-                        Some(prev) => prev.union(bb),
-                    });
-                    items.push((fp.clone(), pr.role));
-                }
-            }
-            if items.is_empty() {
-                return None;
-            }
-            // Preserve internal glues between rooms that were copied together!
-            let mut internal_glues = Vec::new();
+        let mut internal_glues = Vec::new();
+        if !room_items.is_empty() {
             for g in &self.project.glues {
                 if let (Some(&ia), Some(&ib)) =
                     (fp_index.get(&g.a.fp_id), fp_index.get(&g.b.fp_id))
@@ -5203,35 +7013,94 @@ impl EditorState {
                     internal_glues.push((ia, g.a.edge_index, ib, g.b.edge_index));
                 }
             }
-            let count = items.len();
-            self.clipboard = Some(ClipboardContent::Rooms {
-                items,
-                internal_glues,
-                bbox: acc_bb.unwrap_or(BBox {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 1.0,
-                    h: 1.0,
-                }),
-            });
-            return Some(Toast::info(if count == 1 {
-                "Copied 1 room (Ctrl+V to paste)".into()
-            } else {
-                format!("Copied {count} rooms (Ctrl+V to paste)")
-            }));
         }
 
-        None
+        let mut annot_items: Vec<Annotation> = Vec::new();
+        for an_id in &self.selected_annotations {
+            if let Some(an) = floor.annotations.iter().find(|a| &a.id == an_id) {
+                let mut cloned = an.clone();
+                if let AnnotationKind::Text {
+                    has_leader: true,
+                    leader_tip,
+                    leader_attach,
+                    ..
+                } = &mut cloned.kind
+                    && let Some(att) = leader_attach.as_ref()
+                    && !fp_index.contains_key(&att.fp_id)
+                {
+                    let tip = an.resolved_leader_tip(&self.project, &self.active_floor_id);
+                    *leader_tip = tip;
+                    *leader_attach = None;
+                }
+                let bb = cloned.bbox_in_project(&self.project, &self.active_floor_id);
+                acc_bb = Some(match acc_bb {
+                    None => bb,
+                    Some(prev) => prev.union(bb),
+                });
+                annot_items.push(cloned);
+            }
+        }
+
+        let bbox = acc_bb.unwrap_or(BBox {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        });
+
+        match (room_items.is_empty(), annot_items.is_empty()) {
+            (true, true) => None,
+            (false, false) => {
+                let rc = room_items.len();
+                let ac = annot_items.len();
+                self.clipboard = Some(ClipboardContent::Mixed {
+                    rooms: room_items,
+                    internal_glues,
+                    annotations: annot_items,
+                    bbox,
+                });
+                Some(Toast::info(format!(
+                    "Copied {rc} room(s) & {ac} annotation(s) (Ctrl+V to paste)"
+                )))
+            }
+            (false, true) => {
+                let count = room_items.len();
+                self.clipboard = Some(ClipboardContent::Rooms {
+                    items: room_items,
+                    internal_glues,
+                    bbox,
+                });
+                Some(Toast::info(if count == 1 {
+                    "Copied 1 room (Ctrl+V to paste)".into()
+                } else {
+                    format!("Copied {count} rooms (Ctrl+V to paste)")
+                }))
+            }
+            (true, false) => {
+                let count = annot_items.len();
+                self.clipboard = Some(ClipboardContent::Annotations {
+                    items: annot_items,
+                    bbox,
+                });
+                Some(Toast::info(if count == 1 {
+                    "Copied 1 annotation (Ctrl+V to paste)".into()
+                } else {
+                    format!("Copied {count} annotations (Ctrl+V to paste)")
+                }))
+            }
+        }
     }
 
-    /// Enter Revit-style interactive ghost paste mode where the bottom-left corner of the copied
+    /// Enter interactive ghost paste mode where the bottom-left corner of the copied
     /// bounding box tracks the cursor until left-click (or Esc to cancel).
     pub fn begin_paste(&mut self, settings: &AppSettings) -> Option<Toast> {
         let clip_bbox = self.clipboard.as_ref()?.bbox();
         self.cancel_gesture();
         self.cancel_rotate_tool();
-        self.cancel_rotate_tool();
+        self.cancel_media_placement();
+        self.cancel_media_scale();
         self.free_draw_draft = None;
+        self.free_draw_snap_override = None;
         self.annot_line_draft = None;
         self.exit_poly_vertex_edit();
         self.pending_text_placement = None;
@@ -5302,7 +7171,11 @@ impl EditorState {
                 let dy = preview.anchor.y - bbox.max_y();
                 let mut new_fp_ids = Vec::with_capacity(items.len());
                 let mut new_pr_ids = Vec::with_capacity(items.len());
+                let mut any_opening = false;
                 for (orig_fp, role) in items {
+                    if role == PresenceRole::OpenToBelow {
+                        any_opening = true;
+                    }
                     let mut fp = orig_fp;
                     fp.id = new_id("fp");
                     fp.geometry = fp.geometry.translate(dx, dy);
@@ -5330,18 +7203,24 @@ impl EditorState {
                         ));
                     }
                 }
-                for fp_id in &new_fp_ids {
-                    self.auto_infer_vertex_locks(fp_id);
-                }
+                self.refresh_active_floor_auto_vertex_locks();
                 let count = new_pr_ids.len();
                 self.selected_annotations.clear();
                 self.selection = new_pr_ids;
                 self.commit_snapshot(before, fl_id.clone(), fl_id);
-                Some(Toast::success(if count == 1 {
-                    "Pasted 1 room".into()
+                if any_opening {
+                    Some(Toast::warning(if count == 1 {
+                        "Pasted standalone opening (not linked to an occupied floor)".into()
+                    } else {
+                        format!("Pasted {count} items (includes standalone opening not linked below)")
+                    }))
                 } else {
-                    format!("Pasted {count} rooms")
-                }))
+                    Some(Toast::success(if count == 1 {
+                        "Pasted 1 room".into()
+                    } else {
+                        format!("Pasted {count} rooms")
+                    }))
+                }
             }
             ClipboardContent::Annotations { items, bbox } => {
                 let dx = preview.anchor.x - bbox.x;
@@ -5366,6 +7245,77 @@ impl EditorState {
                 } else {
                     format!("Pasted {count} annotations")
                 }))
+            }
+            ClipboardContent::Mixed {
+                rooms,
+                internal_glues,
+                annotations,
+                bbox,
+            } => {
+                let dx = preview.anchor.x - bbox.x;
+                let dy = preview.anchor.y - bbox.max_y();
+                let mut new_fp_ids = Vec::with_capacity(rooms.len());
+                let mut new_pr_ids = Vec::with_capacity(rooms.len());
+                let mut old_to_new_fp: HashMap<String, String> = HashMap::new();
+                for (orig_fp, role) in rooms {
+                    let old_id = orig_fp.id.clone();
+                    let mut fp = orig_fp;
+                    fp.id = new_id("fp");
+                    fp.geometry = fp.geometry.translate(dx, dy);
+                    let fp_id = fp.id.clone();
+                    old_to_new_fp.insert(old_id, fp_id.clone());
+                    let pr = Presence::new(&fp_id, role);
+                    let pr_id = pr.id.clone();
+                    self.project.footprints.push(fp);
+                    if let Some(floor) = self.project.floor_mut(&fl_id) {
+                        floor.rooms.push(pr);
+                    }
+                    new_fp_ids.push(fp_id);
+                    new_pr_ids.push(pr_id);
+                }
+                for (ia, ea, ib, eb) in internal_glues {
+                    if let (Some(fa), Some(fb)) = (new_fp_ids.get(ia), new_fp_ids.get(ib)) {
+                        self.project.glues.push(WallGlue::new(
+                            WallRef {
+                                fp_id: fa.clone(),
+                                edge_index: ea,
+                            },
+                            WallRef {
+                                fp_id: fb.clone(),
+                                edge_index: eb,
+                            },
+                        ));
+                    }
+                }
+                let mut new_an_ids = Vec::with_capacity(annotations.len());
+                for orig_an in annotations {
+                    let mut an = orig_an;
+                    an.id = new_id("an");
+                    if let AnnotationKind::Text {
+                        has_leader: true,
+                        leader_attach: Some(att),
+                        ..
+                    } = &mut an.kind
+                        && let Some(mapped) = old_to_new_fp.get(&att.fp_id)
+                    {
+                        att.fp_id = mapped.clone();
+                    }
+                    an.translate(dx, dy);
+                    let id = an.id.clone();
+                    if let Some(floor) = self.project.floor_mut(&fl_id) {
+                        floor.annotations.push(an);
+                    }
+                    new_an_ids.push(id);
+                }
+                self.refresh_active_floor_auto_vertex_locks();
+                let rc = new_pr_ids.len();
+                let ac = new_an_ids.len();
+                self.selection = new_pr_ids;
+                self.selected_annotations = new_an_ids;
+                self.commit_snapshot(before, fl_id.clone(), fl_id);
+                Some(Toast::success(format!(
+                    "Pasted {rc} room(s) & {ac} annotation(s)"
+                )))
             }
         }
     }
@@ -5583,6 +7533,7 @@ impl EditorState {
                             m.area_lock = true;
                             m.area_target = Some(target_sqm);
                         }
+                        self.refresh_active_floor_auto_vertex_locks();
                         self.live_drift = if exact {
                             None
                         } else {
@@ -5706,7 +7657,6 @@ impl EditorState {
                     if let Some((_, _, solved)) = best {
                         let before = self.project.clone();
                         let fl = self.active_floor_id.clone();
-                        let updated_ids: Vec<String> = solved.keys().cloned().collect();
                         for (id, g) in solved {
                             if let Some(m) = self.project.footprint_mut(&id) {
                                 m.geometry = g;
@@ -5716,9 +7666,7 @@ impl EditorState {
                                 }
                             }
                         }
-                        for id in &updated_ids {
-                            self.auto_infer_vertex_locks(id);
-                        }
+                        self.refresh_active_floor_auto_vertex_locks();
                         self.live_drift = None;
                         self.commit_snapshot(before, fl.clone(), fl);
                         return Ok(Some(Toast::info(
@@ -5966,6 +7914,7 @@ impl EditorState {
         if let Some(m) = self.project.footprint_mut(fp_id) {
             m.geometry = new_geom;
         }
+        self.refresh_active_floor_auto_vertex_locks();
         self.live_drift = drift;
         self.commit_snapshot(before, fl.clone(), fl);
 
@@ -6223,6 +8172,7 @@ impl EditorState {
                 floor.rooms.push(Presence::new(fp_id, role));
             }
         }
+        self.refresh_all_floors_auto_vertex_locks();
         self.commit_snapshot(before, fl.clone(), fl);
         Some(Toast::success(format!(
             "Room added to {count} other floor(s)"
@@ -6297,6 +8247,7 @@ impl EditorState {
         if let Some(floor) = self.project.floor_mut(&fl) {
             floor.rooms.retain(|r| r.fp_id != fp_id);
         }
+        self.refresh_all_floors_auto_vertex_locks();
         self.prune_stale_selection();
         self.commit_snapshot(before, fl.clone(), fl);
         if orphans {
@@ -6316,34 +8267,42 @@ impl EditorState {
         for floor in &mut self.project.floors {
             floor.rooms.retain(|r| r.fp_id != fp_id);
         }
+        // Edge Case 1: prune all glues referencing the deleted footprint so project stays valid & saveable!
+        self.project.prune_invalid_glues();
+        self.refresh_all_floors_auto_vertex_locks();
         self.prune_stale_selection();
         self.live_drift = None;
         self.commit_snapshot(before, fl.clone(), fl);
         Some(Toast::info(format!("Deleted '{label}' everywhere")))
     }
 
-    /// Bulk delete (Delete/Backspace key): deletes selected annotation if one is selected,
-    /// or removes selected room presences from the current floor.
+    /// Bulk delete (Delete/Backspace key): deletes selected room(s), selected annotation(s),
+    /// or BOTH together in one atomic undoable step when mixed-selected!
     pub fn delete_selected(&mut self) -> Option<Toast> {
-        if !self.selected_annotations.is_empty() {
+        if self.selection.is_empty() && !self.selected_annotations.is_empty() {
             return self.delete_selected_annotation();
         }
         if self.selection.is_empty() {
             return None;
         }
         let sel_set: HashSet<String> = self.selection.iter().cloned().collect();
+        let an_set: HashSet<String> = self.selected_annotations.iter().cloned().collect();
         let affected_fps: Vec<String> = self.selected_footprint_ids();
         let before = self.project.clone();
         let fl = self.active_floor_id.clone();
 
-        let removed_count = if let Some(floor) = self.project.floor_mut(&fl) {
-            let before_len = floor.rooms.len();
+        let (removed_rooms, removed_annots) = if let Some(floor) = self.project.floor_mut(&fl) {
+            let r_before = floor.rooms.len();
             floor.rooms.retain(|r| !sel_set.contains(&r.id));
-            before_len - floor.rooms.len()
+            let a_before = floor.annotations.len();
+            if !an_set.is_empty() {
+                floor.annotations.retain(|a| !an_set.contains(&a.id));
+            }
+            (r_before - floor.rooms.len(), a_before - floor.annotations.len())
         } else {
-            0
+            (0, 0)
         };
-        if removed_count == 0 {
+        if removed_rooms == 0 && removed_annots == 0 {
             return None;
         }
 
@@ -6370,18 +8329,24 @@ impl EditorState {
         }
 
         self.project.prune_invalid_glues();
+        self.refresh_all_floors_auto_vertex_locks();
         self.selection.clear();
+        self.selected_annotations.clear();
         self.live_drift = None;
         self.commit_snapshot(before, fl.clone(), fl);
 
         if orphaned_any {
             Some(Toast::warning(format!(
-                "Removed {removed_count} room(s) — some openings on other floors now lack an occupied room below"
+                "Removed {removed_rooms} room(s) — some openings on other floors now lack an occupied room below"
             )))
-        } else if removed_count == 1 {
+        } else if removed_rooms > 0 && removed_annots > 0 {
+            Some(Toast::info(format!(
+                "Removed {removed_rooms} room(s) & {removed_annots} annotation(s)"
+            )))
+        } else if removed_rooms == 1 {
             Some(Toast::info("Room removed"))
         } else {
-            Some(Toast::info(format!("Removed {removed_count} rooms")))
+            Some(Toast::info(format!("Removed {removed_rooms} rooms")))
         }
     }
 
@@ -7148,6 +9113,318 @@ impl EditorState {
     }
 
     // -------------------------------------------------------------------------
+    // Imported Media (PDF / PNG / JPG) Placement, Scaling, Transparency & Order
+    // -------------------------------------------------------------------------
+
+    /// Compute viewport-scaled world dimensions `(w_m, h_m)` matching `px_w / px_h` so freshly
+    /// placed imported media fills ~48% of the current visible viewport!
+    fn viewport_scaled_media_size(&self, px_w: u32, px_h: u32) -> (f64, f64) {
+        let aspect = (f64::from(px_w.max(1)) / f64::from(px_h.max(1))).clamp(0.05, 20.0);
+        let vp = self.viewport();
+        let (cw, ch) = self.canvas_size.unwrap_or((920.0, 720.0));
+        let vis_w_m = (cw / vp.zoom.max(1e-3)).max(2.0);
+        let vis_h_m = (ch / vp.zoom.max(1e-3)).max(2.0);
+        let max_w = vis_w_m * 0.48;
+        let max_h = vis_h_m * 0.48;
+        if max_w / aspect <= max_h {
+            (max_w.max(0.5), (max_w / aspect).max(0.5))
+        } else {
+            ((max_h * aspect).max(0.5), max_h.max(0.5))
+        }
+    }
+
+    pub fn begin_media_placement(
+        &mut self,
+        name: String,
+        png_base64: String,
+        px_w: u32,
+        px_h: u32,
+    ) {
+        self.cancel_gesture();
+        self.cancel_paste();
+        self.cancel_rotate_tool();
+        self.cancel_media_scale();
+        self.free_draw_draft = None;
+        self.free_draw_snap_override = None;
+        self.annot_line_draft = None;
+        self.exit_poly_vertex_edit();
+        self.pending_text_placement = None;
+        self.pending_glue_wall = None;
+        self.tool = Tool::Select;
+
+        let center = self.cursor_world.unwrap_or_else(|| {
+            let (cw, ch) = self.canvas_size.unwrap_or((920.0, 720.0));
+            self.viewport().s2w(cw * 0.5, ch * 0.5)
+        });
+        let (w_m, h_m) = self.viewport_scaled_media_size(px_w, px_h);
+        self.media_place_preview = Some(MediaPlacePreview {
+            name,
+            png_base64,
+            px_w,
+            px_h,
+            center_world: center,
+            w_m,
+            h_m,
+        });
+    }
+
+    pub fn update_media_placement(&mut self, world: Vec2) {
+        let Some((px_w, px_h)) = self
+            .media_place_preview
+            .as_ref()
+            .map(|p| (p.px_w, p.px_h))
+        else {
+            return;
+        };
+        let (w_m, h_m) = self.viewport_scaled_media_size(px_w, px_h);
+        if let Some(prev) = &mut self.media_place_preview {
+            prev.center_world = world;
+            prev.w_m = w_m;
+            prev.h_m = h_m;
+        }
+    }
+
+    pub fn cancel_media_placement(&mut self) -> bool {
+        self.media_place_preview.take().is_some()
+    }
+
+    pub fn commit_media_placement(&mut self) -> Option<Toast> {
+        let prev = self.media_place_preview.take()?;
+        let before = self.project.clone();
+        let fl_id = self.active_floor_id.clone();
+        let label = prev.name.clone();
+        let an = Annotation::new(
+            "#2563EB",
+            1.5,
+            AnnotationKind::Media {
+                name: prev.name,
+                png_base64: prev.png_base64,
+                px_w: prev.px_w,
+                px_h: prev.px_h,
+                x: prev.center_world.x - prev.w_m * 0.5,
+                y: prev.center_world.y - prev.h_m * 0.5,
+                w: prev.w_m,
+                h: prev.h_m,
+                opacity: 1.0,
+                behind_rooms: false,
+            },
+        );
+        let id = an.id.clone();
+        if let Some(floor) = self.project.floor_mut(&fl_id) {
+            floor.annotations.push(an);
+        }
+        self.select_annotation(&id);
+        self.commit_snapshot(before, fl_id.clone(), fl_id);
+        Some(Toast::success(format!("Placed media '{label}'")))
+    }
+
+    pub fn set_media_opacity(&mut self, annot_id: &str, opacity: f64) {
+        if !opacity.is_finite() {
+            return;
+        }
+        let clamped = opacity.clamp(0.05, 1.0);
+        let unchanged = self
+            .active_floor()
+            .and_then(|f| f.annotations.iter().find(|a| a.id == annot_id))
+            .is_some_and(|a| {
+                matches!(
+                    a.kind,
+                    AnnotationKind::Media { opacity: o, .. } if (o - clamped).abs() < 1e-4
+                )
+            });
+        if unchanged {
+            return;
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        if let Some(an) = self
+            .project
+            .floor_mut(&fl)
+            .and_then(|f| f.annotations.iter_mut().find(|a| a.id == annot_id))
+            && let AnnotationKind::Media { opacity: o, .. } = &mut an.kind
+        {
+            *o = clamped;
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+    }
+
+    /// Reorder a Media annotation across BOTH other annotations AND the room layer:
+    /// - `Bottom`: behind rooms, index 0 (very back of everything)
+    /// - `Top`: above rooms, last index (very front of everything)
+    /// - `MoveBack`: step one slot back within band, or cross behind rooms if already first in foreground
+    /// - `MoveFront`: step one slot forward within band, or cross above rooms if already last in background
+    pub fn reorder_media(&mut self, annot_id: &str, action: MediaOrderAction) -> Option<Toast> {
+        let fl = self.active_floor_id.clone();
+        let (idx, cur_behind, len) = {
+            let floor = self.project.floor(&fl)?;
+            let idx = floor.annotations.iter().position(|a| a.id == annot_id)?;
+            let AnnotationKind::Media { behind_rooms, .. } = floor.annotations[idx].kind else {
+                return None;
+            };
+            (idx, behind_rooms, floor.annotations.len())
+        };
+        let before = self.project.clone();
+        let mut changed = false;
+        if let Some(floor) = self.project.floor_mut(&fl) {
+            match action {
+                MediaOrderAction::Bottom => {
+                    if let AnnotationKind::Media { behind_rooms, .. } =
+                        &mut floor.annotations[idx].kind
+                        && !*behind_rooms
+                    {
+                        *behind_rooms = true;
+                        changed = true;
+                    }
+                    if idx > 0 {
+                        let item = floor.annotations.remove(idx);
+                        floor.annotations.insert(0, item);
+                        changed = true;
+                    }
+                }
+                MediaOrderAction::Top => {
+                    if let AnnotationKind::Media { behind_rooms, .. } =
+                        &mut floor.annotations[idx].kind
+                        && *behind_rooms
+                    {
+                        *behind_rooms = false;
+                        changed = true;
+                    }
+                    if idx + 1 < len {
+                        let item = floor.annotations.remove(idx);
+                        floor.annotations.push(item);
+                        changed = true;
+                    }
+                }
+                MediaOrderAction::MoveBack => {
+                    // Find nearest earlier annotation in the same band
+                    let prev_same = (0..idx)
+                        .rev()
+                        .find(|&k| floor.annotations[k].is_background_media() == cur_behind);
+                    if let Some(p) = prev_same {
+                        let item = floor.annotations.remove(idx);
+                        floor.annotations.insert(p, item);
+                        changed = true;
+                    } else if !cur_behind {
+                        // Cross behind rooms -> place at top of the background media band!
+                        let mut item = floor.annotations.remove(idx);
+                        if let AnnotationKind::Media { behind_rooms, .. } = &mut item.kind {
+                            *behind_rooms = true;
+                        }
+                        floor.annotations.push(item);
+                        changed = true;
+                    }
+                }
+                MediaOrderAction::MoveFront => {
+                    let next_same = ((idx + 1)..len)
+                        .find(|&k| floor.annotations[k].is_background_media() == cur_behind);
+                    if let Some(n) = next_same {
+                        let item = floor.annotations.remove(idx);
+                        floor.annotations.insert(n, item);
+                        changed = true;
+                    } else if cur_behind {
+                        // Cross above rooms -> place at bottom of the foreground annotations band!
+                        let mut item = floor.annotations.remove(idx);
+                        if let AnnotationKind::Media { behind_rooms, .. } = &mut item.kind {
+                            *behind_rooms = false;
+                        }
+                        floor.annotations.insert(0, item);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return None;
+        }
+        self.commit_snapshot(before, fl.clone(), fl);
+        let msg = match action {
+            MediaOrderAction::Bottom => "Media sent to bottom (behind rooms)",
+            MediaOrderAction::MoveBack => "Media moved back",
+            MediaOrderAction::MoveFront => "Media moved forward",
+            MediaOrderAction::Top => "Media brought to top (above rooms)",
+        };
+        Some(Toast::info(msg))
+    }
+
+    pub fn begin_media_scale(&mut self, annot_id: &str) -> Option<Toast> {
+        let is_media = self
+            .active_floor()
+            .and_then(|f| f.annotations.iter().find(|a| a.id == annot_id))
+            .is_some_and(|a| matches!(a.kind, AnnotationKind::Media { .. }));
+        if !is_media {
+            return None;
+        }
+        self.cancel_gesture();
+        self.cancel_paste();
+        self.cancel_rotate_tool();
+        self.cancel_media_placement();
+        self.tool = Tool::Select;
+        let p = self.cursor_world.unwrap_or(Vec2::ZERO);
+        self.media_scale_draft = Some(MediaScaleDraft {
+            annot_id: annot_id.to_string(),
+            p1: None,
+            p2: None,
+            preview_pt: p,
+        });
+        Some(Toast::info(
+            "Scale Media: click 1st reference point on the media",
+        ))
+    }
+
+    pub fn cancel_media_scale(&mut self) -> bool {
+        self.media_scale_draft.take().is_some()
+    }
+
+    /// Apply uniform scaling to the Media annotation in `media_scale_draft` so the distance between
+    /// picked points `p1` and `p2` equals `desired_meters` (anchoring `p1` in world space).
+    pub fn apply_media_scale_distance(&mut self, desired_meters: f64) -> Result<Toast, String> {
+        if !desired_meters.is_finite() || desired_meters <= 0.01 {
+            return Err("Enter a positive distance greater than 0.01 m".into());
+        }
+        let Some(draft) = self.media_scale_draft.clone() else {
+            return Err("No active media scale calibration".into());
+        };
+        let (Some(p1), Some(p2)) = (draft.p1, draft.p2) else {
+            return Err("Pick both reference points on the media first".into());
+        };
+        let cur_dist = p1.dist(p2);
+        if cur_dist <= 1e-6 {
+            return Err("Reference points are too close together".into());
+        }
+        let factor = desired_meters / cur_dist;
+        if !factor.is_finite() || factor <= 1e-4 || factor > 10_000.0 {
+            return Err("Resulting media scale is out of valid range".into());
+        }
+        let before = self.project.clone();
+        let fl = self.active_floor_id.clone();
+        let mut applied = false;
+        if let Some(an) = self
+            .project
+            .floor_mut(&fl)
+            .and_then(|f| f.annotations.iter_mut().find(|a| a.id == draft.annot_id))
+            && let AnnotationKind::Media { x, y, w, h, .. } = &mut an.kind
+        {
+            let nw = *w * factor;
+            let nh = *h * factor;
+            if nw < 0.05 || nh < 0.05 || !nw.is_finite() || !nh.is_finite() {
+                return Err("Resulting media size is too small".into());
+            }
+            // Scale smoothly around P1 so P1 stays anchored in place!
+            *x = p1.x + (*x - p1.x) * factor;
+            *y = p1.y + (*y - p1.y) * factor;
+            *w = nw;
+            *h = nh;
+            applied = true;
+        }
+        if !applied {
+            return Err("Media annotation not found".into());
+        }
+        self.media_scale_draft = None;
+        self.commit_snapshot(before, fl.clone(), fl);
+        Ok(Toast::success(format!("Media scaled ({factor:.2}×)")))
+    }
+
+    // -------------------------------------------------------------------------
     // Floor-aware Undo & Redo
     // -------------------------------------------------------------------------
 
@@ -7161,7 +9438,10 @@ impl EditorState {
         }
         self.pending_custom_axis_lock = None;
         self.hovered_custom_axis_edge = None;
+        self.free_draw_snap_override = None;
         self.cancel_paste();
+        self.cancel_media_placement();
+        self.cancel_media_scale();
         self.cancel_rotate_tool();
         self.cancel_gesture();
         let current = self.project.clone();
@@ -7182,7 +9462,10 @@ impl EditorState {
         self.annot_line_draft = None;
         self.pending_custom_axis_lock = None;
         self.hovered_custom_axis_edge = None;
+        self.free_draw_snap_override = None;
         self.cancel_paste();
+        self.cancel_media_placement();
+        self.cancel_media_scale();
         self.cancel_rotate_tool();
         self.cancel_gesture();
         let current = self.project.clone();
