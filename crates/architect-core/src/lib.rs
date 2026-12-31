@@ -10373,6 +10373,573 @@ mod tests {
     }
 
     #[test]
+    fn v070_check1_cross_floor_auto_vertex_locks_refresh_and_preserve_manual() {
+        use crate::model::VertexLock;
+
+        // 1. Place a 4 x 4 m rectangle from (0,0) to (4,4) on both floors using a shared footprint.
+        let mut proj = Project::new_empty("CrossFloorAutoLockRegression");
+        let f1_id = proj.floors[0].id.clone();
+        let rect = Footprint::new(
+            "Shared Rect",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let rect_id = rect.id.clone();
+        proj.footprints.push(rect);
+        let pr_rect_f1 = Presence::new(&rect_id, PresenceRole::Occupied);
+        let pr_rect_f1_id = pr_rect_f1.id.clone();
+        proj.floor_mut(&f1_id).unwrap().rooms.push(pr_rect_f1);
+
+        let mut ed = EditorState::open(proj);
+        ed.add_floor();
+        let f2_id = ed.active_floor_id.clone();
+        ed.switch_floor(&f1_id);
+        ed.show_on_other_floors(&rect_id, &[(f2_id.clone(), PresenceRole::Occupied)]);
+
+        // 2. On floor 2 only, add a triangle at (4,4), (7,4), (4,7) with no explicit glue.
+        ed.switch_floor(&f2_id);
+        let tri = Footprint::new(
+            "Floor 2 Tri",
+            ShapeGeometry::Tri {
+                v: [Vec2::new(4.0, 4.0), Vec2::new(7.0, 4.0), Vec2::new(4.0, 7.0)],
+            },
+        );
+        let tri_id = tri.id.clone();
+        ed.project.footprints.push(tri);
+        let pr_tri = Presence::new(&tri_id, PresenceRole::Occupied);
+        let pr_tri_id = pr_tri.id.clone();
+        ed.project.floor_mut(&f2_id).unwrap().rooms.push(pr_tri);
+        ed.refresh_all_floors_auto_vertex_locks();
+
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(0), VertexLock::Fixed);
+        assert!(!ed.project.footprint(&tri_id).unwrap().is_vertex_lock_manual(0));
+        assert_eq!(ed.preview_auto_vertex_lock(&tri_id, 0), VertexLock::Fixed);
+
+        // 3. On floor 1, nudge the rectangle 1 m left. Return to floor 2 without editing there.
+        ed.switch_floor(&f1_id);
+        ed.select_presence(&pr_rect_f1_id, false);
+        ed.nudge_selection(-1.0, 0.0);
+
+        // Saved project data is already fresh even before switching floors!
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(0), VertexLock::Unlocked);
+
+        // 4. Return to floor 2: badge, Automatic preview, AND next solver drag all agree on Unlocked.
+        ed.switch_floor(&f2_id);
+        ed.select_presence(&pr_tri_id, false);
+        let badge_lock = ed
+            .active_vertex_lock_badges()
+            .into_iter()
+            .find(|b| b.fp_id == tri_id && b.vertex_idx == 0)
+            .map(|b| b.lock);
+        assert_eq!(badge_lock, Some(VertexLock::Unlocked));
+        assert_eq!(ed.preview_auto_vertex_lock(&tri_id, 0), VertexLock::Unlocked);
+
+        // Next solver operation (`DragGesture::Resize` with Shift held) reads Unlocked and moves freely.
+        let settings = AppSettings {
+            snap: false,
+            ..AppSettings::default()
+        };
+        ed.tool = Tool::Select;
+        ed.shift_held = true;
+        let vp = ed.viewport();
+        let (sx0, sy0) = vp.w2s(Vec2::new(4.0, 4.0));
+        let (sx1, sy1) = vp.w2s(Vec2::new(4.5, 4.5));
+        ed.pointer_down(f64::from(sx0), f64::from(sy0), false, false, &settings);
+        ed.pointer_move(f64::from(sx1), f64::from(sy1), &settings);
+        let moved_v0 = match &ed.project.footprint(&tri_id).unwrap().geometry {
+            ShapeGeometry::Tri { v } => v[0],
+            _ => unreachable!(),
+        };
+        assert!(moved_v0.dist(Vec2::new(4.5, 4.5)) < 1e-3, "expected Shift-drag on Unlocked v0 to reach (4.5,4.5), got {moved_v0:?}");
+        ed.cancel_gesture();
+        ed.shift_held = false;
+
+        // Undo restores Fixed; Redo returns Unlocked.
+        assert!(ed.undo().is_some());
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(0), VertexLock::Fixed);
+        assert_eq!(ed.preview_auto_vertex_lock(&tri_id, 0), VertexLock::Fixed);
+        assert!(ed.redo().is_some());
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(0), VertexLock::Unlocked);
+        assert_eq!(ed.preview_auto_vertex_lock(&tri_id, 0), VertexLock::Unlocked);
+
+        // Also test Move drag and numeric geometry edit on Floor 1 updating Floor 2 triangle locks!
+        assert!(ed.undo().is_some()); // rect back at (0,0)->(4,4), tri v0 = Fixed
+        ed.switch_floor(&f1_id);
+        ed.select_presence(&pr_rect_f1_id, false);
+        ed.apply_geometry_numeric(&rect_id, GeometryNumericEdit::RectW(3.0))
+            .unwrap();
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(0), VertexLock::Unlocked);
+        assert!(ed.undo().is_some());
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(0), VertexLock::Fixed);
+
+        // Repeat with a manual override (Fixed and AxisX): manual lock must survive the entire sequence!
+        ed.switch_floor(&f2_id);
+        ed.set_vertex_lock(&tri_id, 0, VertexLock::Fixed);
+        assert!(ed.project.footprint(&tri_id).unwrap().is_vertex_lock_manual(0));
+
+        ed.switch_floor(&f1_id);
+        ed.select_presence(&pr_rect_f1_id, false);
+        ed.nudge_selection(-1.0, 0.0);
+
+        ed.switch_floor(&f2_id);
+        ed.select_presence(&pr_tri_id, false);
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(0), VertexLock::Fixed);
+        assert!(ed.project.footprint(&tri_id).unwrap().is_vertex_lock_manual(0));
+        // Preview shows what Automatic WOULD infer (Unlocked), while stored manual lock stays Fixed!
+        assert_eq!(ed.preview_auto_vertex_lock(&tri_id, 0), VertexLock::Unlocked);
+        let manual_badge = ed
+            .active_vertex_lock_badges()
+            .into_iter()
+            .find(|b| b.fp_id == tri_id && b.vertex_idx == 0)
+            .unwrap();
+        assert_eq!(manual_badge.lock, VertexLock::Fixed);
+        assert!(manual_badge.is_manual);
+
+        // Undo & Redo preserve the manual override throughout.
+        assert!(ed.undo().is_some());
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(0), VertexLock::Fixed);
+        assert!(ed.project.footprint(&tri_id).unwrap().is_vertex_lock_manual(0));
+        assert!(ed.redo().is_some());
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(0), VertexLock::Fixed);
+        assert!(ed.project.footprint(&tri_id).unwrap().is_vertex_lock_manual(0));
+    }
+
+    #[test]
+    fn v070_check2_two_vertex_pair_fallback_and_drag_continuity() {
+        use crate::geometry::{
+            polygon_is_simple, signed_polygon_area, solve_polygon_area_lock,
+            solve_polygon_area_lock_with_prev, PolygonAreaSolveStage, MIN_POLY_AREA,
+        };
+        use crate::model::VertexLock;
+
+        // 1. Confirm the existing 15.5 m² pentagon case is solved in Stage 1 (SimultaneousGradient).
+        let pent = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(4.0, 0.0),
+            Vec2::new(4.0, 3.0),
+            Vec2::new(2.0, 1.8),
+            Vec2::new(0.0, 3.0),
+        ];
+        let pent_locks = vec![
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+            VertexLock::AxisX,
+            VertexLock::AxisY,
+            VertexLock::Fixed,
+        ];
+        let pent_res = solve_polygon_area_lock(&pent, &pent, &[false; 5], &pent_locks, 15.5, MIN_POLY_AREA);
+        assert!(pent_res.exact);
+        assert_eq!(pent_res.stage, PolygonAreaSolveStage::SimultaneousGradient);
+
+        // 2. Concrete 22 m² 6-vertex polygon that demonstrably exercises Stage 3 pair fallback.
+        let orig = vec![
+            Vec2::new(0.0, 0.0), // A (dragged to (0, -s))
+            Vec2::new(8.0, 0.0), // B (Fixed)
+            Vec2::new(8.0, 2.0), // C (AxisY)
+            Vec2::new(6.0, 2.0), // D (AxisX)
+            Vec2::new(6.0, 3.0), // E (Fixed)
+            Vec2::new(0.0, 3.0), // F (Fixed)
+        ];
+        let locks = vec![
+            VertexLock::Unlocked,
+            VertexLock::Fixed,
+            VertexLock::AxisY,
+            VertexLock::AxisX,
+            VertexLock::Fixed,
+            VertexLock::Fixed,
+        ];
+        assert!((signed_polygon_area(&orig).abs() - 22.0).abs() < 1e-9);
+
+        // 2A. One-shot replay across s = 0..=1.000 m in 1 mm steps (both winding orders).
+        for reversed in [false, true] {
+            let mut poly0 = orig.clone();
+            let mut lks = locks.clone();
+            let a_idx = if reversed {
+                poly0.reverse();
+                lks.reverse();
+                5
+            } else {
+                0
+            };
+            let orig_sign = signed_polygon_area(&poly0).signum();
+            let mut pair_count = 0usize;
+            for step in 0..=1000usize {
+                let s = (step as f64) * 0.001;
+                let mut proposed = poly0.clone();
+                proposed[a_idx] = Vec2::new(0.0, -s);
+                let mut fm = [false; 6];
+                fm[a_idx] = true;
+                let res = solve_polygon_area_lock(&poly0, &proposed, &fm, &lks, 22.0, MIN_POLY_AREA);
+                assert!(res.exact, "one-shot reversed={reversed} step={step} failed: {:?}", res.failure_reason);
+                assert!((signed_polygon_area(&res.pts) * orig_sign - 22.0).abs() <= AREA_EPS * 5.0);
+                assert!(polygon_is_simple(&res.pts));
+                if res.stage == PolygonAreaSolveStage::TwoVertexPairFallback {
+                    pair_count += 1;
+                }
+            }
+            assert_eq!(
+                pair_count, 126,
+                "expected exact 126 Stage 3 pair-fallback samples (s=0.875..=1.000) for reversed={reversed}"
+            );
+        }
+
+        // 2B. Continuous solver transitions: forward (0 -> 1), backward (1 -> 0), and single large jump (0 -> 0.9 -> 0.8).
+        for reversed in [false, true] {
+            let mut poly0 = orig.clone();
+            let mut lks = locks.clone();
+            let (a_idx, c_idx, d_idx) = if reversed {
+                poly0.reverse();
+                lks.reverse();
+                (5, 3, 2)
+            } else {
+                (0, 2, 3)
+            };
+            let mut fm = [false; 6];
+            fm[a_idx] = true;
+
+            // Forward s = 0 -> 1.000 in 1 mm steps
+            let mut prev = poly0.clone();
+            let mut max_fwd_jump = 0.0f64;
+            let mut pair_steps = 0usize;
+            for step in 0..=1000usize {
+                let s = (step as f64) * 0.001;
+                let mut proposed = poly0.clone();
+                proposed[a_idx] = Vec2::new(0.0, -s);
+                let res = solve_polygon_area_lock_with_prev(
+                    &poly0,
+                    &proposed,
+                    Some(&prev),
+                    &fm,
+                    &lks,
+                    22.0,
+                    MIN_POLY_AREA,
+                );
+                assert!(res.exact, "fwd reversed={reversed} step={step} failed");
+                assert!(polygon_is_simple(&res.pts));
+                assert!((signed_polygon_area(&res.pts).abs() - 22.0).abs() <= AREA_EPS * 5.0);
+                assert!((res.pts[c_idx].x - 8.0).abs() <= 1e-5);
+                assert!((res.pts[d_idx].y - 2.0).abs() <= 1e-5);
+                if res.stage == PolygonAreaSolveStage::TwoVertexPairFallback {
+                    pair_steps += 1;
+                }
+                if step > 0 {
+                    max_fwd_jump = max_fwd_jump
+                        .max(res.pts[c_idx].dist(prev[c_idx]))
+                        .max(res.pts[d_idx].dist(prev[d_idx]));
+                }
+                prev = res.pts;
+            }
+            assert_eq!(pair_steps, 126);
+            assert!(
+                max_fwd_jump < 0.005,
+                "forward 0->1 (reversed={reversed}) should have < 5 mm max vertex jump, got {:.3} mm",
+                max_fwd_jump * 1000.0
+            );
+
+            // Reverse s = 1.000 -> 0.000 in 1 mm steps in the same continuous gesture
+            let mut max_rev_jump = 0.0f64;
+            for step in (0..=999usize).rev() {
+                let s = (step as f64) * 0.001;
+                let mut proposed = poly0.clone();
+                proposed[a_idx] = Vec2::new(0.0, -s);
+                let res = solve_polygon_area_lock_with_prev(
+                    &poly0,
+                    &proposed,
+                    Some(&prev),
+                    &fm,
+                    &lks,
+                    22.0,
+                    MIN_POLY_AREA,
+                );
+                assert!(res.exact, "rev reversed={reversed} step={step} failed");
+                assert!(polygon_is_simple(&res.pts));
+                assert!((signed_polygon_area(&res.pts).abs() - 22.0).abs() <= AREA_EPS * 5.0);
+                max_rev_jump = max_rev_jump
+                    .max(res.pts[c_idx].dist(prev[c_idx]))
+                    .max(res.pts[d_idx].dist(prev[d_idx]));
+                prev = res.pts;
+            }
+            assert!(
+                max_rev_jump < 0.008,
+                "reverse 1->0 (reversed={reversed}) should have < 8 mm max vertex jump, got {:.3} mm",
+                max_rev_jump * 1000.0
+            );
+
+            // Single large pointer jump s = 0 -> 0.900 directly, then smooth reverse across 0.875 -> 0.874
+            let mut prop900 = poly0.clone();
+            prop900[a_idx] = Vec2::new(0.0, -0.900);
+            let jump = solve_polygon_area_lock_with_prev(
+                &poly0,
+                &prop900,
+                Some(&poly0),
+                &fm,
+                &lks,
+                22.0,
+                MIN_POLY_AREA,
+            );
+            assert!(jump.exact);
+            assert_eq!(jump.stage, PolygonAreaSolveStage::TwoVertexPairFallback);
+            // Large jump picks a well-proportioned wall (not a 1.78 mm sliver).
+            assert!(jump.pts[c_idx].y > 0.05, "expected non-sliver BC wall on large jump, got C.y={}", jump.pts[c_idx].y);
+
+            let mut prev_j = jump.pts;
+            let mut max_post_jump = 0.0f64;
+            for step in (800..=899usize).rev() {
+                let s = (step as f64) * 0.001;
+                let mut proposed = poly0.clone();
+                proposed[a_idx] = Vec2::new(0.0, -s);
+                let res = solve_polygon_area_lock_with_prev(
+                    &poly0,
+                    &proposed,
+                    Some(&prev_j),
+                    &fm,
+                    &lks,
+                    22.0,
+                    MIN_POLY_AREA,
+                );
+                assert!(res.exact);
+                max_post_jump = max_post_jump
+                    .max(res.pts[c_idx].dist(prev_j[c_idx]))
+                    .max(res.pts[d_idx].dist(prev_j[d_idx]));
+                prev_j = res.pts;
+            }
+            assert!(
+                max_post_jump < 0.005,
+                "post-jump 0.9->0.8 (reversed={reversed}) should have < 5 mm max vertex jump, got {:.3} mm",
+                max_post_jump * 1000.0
+            );
+        }
+
+        // 2C. Full EditorState DragGesture::Resize test: release = 1 undo step, Esc = 0 undo steps!
+        let mut proj = Project::new_empty("ContinuityEditorDrag");
+        let mut poly_fp = Footprint::new("Poly22", ShapeGeometry::Poly { pts: orig.clone() });
+        poly_fp.area_lock = true;
+        poly_fp.area_target = Some(22.0);
+        poly_fp.vertex_locks = locks.clone();
+        poly_fp.vertex_locks_manual = vec![true; 6];
+        let poly_id = poly_fp.id.clone();
+        let pr = Presence::new(&poly_id, PresenceRole::Occupied);
+        let pr_id = pr.id.clone();
+        proj.footprints.push(poly_fp);
+        proj.floors[0].rooms.push(pr);
+
+        let mut ed = EditorState::open(proj);
+        ed.select_presence(&pr_id, false);
+        ed.enter_poly_vertex_edit(&poly_id);
+        let settings = AppSettings {
+            snap: false,
+            ..AppSettings::default()
+        };
+        let vp = ed.viewport();
+
+        // Start drag on vertex A = (0, 0), sweep s = 0 -> 1.000 m in 1 mm steps, then release!
+        // Note: the first ~1.5 px (`~37.5 mm` at 40 px/m) is the click-vs-drag deadzone; once
+        // the drag engages, every 1 mm pointer step (including across `0.874 -> 0.875`) must stay smooth!
+        let (sx0, sy0) = vp.w2s(orig[0]);
+        ed.pointer_down(f64::from(sx0), f64::from(sy0), false, false, &settings);
+        let mut prev_pts = orig.clone();
+        let mut drag_engaged = false;
+        let mut max_editor_jump_fwd = 0.0f64;
+        for step in 1..=1000usize {
+            let s = (step as f64) * 0.001;
+            let (sx, sy) = vp.w2s(Vec2::new(0.0, -s));
+            ed.pointer_move(f64::from(sx), f64::from(sy), &settings);
+            let cur = match &ed.project.footprint(&poly_id).unwrap().geometry {
+                ShapeGeometry::Poly { pts } => pts.clone(),
+                _ => unreachable!(),
+            };
+            assert!((signed_polygon_area(&cur).abs() - 22.0).abs() <= AREA_EPS * 5.0);
+            if drag_engaged {
+                max_editor_jump_fwd = max_editor_jump_fwd
+                    .max(cur[2].dist(prev_pts[2]))
+                    .max(cur[3].dist(prev_pts[3]));
+            } else if cur != orig {
+                drag_engaged = true;
+            }
+            prev_pts = cur;
+        }
+        assert!(drag_engaged, "EditorState drag must engage");
+        assert!(
+            max_editor_jump_fwd < 0.005,
+            "EditorState 1000-step forward drag should stay < 5 mm per 1 mm step after engagement, got {:.3} mm",
+            max_editor_jump_fwd * 1000.0
+        );
+
+        // Continue dragging backward 1.000 -> 0.500 (crossing 0.875 -> 0.874 in reverse) in the same gesture!
+        let mut max_editor_jump_rev = 0.0f64;
+        for step in (500..=999usize).rev() {
+            let s = (step as f64) * 0.001;
+            let (sx, sy) = vp.w2s(Vec2::new(0.0, -s));
+            ed.pointer_move(f64::from(sx), f64::from(sy), &settings);
+            let cur = match &ed.project.footprint(&poly_id).unwrap().geometry {
+                ShapeGeometry::Poly { pts } => pts.clone(),
+                _ => unreachable!(),
+            };
+            assert!((signed_polygon_area(&cur).abs() - 22.0).abs() <= AREA_EPS * 5.0);
+            max_editor_jump_rev = max_editor_jump_rev
+                .max(cur[2].dist(prev_pts[2]))
+                .max(cur[3].dist(prev_pts[3]));
+            prev_pts = cur;
+        }
+        assert!(
+            max_editor_jump_rev < 0.008,
+            "EditorState reverse drag across 0.875->0.874 should stay < 8 mm per 1 mm step, got {:.3} mm",
+            max_editor_jump_rev * 1000.0
+        );
+        ed.pointer_up();
+        assert_eq!(ed.history.undo_len(), 1, "Releasing continuous drag must create exactly 1 undo step");
+
+        // Undo restores exact original polygon.
+        assert!(ed.undo().is_some());
+        assert_eq!(
+            ed.project.footprint(&poly_id).unwrap().geometry,
+            ShapeGeometry::Poly { pts: orig.clone() }
+        );
+        assert_eq!(ed.history.undo_len(), 0);
+
+        // Start another drag across the 0.875 transition, then cancel with Esc -> 0 undo steps!
+        ed.enter_poly_vertex_edit(&poly_id);
+        ed.pointer_down(f64::from(sx0), f64::from(sy0), false, false, &settings);
+        for step in [400usize, 874, 875, 950] {
+            let s = (step as f64) * 0.001;
+            let (sx, sy) = vp.w2s(Vec2::new(0.0, -s));
+            ed.pointer_move(f64::from(sx), f64::from(sy), &settings);
+        }
+        ed.cancel_gesture();
+        assert_eq!(ed.history.undo_len(), 0, "Esc cancel must leave 0 undo steps");
+        assert_eq!(
+            ed.project.footprint(&poly_id).unwrap().geometry,
+            ShapeGeometry::Poly { pts: orig }
+        );
+    }
+
+    #[test]
+    fn v070_check3_undo_history_shares_immutable_media_and_roundtrips() {
+        use crate::export::{render_pdf, render_png, render_svg, ExportOptions};
+        use base64::Engine;
+
+        // Build a valid 32x32 RGBA PNG encoded identically to `media_import.rs`.
+        let (px_w, px_h) = (32u32, 32u32);
+        let mut rgba = vec![0u8; (px_w as usize) * (px_h as usize) * 4];
+        for y in 0..px_h {
+            for x in 0..px_w {
+                let idx = ((y * px_w + x) * 4) as usize;
+                rgba[idx] = ((x * 7) % 255) as u8;
+                rgba[idx + 1] = ((y * 7) % 255) as u8;
+                rgba[idx + 2] = 180;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, px_w, px_h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&rgba).unwrap();
+        }
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+
+        let mut proj = Project::new_empty("MediaHistoryShare");
+        let f1_id = proj.floors[0].id.clone();
+        let rect = Footprint::new(
+            "Room 1",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 4.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let rect_id = rect.id.clone();
+        let pr = Presence::new(&rect_id, PresenceRole::Occupied);
+        let pr_id = pr.id.clone();
+        proj.footprints.push(rect);
+        proj.floor_mut(&f1_id).unwrap().rooms.push(pr);
+
+        let mut ed = EditorState::open(proj);
+        ed.begin_media_placement("plan.png".into(), png_b64.clone(), px_w, px_h);
+        ed.commit_media_placement();
+        let media_id = ed.project.floors[0].annotations[0].id.clone();
+        let orig_shared = match &ed.project.floors[0].annotations[0].kind {
+            AnnotationKind::Media { png_base64, .. } => png_base64.clone(),
+            _ => unreachable!(),
+        };
+
+        // Run 100 committed room nudges to saturate the full undo stack.
+        ed.history.clear();
+        ed.select_presence(&pr_id, false);
+        for _ in 0..100 {
+            ed.nudge_selection(0.1, 0.0);
+        }
+        assert_eq!(ed.history.undo_len(), 100);
+
+        // Undo through snapshots and Redo back: every snapshot shares the exact same Arc allocation!
+        for _ in 0..10 {
+            assert!(ed.undo().is_some());
+            let cur_shared = match &ed.project.floors[0].annotations[0].kind {
+                AnnotationKind::Media { png_base64, .. } => png_base64,
+                _ => unreachable!(),
+            };
+            assert!(
+                orig_shared.ptr_eq(cur_shared),
+                "Undo snapshot must share immutable media payload without cloning"
+            );
+        }
+        for _ in 0..10 {
+            assert!(ed.redo().is_some());
+            let cur_shared = match &ed.project.floors[0].annotations[0].kind {
+                AnnotationKind::Media { png_base64, .. } => png_base64,
+                _ => unreachable!(),
+            };
+            assert!(
+                orig_shared.ptr_eq(cur_shared),
+                "Redo snapshot must share immutable media payload without cloning"
+            );
+        }
+
+        // Delete media annotation -> Undo must restore it intact and still sharing the same allocation!
+        ed.select_annotation(&media_id);
+        assert!(ed.delete_selected_annotation().is_some());
+        assert!(ed.project.floors[0].annotations.is_empty());
+        assert!(ed.undo().is_some());
+        assert_eq!(ed.project.floors[0].annotations.len(), 1);
+        let restored_shared = match &ed.project.floors[0].annotations[0].kind {
+            AnnotationKind::Media { png_base64, .. } => png_base64,
+            _ => unreachable!(),
+        };
+        assert!(orig_shared.ptr_eq(restored_shared));
+        assert_eq!(restored_shared.as_str(), png_b64.as_str());
+
+        // Portable JSON save & reopen round-trip keeps plain string `"png_base64": "..."` schema!
+        let json = serde_json::to_string(&ed.project).unwrap();
+        assert!(
+            json.contains(&format!("\"png_base64\":\"{png_b64}\"")),
+            "Serialized JSON must preserve plain string png_base64 wire format"
+        );
+        let reopened: Project = serde_json::from_str(&json).unwrap();
+        reopened.validate().unwrap();
+        assert_eq!(reopened, ed.project);
+
+        // SVG, PDF, and PNG exports all succeed with the shared media payload intact!
+        let settings = AppSettings::default();
+        let opts = ExportOptions::default();
+        let svg = render_svg(&reopened, &f1_id, &settings, &opts).unwrap();
+        assert!(svg.contains(&format!("data:image/png;base64,{png_b64}")));
+        let pdf = render_pdf(&reopened, &f1_id, &settings, &opts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.4"));
+        assert!(pdf.windows(7).any(|w| w == b"/Image "));
+        let png_out = render_png(&reopened, &f1_id, &settings, &opts).unwrap();
+        assert!(png_out.starts_with(&[0x89, b'P', b'N', b'G']));
+    }
+
+    #[test]
     #[ignore]
     fn write_edge_case_showcase_projects_to_local_store() {
         use crate::model::edge_case_showcase_projects;

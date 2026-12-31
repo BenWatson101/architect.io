@@ -1564,6 +1564,38 @@ impl ShapeGeometry {
         frozen_edges: u8,
         respect_vertex_lock: bool,
     ) -> DragResult {
+        Self::drag_handle_with_constraints_and_prev(
+            g0,
+            handle,
+            pointer,
+            p0,
+            locked,
+            target_area,
+            snap,
+            vertex_locks,
+            frozen_edges,
+            respect_vertex_lock,
+            None,
+        )
+    }
+
+    /// Full constraint-aware handle drag with optional `prev_geom` (previous accepted frame in an
+    /// active drag gesture) so multi-vertex polygon area-lock fallbacks stay continuous across
+    /// branch transitions without adding undo history or losing pre-drag cancellation state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag_handle_with_constraints_and_prev(
+        g0: &ShapeGeometry,
+        handle: HandleId,
+        pointer: Vec2,
+        p0: Vec2,
+        locked: bool,
+        target_area: f64,
+        snap: &mut dyn SnapProvider,
+        vertex_locks: &[VertexLock],
+        frozen_edges: u8,
+        respect_vertex_lock: bool,
+        prev_geom: Option<&ShapeGeometry>,
+    ) -> DragResult {
         match g0 {
             ShapeGeometry::Rect {
                 x,
@@ -1790,9 +1822,14 @@ impl ShapeGeometry {
             }
             ShapeGeometry::Tri { v } => {
                 let v = *v;
+                let prev_pts = match prev_geom {
+                    Some(ShapeGeometry::Tri { v: pv }) => Some(&pv[..]),
+                    _ => None,
+                };
                 let solved = match handle {
                     HandleId::Vertex(i) if i < 3 => drag_polygon_vertex_constrained(
                         &v,
+                        prev_pts,
                         i,
                         pointer,
                         locked,
@@ -1805,6 +1842,7 @@ impl ShapeGeometry {
                     ),
                     HandleId::PolyMid(edge_i) if edge_i < 3 => drag_polygon_midpoint_constrained(
                         &v,
+                        prev_pts,
                         edge_i,
                         pointer,
                         locked,
@@ -2074,9 +2112,16 @@ impl ShapeGeometry {
                 }
             }
             ShapeGeometry::Poly { pts } => {
+                let prev_pts = match prev_geom {
+                    Some(ShapeGeometry::Poly { pts: pp }) if pp.len() == pts.len() => {
+                        Some(pp.as_slice())
+                    }
+                    _ => None,
+                };
                 let solved = match handle {
                     HandleId::Vertex(i) if i < pts.len() => drag_polygon_vertex_constrained(
                         pts,
+                        prev_pts,
                         i,
                         pointer,
                         locked,
@@ -2090,6 +2135,7 @@ impl ShapeGeometry {
                     HandleId::PolyMid(edge_i) if edge_i < pts.len() => {
                         drag_polygon_midpoint_constrained(
                             pts,
+                            prev_pts,
                             edge_i,
                             pointer,
                             locked,
@@ -3557,11 +3603,23 @@ fn solve_l_compensator(
 // Projected-Gradient Polygon Area-Lock Solver (`Polygon-Area-Lock-Derivation.md`)
 // =============================================================================
 
+/// Solver stage that produced a `PolygonAreaSolveResult`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolygonAreaSolveStage {
+    ZeroDeficit,
+    SimultaneousGradient,
+    SingleVertexFallback,
+    TwoVertexPairFallback,
+    ContinuityFromPrevious,
+    Failed,
+}
+
 /// Result of solving for exact polygon area preservation under per-vertex locks.
 #[derive(Debug, Clone)]
 pub struct PolygonAreaSolveResult {
     pub pts: Vec<Vec2>,
     pub exact: bool,
+    pub stage: PolygonAreaSolveStage,
     pub failure_reason: Option<String>,
 }
 
@@ -3599,11 +3657,43 @@ pub fn solve_polygon_area_lock(
     target_abs_area: f64,
     min_area: f64,
 ) -> PolygonAreaSolveResult {
+    solve_polygon_area_lock_with_prev(
+        orig_pts,
+        proposed_pts,
+        None,
+        fixed_mask,
+        locks,
+        target_abs_area,
+        min_area,
+    )
+}
+
+/// Exact projected-gradient polygon area-lock solver with optional previous accepted frame
+/// (`prev_pts`) for continuous drag gestures:
+/// - When `prev_pts` is `None`, preserves exact one-shot behavior (Stage 0 -> Stage 1 simultaneous
+///   gradient -> Stage 2 single-vertex fallback -> Stage 3 two-vertex pair fallback minimizing
+///   movement from `proposed_pts`).
+/// - When `prev_pts` is `Some(prev)` during an ongoing drag gesture, includes continuity-preserving
+///   candidates (holding one prior component and solving for the other when the denominator is safe,
+///   the previous accepted correction direction, and local gradient/single-vertex updates from `prev`)
+///   and ranks valid alternatives for smoothness relative to `prev` while keeping all validity,
+///   lock, winding, area, and minimum edge-length checks intact.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_polygon_area_lock_with_prev(
+    orig_pts: &[Vec2],
+    proposed_pts: &[Vec2],
+    prev_pts: Option<&[Vec2]>,
+    fixed_mask: &[bool],
+    locks: &[VertexLock],
+    target_abs_area: f64,
+    min_area: f64,
+) -> PolygonAreaSolveResult {
     let n = proposed_pts.len();
     if n < 3 || orig_pts.len() != n || !target_abs_area.is_finite() || target_abs_area < min_area {
         return PolygonAreaSolveResult {
             pts: orig_pts.to_vec(),
             exact: false,
+            stage: PolygonAreaSolveStage::Failed,
             failure_reason: Some("Invalid polygon or target area".into()),
         };
     }
@@ -3618,7 +3708,7 @@ pub fn solve_polygon_area_lock(
         if cand.len() != n || !cand.iter().all(|p| p.is_finite()) {
             return false;
         }
-        // Verify dragged/fixed vertex positions and per-vertex lock compliance
+        // Verify dragged/fixed vertex positions and per-vertex lock compliance against `proposed_pts`.
         for i in 0..n {
             let dp = Vec2::new(cand[i].x - proposed_pts[i].x, cand[i].y - proposed_pts[i].y);
             if fixed_mask.get(i).copied().unwrap_or(false) {
@@ -3644,53 +3734,178 @@ pub fn solve_polygon_area_lock(
                 }
             }
         }
-        // Recompute signed area from candidate coordinates, preserving original winding sign
+        // Recompute signed area from candidate coordinates, preserving original winding sign.
         let s_cand = signed_polygon_area(cand);
         s_cand * winding_sign >= min_area
             && (s_cand - s_star).abs() <= AREA_EPS * 5.0
             && polygon_is_simple(cand)
     };
 
-    // Section 7: Zero deficit — proposed polygon already achieves exact signed area!
-    if e.abs() <= AREA_EPS * 0.1 {
-        if is_valid_solution(proposed_pts) {
+    let non_fixed_dist_sq = |a: &[Vec2], b: &[Vec2]| -> f64 {
+        let mut sum = 0.0;
+        for i in 0..n {
+            if fixed_mask.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let dx = a[i].x - b[i].x;
+            let dy = a[i].y - b[i].y;
+            sum += dx * dx + dy * dy;
+        }
+        sum
+    };
+
+    struct DirectSolveOutcome {
+        sol: Option<(Vec<Vec2>, PolygonAreaSolveStage)>,
+        d: Vec<Vec2>,
+        b: f64,
+        any_movable: bool,
+    }
+
+    // Helper running Stage 0 (zero deficit), Stage 1 (simultaneous projected gradient),
+    // and Stage 2 (single-vertex fallback) anchored at `base_pts`.
+    let solve_direct_from = |base_pts: &[Vec2]| -> DirectSolveOutcome {
+        let e_base = s_star - signed_polygon_area(base_pts);
+        let mut d_vec = vec![Vec2::ZERO; n];
+        let mut b_val = 0.0;
+        let mut any_mov = false;
+        for i in 0..n {
+            if fixed_mask.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let lock = locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
+            if lock != VertexLock::Fixed {
+                any_mov = true;
+            }
+            let prev = base_pts[(i + n - 1) % n];
+            let next = base_pts[(i + 1) % n];
+            let g = Vec2::new(0.5 * (next.y - prev.y), 0.5 * (prev.x - next.x));
+            let di = lock.project_gradient(g);
+            d_vec[i] = di;
+            b_val += di.x * di.x + di.y * di.y;
+        }
+
+        // Stage 0: Zero deficit
+        if e_base.abs() <= AREA_EPS * 0.1 {
+            let sol = is_valid_solution(base_pts)
+                .then(|| (base_pts.to_vec(), PolygonAreaSolveStage::ZeroDeficit));
+            return DirectSolveOutcome {
+                sol,
+                d: d_vec,
+                b: b_val,
+                any_movable: any_mov,
+            };
+        }
+
+        if !any_mov {
+            return DirectSolveOutcome {
+                sol: None,
+                d: d_vec,
+                b: b_val,
+                any_movable: false,
+            };
+        }
+
+        // Stage 1: Simultaneous scalar quadratic `a * t^2 + b * t - e_base = 0`
+        if b_val > 1e-12 {
+            let mut a = 0.0;
+            for i in 0..n {
+                let di = d_vec[i];
+                let dj = d_vec[(i + 1) % n];
+                a += di.x * dj.y - di.y * dj.x;
+            }
+            a *= 0.5;
+
+            let disc = b_val * b_val + 4.0 * a * e_base;
+            if disc >= 0.0 {
+                let denom = b_val + disc.sqrt();
+                if denom.abs() > 1e-14 {
+                    let t = (2.0 * e_base) / denom;
+                    let cand: Vec<Vec2> = (0..n)
+                        .map(|i| {
+                            Vec2::new(base_pts[i].x + t * d_vec[i].x, base_pts[i].y + t * d_vec[i].y)
+                        })
+                        .collect();
+                    if is_valid_solution(&cand) {
+                        return DirectSolveOutcome {
+                            sol: Some((cand, PolygonAreaSolveStage::SimultaneousGradient)),
+                            d: d_vec,
+                            b: b_val,
+                            any_movable: any_mov,
+                        };
+                    }
+                }
+            }
+        }
+
+        // Stage 2: Single-vertex fallback (`Single-Vertex-Area-Fallback.md`), sorted stably
+        // descending by `w = ||d_i||^2` (smallest displacement `|e_base| / ||d_i||` first).
+        let mut single_candidates: Vec<(usize, Vec2, f64)> = Vec::with_capacity(n);
+        for (i, &di) in d_vec.iter().enumerate() {
+            if fixed_mask.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let lock = locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
+            if lock == VertexLock::Fixed {
+                continue;
+            }
+            let w = di.x * di.x + di.y * di.y;
+            if w.is_finite() && w > 1e-12 {
+                single_candidates.push((i, di, w));
+            }
+        }
+        single_candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (i, di, w) in single_candidates {
+            let scale = e_base / w;
+            let mut q = base_pts.to_vec();
+            q[i] = Vec2::new(base_pts[i].x + scale * di.x, base_pts[i].y + scale * di.y);
+            if is_valid_solution(&q) {
+                return DirectSolveOutcome {
+                    sol: Some((q, PolygonAreaSolveStage::SingleVertexFallback)),
+                    d: d_vec,
+                    b: b_val,
+                    any_movable: any_mov,
+                };
+            }
+        }
+
+        DirectSolveOutcome {
+            sol: None,
+            d: d_vec,
+            b: b_val,
+            any_movable: any_mov,
+        }
+    };
+
+    let DirectSolveOutcome {
+        sol: direct_opt,
+        d,
+        b,
+        any_movable,
+    } = solve_direct_from(proposed_pts);
+
+    // Zero deficit with invalid proposed polygon and no continuity hint -> immediate error.
+    if prev_pts.is_none() && e.abs() <= AREA_EPS * 0.1 {
+        if let Some((pts, stage)) = direct_opt {
             return PolygonAreaSolveResult {
-                pts: proposed_pts.to_vec(),
+                pts,
                 exact: true,
+                stage,
                 failure_reason: None,
             };
         }
         return PolygonAreaSolveResult {
             pts: orig_pts.to_vec(),
             exact: false,
+            stage: PolygonAreaSolveStage::Failed,
             failure_reason: Some("Lines cannot overlap or cross".into()),
         };
     }
 
-    // Section 2 & 3: Area gradients at `proposed_pts` projected onto each vertex's lock subspace.
-    let mut d = vec![Vec2::ZERO; n];
-    let mut b = 0.0;
-    let mut any_movable = false;
-    for i in 0..n {
-        if fixed_mask.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        let lock = locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
-        if lock != VertexLock::Fixed {
-            any_movable = true;
-        }
-        let prev = proposed_pts[(i + n - 1) % n];
-        let next = proposed_pts[(i + 1) % n];
-        let g = Vec2::new(0.5 * (next.y - prev.y), 0.5 * (prev.x - next.x));
-        let di = lock.project_gradient(g);
-        d[i] = di;
-        b += di.x * di.x + di.y * di.y;
-    }
-
-    if !any_movable {
+    if !any_movable && direct_opt.is_none() {
         return PolygonAreaSolveResult {
             pts: orig_pts.to_vec(),
             exact: false,
+            stage: PolygonAreaSolveStage::Failed,
             failure_reason: Some(
                 "All other vertices are fixed — unlock or axis-lock a vertex to preserve area"
                     .into(),
@@ -3698,84 +3913,119 @@ pub fn solve_polygon_area_lock(
         };
     }
 
-    // Section 4 & 5: Simultaneous scalar quadratic `a * t^2 + b * t - e = 0` along minimum-norm `d`.
-    if b > 1e-12 {
-        let mut a = 0.0;
-        for i in 0..n {
-            let di = d[i];
-            let dj = d[(i + 1) % n];
-            a += di.x * dj.y - di.y * dj.x;
-        }
-        a *= 0.5;
-
-        let disc = b * b + 4.0 * a * e;
-        if disc >= 0.0 {
-            let denom = b + disc.sqrt();
-            if denom.abs() > 1e-14 {
-                let t = (2.0 * e) / denom;
-                let cand: Vec<Vec2> = (0..n)
-                    .map(|i| Vec2::new(proposed_pts[i].x + t * d[i].x, proposed_pts[i].y + t * d[i].y))
-                    .collect();
-                if is_valid_solution(&cand) {
-                    return PolygonAreaSolveResult {
-                        pts: cand,
-                        exact: true,
-                        failure_reason: None,
-                    };
+    // Build lock-projected previous frame `prev_prop` when dragging continuously so accumulated
+    // floating-point drift can never build up across frames.
+    let prev_prop_opt: Option<Vec<Vec2>> = prev_pts
+        .filter(|p| p.len() == n && p.iter().all(|v| v.is_finite()))
+        .map(|prev| {
+            let mut pp = proposed_pts.to_vec();
+            for i in 0..n {
+                if fixed_mask.get(i).copied().unwrap_or(false) {
+                    continue;
                 }
+                let lock = locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
+                pp[i] = match lock {
+                    VertexLock::Fixed => proposed_pts[i],
+                    VertexLock::Unlocked => prev[i],
+                    _ => {
+                        if let Some(u) = lock.axis_unit() {
+                            let s = (prev[i].x - proposed_pts[i].x) * u.x
+                                + (prev[i].y - proposed_pts[i].y) * u.y;
+                            Vec2::new(proposed_pts[i].x + s * u.x, proposed_pts[i].y + s * u.y)
+                        } else {
+                            prev[i]
+                        }
+                    }
+                };
+            }
+            pp
+        });
+
+    // Without a previous frame (one-shot / numeric solve), accept Stage 0/1/2 immediately.
+    let prev_direct_opt = if let Some(ref prev_prop) = prev_prop_opt {
+        let pd_opt = solve_direct_from(prev_prop).sol;
+        if let Some((ref direct_pts, direct_stage)) = direct_opt {
+            let d_direct = non_fixed_dist_sq(direct_pts, prev_prop).sqrt();
+            let continuous = match &pd_opt {
+                Some((pc_pts, _)) => {
+                    let d_pc = non_fixed_dist_sq(pc_pts, prev_prop).sqrt();
+                    d_direct <= 2.0 * d_pc + 0.002
+                }
+                None => d_direct <= 0.05,
+            };
+            if continuous {
+                return PolygonAreaSolveResult {
+                    pts: direct_pts.clone(),
+                    exact: true,
+                    stage: direct_stage,
+                    failure_reason: None,
+                };
             }
         }
-    }
-
-    // Section 7 Addendum (`Single-Vertex-Area-Fallback.md`):
-    // Try moving one eligible vertex at a time starting from the SAME proposed polygon `p`
-    // (discarding any rejected attempts). Sort candidates in stable descending order of
-    // `w = ||d_i||^2` (smallest displacement `|e| / ||d_i||` first; ties preserve vertex index)
-    // and return the first candidate that passes all geometry, area, winding, and lock checks!
-    let mut single_candidates: Vec<(usize, Vec2, f64)> = Vec::with_capacity(n);
-    for (i, &di) in d.iter().enumerate() {
-        if fixed_mask.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        let lock = locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
-        if lock == VertexLock::Fixed {
-            continue;
-        }
-        let w = di.x * di.x + di.y * di.y;
-        if w.is_finite() && w > 1e-12 {
-            single_candidates.push((i, di, w));
-        }
-    }
-    single_candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
-    for (i, di, w) in single_candidates {
-        let scale = e / w;
-        let mut q = proposed_pts.to_vec();
-        q[i] = Vec2::new(proposed_pts[i].x + scale * di.x, proposed_pts[i].y + scale * di.y);
-        if is_valid_solution(&q) {
+        pd_opt
+    } else {
+        if let Some((pts, stage)) = direct_opt {
             return PolygonAreaSolveResult {
-                pts: q,
+                pts,
                 exact: true,
+                stage,
                 failure_reason: None,
             };
         }
-    }
+        None
+    };
 
-    // Section 7 fallback (Full 2-Vertex General Quadratic Solver — covers both `b == 0` AND
-    // Edge Case 6 where two axis-locked/unlocked vertices must move together with both linear
-    // terms and bilinear interaction `b_i * alpha + b_j * beta + c_ij * alpha * beta = e`!).
+    // Section 7 fallback (Full 2-Vertex General Quadratic Solver + Continuity Ranking):
+    // Covers `b == 0`, Edge Case 6 (two axis-locked/unlocked vertices with linear + bilinear
+    // `b_i * alpha + b_j * beta + c_ij * alpha * beta = e`), and continuous drag transitions.
     let movable_indices: Vec<usize> = (0..n)
         .filter(|&i| {
             !fixed_mask.get(i).copied().unwrap_or(false)
                 && locks.get(i).copied().unwrap_or(VertexLock::Unlocked) != VertexLock::Fixed
         })
         .collect();
-    let mut best_pair: Option<(f64, Vec<Vec2>)> = None;
-    let unit_dir_for = |idx: usize, partner_axis: Option<Vec2>| -> Vec2 {
+
+    let score_candidate = |cand: &[Vec2]| -> f64 {
+        if let Some(ref prev_prop) = prev_prop_opt {
+            non_fixed_dist_sq(cand, prev_prop) + 1e-9 * non_fixed_dist_sq(cand, proposed_pts)
+        } else {
+            non_fixed_dist_sq(cand, proposed_pts)
+        }
+    };
+
+    let mut best_pair: Option<(f64, Vec<Vec2>, PolygonAreaSolveStage)> = None;
+    let mut consider_candidate = |cand: Vec<Vec2>, stage: PolygonAreaSolveStage| {
+        let cost = score_candidate(&cand);
+        if !cost.is_finite() {
+            return;
+        }
+        if best_pair.as_ref().is_some_and(|(bc, _, _)| cost >= *bc) {
+            return;
+        }
+        if is_valid_solution(&cand) {
+            best_pair = Some((cost, cand, stage));
+        }
+    };
+
+    // Seed with direct and previous-frame Stage 0/1/2 solutions when present during a drag.
+    let fallback_stage = if direct_opt.is_some() {
+        PolygonAreaSolveStage::ContinuityFromPrevious
+    } else {
+        PolygonAreaSolveStage::TwoVertexPairFallback
+    };
+    if let Some((direct_pts, direct_stage)) = direct_opt {
+        consider_candidate(direct_pts, direct_stage);
+    }
+    if let Some((prev_pts_sol, _)) = prev_direct_opt {
+        consider_candidate(prev_pts_sol, fallback_stage);
+    }
+
+    let unit_dir_for = |idx: usize, partner_axis: Option<Vec2>, base_d: &[Vec2]| -> Vec2 {
         let lk = locks.get(idx).copied().unwrap_or(VertexLock::Unlocked);
         if let Some(u) = lk.axis_unit() {
             return u;
         }
-        let g = d[idx];
+        let g = base_d[idx];
         let gl = g.x.hypot(g.y);
         if gl > 1e-12 {
             return Vec2::new(g.x / gl, g.y / gl);
@@ -3785,23 +4035,25 @@ pub fn solve_polygon_area_lock(
         }
         Vec2::new(1.0, 0.0)
     };
-    let area_grad_at = |idx: usize| -> Vec2 {
-        let prev = proposed_pts[(idx + n - 1) % n];
-        let next = proposed_pts[(idx + 1) % n];
+    let area_grad_at = |pts_ref: &[Vec2], idx: usize| -> Vec2 {
+        let prev = pts_ref[(idx + n - 1) % n];
+        let next = pts_ref[(idx + 1) % n];
         Vec2::new(0.5 * (next.y - prev.y), 0.5 * (prev.x - next.x))
     };
 
+    // Search all movable pairs `(i, j)` anchored at `proposed_pts` (with exact previous-component
+    // holds, previous correction direction, local gradient step, and angular half-circle samples).
     for m_a in 0..movable_indices.len() {
         for m_b in (m_a + 1)..movable_indices.len() {
             let i = movable_indices[m_a];
             let j = movable_indices[m_b];
             let li_axis = locks.get(i).copied().unwrap_or(VertexLock::Unlocked).axis_unit();
             let lj_axis = locks.get(j).copied().unwrap_or(VertexLock::Unlocked).axis_unit();
-            let u = unit_dir_for(i, lj_axis);
-            let v = unit_dir_for(j, li_axis.or(Some(u)));
+            let u = unit_dir_for(i, lj_axis, &d);
+            let v = unit_dir_for(j, li_axis.or(Some(u)), &d);
 
-            let gi = area_grad_at(i);
-            let gj = area_grad_at(j);
+            let gi = area_grad_at(proposed_pts, i);
+            let gj = area_grad_at(proposed_pts, j);
             let bi = gi.x * u.x + gi.y * u.y;
             let bj = gj.x * v.x + gj.y * v.y;
             let cross_uv = u.x * v.y - u.y * v.x;
@@ -3813,10 +4065,69 @@ pub fn solve_polygon_area_lock(
                 0.0
             };
 
+            let mut consider_alpha_beta = |alpha: f64, beta: f64| {
+                if !alpha.is_finite() || !beta.is_finite() {
+                    return;
+                }
+                let mut cand = proposed_pts.to_vec();
+                cand[i] = Vec2::new(cand[i].x + alpha * u.x, cand[i].y + alpha * u.y);
+                cand[j] = Vec2::new(cand[j].x + beta * v.x, cand[j].y + beta * v.y);
+                consider_candidate(cand, fallback_stage);
+            };
+
             // Solve `(bi * r_a + bj * r_b) * t + (c_ij * r_a * r_b) * t^2 = e` across a
-            // deterministic set of unit direction ratios `(r_a, r_b)` on the half-circle!
-            // Includes exact equal-magnitude (±45°), gradient direction, and 24 angular samples.
-            let mut ratios: Vec<(f64, f64)> = Vec::with_capacity(28);
+            // deterministic set of unit direction ratios `(r_a, r_b)` on the half-circle,
+            // augmented with exact continuity candidates from `prev_prop` during a drag!
+            let mut ratios: Vec<(f64, f64)> = Vec::with_capacity(30);
+            if let Some(ref prev_prop) = prev_prop_opt {
+                let alpha_prev = (prev_prop[i].x - proposed_pts[i].x) * u.x
+                    + (prev_prop[i].y - proposed_pts[i].y) * u.y;
+                let beta_prev = (prev_prop[j].x - proposed_pts[j].x) * v.x
+                    + (prev_prop[j].y - proposed_pts[j].y) * v.y;
+
+                // 1. Hold prior component `alpha_prev` and solve linearly for `beta` when safe.
+                let denom_b = bj + c_ij * alpha_prev;
+                if denom_b.abs() > 1e-12 {
+                    let beta = (e - bi * alpha_prev) / denom_b;
+                    consider_alpha_beta(alpha_prev, beta);
+                }
+
+                // 2. Hold prior component `beta_prev` and solve linearly for `alpha` when safe.
+                let denom_a = bi + c_ij * beta_prev;
+                if denom_a.abs() > 1e-12 {
+                    let alpha = (e - bj * beta_prev) / denom_a;
+                    consider_alpha_beta(alpha, beta_prev);
+                }
+
+                // 3. Minimum-norm local gradient step starting from `(alpha_prev, beta_prev)`.
+                let e_rem = e - (bi * alpha_prev + bj * beta_prev + c_ij * alpha_prev * beta_prev);
+                let ga = denom_a;
+                let gb = denom_b;
+                let qa_loc = c_ij * ga * gb;
+                let qb_loc = ga * ga + gb * gb;
+                if qa_loc.abs() <= 1e-12 {
+                    if qb_loc.abs() > 1e-12 {
+                        let t = e_rem / qb_loc;
+                        consider_alpha_beta(alpha_prev + ga * t, beta_prev + gb * t);
+                    }
+                } else {
+                    let disc = qb_loc * qb_loc + 4.0 * qa_loc * e_rem;
+                    if disc >= 0.0 {
+                        let sq = disc.sqrt();
+                        let t1 = (-qb_loc + sq) / (2.0 * qa_loc);
+                        let t2 = (-qb_loc - sq) / (2.0 * qa_loc);
+                        consider_alpha_beta(alpha_prev + ga * t1, beta_prev + gb * t1);
+                        consider_alpha_beta(alpha_prev + ga * t2, beta_prev + gb * t2);
+                    }
+                }
+
+                // 4. Previous accepted correction ray `(alpha_prev, beta_prev)` as a candidate direction.
+                let pnorm = alpha_prev.hypot(beta_prev);
+                if pnorm > 1e-12 {
+                    ratios.push((alpha_prev / pnorm, beta_prev / pnorm));
+                }
+            }
+
             let gnorm = bi.hypot(bj);
             if gnorm > 1e-12 {
                 ratios.push((bi / gnorm, bj / gnorm));
@@ -3829,22 +4140,6 @@ pub fn solve_polygon_area_lock(
                 let phi = (k as f64) * std::f64::consts::PI / (SAMPLES as f64);
                 ratios.push((phi.cos(), phi.sin()));
             }
-
-            let mut consider_alpha_beta = |alpha: f64, beta: f64| {
-                if !alpha.is_finite() || !beta.is_finite() {
-                    return;
-                }
-                let cost = alpha * alpha + beta * beta;
-                if best_pair.as_ref().is_some_and(|(bc, _)| cost >= *bc) {
-                    return;
-                }
-                let mut cand = proposed_pts.to_vec();
-                cand[i] = Vec2::new(cand[i].x + alpha * u.x, cand[i].y + alpha * u.y);
-                cand[j] = Vec2::new(cand[j].x + beta * v.x, cand[j].y + beta * v.y);
-                if is_valid_solution(&cand) {
-                    best_pair = Some((cost, cand));
-                }
-            };
 
             for (ra, rb) in ratios {
                 let qa = c_ij * ra * rb;
@@ -3865,12 +4160,62 @@ pub fn solve_polygon_area_lock(
                     }
                 }
             }
+
+            // For polygons with >2 movable vertices (or 2D unlocked vertices), also test pair updates
+            // anchored at `prev_prop` so untouched movable vertices stay smoothly at their prior state.
+            if let Some(ref prev_prop) = prev_prop_opt
+                && (movable_indices.len() > 2 || li_axis.is_none() || lj_axis.is_none())
+            {
+                let e_prev = s_star - signed_polygon_area(prev_prop);
+                let gi_p = area_grad_at(prev_prop, i);
+                let gj_p = area_grad_at(prev_prop, j);
+                let bi_p = gi_p.x * u.x + gi_p.y * u.y;
+                let bj_p = gj_p.x * v.x + gj_p.y * v.y;
+                let mut consider_delta_from_prev = |da: f64, db: f64| {
+                    if !da.is_finite() || !db.is_finite() {
+                        return;
+                    }
+                    let mut cand = prev_prop.clone();
+                    cand[i] = Vec2::new(cand[i].x + da * u.x, cand[i].y + da * u.y);
+                    cand[j] = Vec2::new(cand[j].x + db * v.x, cand[j].y + db * v.y);
+                    consider_candidate(cand, fallback_stage);
+                };
+                if bi_p.abs() > 1e-12 {
+                    consider_delta_from_prev(e_prev / bi_p, 0.0);
+                }
+                if bj_p.abs() > 1e-12 {
+                    consider_delta_from_prev(0.0, e_prev / bj_p);
+                }
+                let gn_p = bi_p.hypot(bj_p);
+                if gn_p > 1e-12 {
+                    let ra = bi_p / gn_p;
+                    let rb = bj_p / gn_p;
+                    let qa = c_ij * ra * rb;
+                    let qb = bi_p * ra + bj_p * rb;
+                    if qa.abs() <= 1e-12 {
+                        if qb.abs() > 1e-12 {
+                            let t = e_prev / qb;
+                            consider_delta_from_prev(ra * t, rb * t);
+                        }
+                    } else {
+                        let disc = qb * qb + 4.0 * qa * e_prev;
+                        if disc >= 0.0 {
+                            let sq = disc.sqrt();
+                            let t1 = (-qb + sq) / (2.0 * qa);
+                            let t2 = (-qb - sq) / (2.0 * qa);
+                            consider_delta_from_prev(ra * t1, rb * t1);
+                            consider_delta_from_prev(ra * t2, rb * t2);
+                        }
+                    }
+                }
+            }
         }
     }
-    if let Some((_, cand)) = best_pair {
+    if let Some((_, cand, stage)) = best_pair {
         return PolygonAreaSolveResult {
             pts: cand,
             exact: true,
+            stage,
             failure_reason: None,
         };
     }
@@ -3883,6 +4228,7 @@ pub fn solve_polygon_area_lock(
     PolygonAreaSolveResult {
         pts: orig_pts.to_vec(),
         exact: false,
+        stage: PolygonAreaSolveStage::Failed,
         failure_reason: Some(reason.into()),
     }
 }
@@ -3897,6 +4243,7 @@ pub fn solve_polygon_area_lock(
 #[allow(clippy::too_many_arguments)]
 fn drag_polygon_vertex_constrained(
     orig_pts: &[Vec2],
+    prev_pts: Option<&[Vec2]>,
     i: usize,
     pointer: Vec2,
     locked: bool,
@@ -4054,9 +4401,10 @@ fn drag_polygon_vertex_constrained(
     proposed[i] = q;
     let mut fixed_mask = vec![false; n];
     fixed_mask[i] = true;
-    let sol = solve_polygon_area_lock(
+    let sol = solve_polygon_area_lock_with_prev(
         orig_pts,
         &proposed,
+        prev_pts,
         &fixed_mask,
         vertex_locks,
         target_area,
@@ -4095,6 +4443,7 @@ fn drag_polygon_vertex_constrained(
 #[allow(clippy::too_many_arguments)]
 fn drag_polygon_midpoint_constrained(
     orig_pts: &[Vec2],
+    prev_pts: Option<&[Vec2]>,
     edge_i: usize,
     pointer: Vec2,
     locked: bool,
@@ -4207,9 +4556,10 @@ fn drag_polygon_midpoint_constrained(
         let mut forced_moved = vec![false; n];
         forced_moved[i] = true;
         forced_moved[j] = true;
-        let sol = solve_polygon_area_lock(
+        let sol = solve_polygon_area_lock_with_prev(
             orig_pts,
             &proposed,
+            prev_pts,
             &forced_moved,
             vertex_locks,
             target_area,
@@ -4290,9 +4640,10 @@ fn drag_polygon_midpoint_constrained(
             let mut forced_moved = vec![false; n];
             forced_moved[pin_idx] = true;
             forced_moved[mov_idx] = true;
-            let sol = solve_polygon_area_lock(
+            let sol = solve_polygon_area_lock_with_prev(
                 orig_pts,
                 &proposed,
+                prev_pts,
                 &forced_moved,
                 vertex_locks,
                 target_area,
@@ -4303,6 +4654,7 @@ fn drag_polygon_midpoint_constrained(
             }
             drag_polygon_vertex_constrained(
                 orig_pts,
+                prev_pts,
                 mov_idx,
                 mov_want,
                 true,
@@ -4397,9 +4749,10 @@ fn drag_polygon_midpoint_constrained(
     let mut forced_moved = vec![false; n];
     forced_moved[i] = true;
     forced_moved[j] = true;
-    let sol = solve_polygon_area_lock(
+    let sol = solve_polygon_area_lock_with_prev(
         orig_pts,
         &proposed,
+        prev_pts,
         &forced_moved,
         vertex_locks,
         target_area,

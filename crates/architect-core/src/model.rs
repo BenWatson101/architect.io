@@ -6,8 +6,121 @@ use crate::geometry::MIN_DIM;
 use crate::units::{UnitSystem, MAX_GRID_STEP_M, MIN_GRID_STEP_M};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Cheaply cloneable immutable UTF-8 string backed by `Arc<String>`.
+///
+/// Used for large immutable media payloads (`AnnotationKind::Media::png_base64`) so cloning
+/// `Project` snapshots for undo/redo shares one heap buffer instead of duplicating megabytes
+/// on every committed edit, while serializing and deserializing as an ordinary JSON string.
+#[derive(Clone, Eq, Default)]
+pub struct SharedStr(Arc<String>);
+
+impl SharedStr {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(Arc::new(s.into()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Returns `true` if two `SharedStr` handles point to the exact same heap allocation.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Deref for SharedStr {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl AsRef<str> for SharedStr {
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl PartialEq for SharedStr {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Hash for SharedStr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl PartialEq<str> for SharedStr {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for SharedStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for SharedStr {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl From<String> for SharedStr {
+    fn from(s: String) -> Self {
+        Self(Arc::new(s))
+    }
+}
+
+impl From<&str> for SharedStr {
+    fn from(s: &str) -> Self {
+        Self(Arc::new(s.to_owned()))
+    }
+}
+
+impl fmt::Display for SharedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for SharedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl Serialize for SharedStr {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedStr {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(SharedStr::from)
+    }
+}
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -448,7 +561,7 @@ pub enum AnnotationKind {
     },
     Media {
         name: String,
-        png_base64: String,
+        png_base64: SharedStr,
         px_w: u32,
         px_h: u32,
         x: f64,
@@ -519,7 +632,7 @@ enum AnnotationKindDe {
     },
     Media {
         name: String,
-        png_base64: String,
+        png_base64: SharedStr,
         px_w: u32,
         px_h: u32,
         x: f64,

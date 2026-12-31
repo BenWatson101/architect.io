@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "architect-app"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "architect-core",
  "base64",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "architect-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64",
  "dirs",

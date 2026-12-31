@@ -10,7 +10,8 @@ use crate::geometry::{
     point_in_rect, polygon_area, polygon_is_simple, polyline_segment_intersects_existing,
     project_point_to_segment, rotate_pt, segment_intersects_rect, shared_collinear_overlap,
     signed_polygon_area, snap_angle_45, solve_poly_or_tri_single_wall_to_area,
-    solve_polygon_area_lock, solve_single_wall_to_area, walls_collinearity_error, Handle,
+    solve_polygon_area_lock, solve_polygon_area_lock_with_prev, solve_single_wall_to_area,
+    walls_collinearity_error, Handle,
     HandleDir, HandleId, NoSnap, ALLOW_GLUED_WALL_ORTHO_FALLBACK_ON_AREA_TARGET, AREA_EPS,
     MIN_DIM, MIN_POLY_AREA,
 };
@@ -18,8 +19,8 @@ use crate::history::HistoryStack;
 use crate::model::{
     new_id, now_ms, Annotation, AnnotationKind, AppSettings, ArrowEnd, BBox, Category, Floor,
     Footprint, LeaderAnchorMode, LeaderAttachment, LeaderTextAttachment, Presence, PresenceRole,
-    Project, ShapeGeometry, ShapeKind, SnapOptionKind, SnapOptions, SymbolKind, Vec2, VertexLock,
-    WallGlue, WallRef, DEFAULT_LEADER_GAP_PX,
+    Project, ShapeGeometry, ShapeKind, SharedStr, SnapOptionKind, SnapOptions, SymbolKind, Vec2,
+    VertexLock, WallGlue, WallRef, DEFAULT_LEADER_GAP_PX,
 };
 use crate::snap::{SnapContext, SnapGuide, SnapHit, SnapKind};
 use crate::units::format_area_compact;
@@ -240,7 +241,7 @@ pub enum MediaOrderAction {
 #[derive(Debug, Clone)]
 pub struct MediaPlacePreview {
     pub name: String,
-    pub png_base64: String,
+    pub png_base64: SharedStr,
     pub px_w: u32,
     pub px_h: u32,
     pub center_world: Vec2,
@@ -1829,7 +1830,7 @@ impl EditorState {
         });
         self.project.prune_invalid_glues();
         self.remap_leaders_on_poly_insert(fp_id, after_idx, a, b, proj);
-        self.refresh_active_floor_auto_vertex_locks();
+        self.refresh_all_floors_auto_vertex_locks();
         self.commit_snapshot(before, fl.clone(), fl);
         Ok(Toast::info("Vertex added (Ctrl+Z to undo)"))
     }
@@ -1990,7 +1991,7 @@ impl EditorState {
         let orig_pts_for_remap = pts.clone();
         self.project.prune_invalid_glues();
         self.remap_leaders_on_poly_remove(fp_id, vertex_idx, &orig_pts_for_remap);
-        self.refresh_active_floor_auto_vertex_locks();
+        self.refresh_all_floors_auto_vertex_locks();
         self.live_drift = None;
         self.commit_snapshot(before, fl.clone(), fl);
         Ok(Toast::info(if adjusted_for_lock {
@@ -2857,7 +2858,7 @@ impl EditorState {
         }
 
         self.project.glues.push(WallGlue::new(a, b));
-        self.refresh_active_floor_auto_vertex_locks();
+        self.refresh_all_floors_auto_vertex_locks();
         self.commit_snapshot(before, fl.clone(), fl);
         Ok(Toast::success(format!(
             "Glued {} ↔ {}",
@@ -3737,7 +3738,7 @@ impl EditorState {
                 self.active_snaps.clear();
                 let pre_snapshot = *pre_snapshot;
                 if self.project != pre_snapshot {
-                    self.refresh_active_floor_auto_vertex_locks();
+                    self.refresh_all_floors_auto_vertex_locks();
                     let fl = self.active_floor_id.clone();
                     self.commit_snapshot(pre_snapshot, fl.clone(), fl);
                 }
@@ -3821,7 +3822,7 @@ impl EditorState {
                 if let Some(floor) = self.project.floor_mut(&fl_id) {
                     floor.rooms.push(pr);
                 }
-                self.refresh_active_floor_auto_vertex_locks();
+                self.refresh_all_floors_auto_vertex_locks();
                 self.tool = Tool::Select;
                 self.selection = vec![pr_id];
                 self.commit_snapshot(before, fl_id.clone(), fl_id);
@@ -4167,7 +4168,7 @@ impl EditorState {
                 self.poly_drag_rejected = false;
                 self.glue_drag_warning = None;
                 if self.project != pre_snapshot {
-                    self.refresh_active_floor_auto_vertex_locks();
+                    self.refresh_all_floors_auto_vertex_locks();
                     let fl = self.active_floor_id.clone();
                     self.commit_snapshot(pre_snapshot, fl.clone(), fl);
                 }
@@ -4334,7 +4335,7 @@ impl EditorState {
                 if let Some(floor) = self.project.floor_mut(&fl_id) {
                     floor.rooms.push(pr);
                 }
-                self.refresh_active_floor_auto_vertex_locks();
+                self.refresh_all_floors_auto_vertex_locks();
                 self.tool = Tool::Select;
                 self.selected_annotations.clear();
                 self.selection = vec![pr_id];
@@ -5133,6 +5134,7 @@ impl EditorState {
                     *moved = true;
                 }
                 if *moved {
+                    let prev_geom = self.project.footprint(fp_id).map(|fp| fp.geometry.clone());
                     let (locked, target_area, primary_label, vertex_locks) = pre_snapshot
                         .footprint(fp_id)
                         .map(|fp| {
@@ -5339,9 +5341,14 @@ impl EditorState {
                                                     if locked {
                                                         let mut fm = [false; 3];
                                                         fm[vi] = true;
-                                                        let sol = solve_polygon_area_lock(
+                                                        let prev_v = match prev_geom.as_ref() {
+                                                            Some(ShapeGeometry::Tri { v: pv }) => Some(&pv[..]),
+                                                            _ => None,
+                                                        };
+                                                        let sol = solve_polygon_area_lock_with_prev(
                                                             v,
                                                             &proposed,
+                                                            prev_v,
                                                             &fm,
                                                             &vertex_locks,
                                                             target_area,
@@ -5368,9 +5375,14 @@ impl EditorState {
                                                     if locked {
                                                         let mut fm = vec![false; pts.len()];
                                                         fm[vi] = true;
-                                                        let sol = solve_polygon_area_lock(
+                                                        let prev_p = match prev_geom.as_ref() {
+                                                            Some(ShapeGeometry::Poly { pts: pp }) if pp.len() == pts.len() => Some(pp.as_slice()),
+                                                            _ => None,
+                                                        };
+                                                        let sol = solve_polygon_area_lock_with_prev(
                                                             pts,
                                                             &proposed,
+                                                            prev_p,
                                                             &fm,
                                                             &vertex_locks,
                                                             target_area,
@@ -5509,7 +5521,7 @@ impl EditorState {
                             }
                             let visible_ref_edges = snap_ctx.visible_reference_edges();
                             let tol_world = snap_ctx.tol_world();
-                            let mut r = ShapeGeometry::drag_handle_with_constraints(
+                            let mut r = ShapeGeometry::drag_handle_with_constraints_and_prev(
                                 g0,
                                 *handle,
                                 target_world,
@@ -5520,6 +5532,7 @@ impl EditorState {
                                 &effective_locks,
                                 frozen_edges,
                                 self.shift_held,
+                                prev_geom.as_ref(),
                             );
                             let mut hits = snap_ctx.take_hits();
 
@@ -5614,14 +5627,19 @@ impl EditorState {
                                     } else {
                                         target_world
                                     };
+                                    let prev_pts_for_post = prev_geom
+                                        .as_ref()
+                                        .and_then(|pg| pg.outline_polygon())
+                                        .filter(|pp| pp.len() == n);
                                     let solve_for_v = |cand_v: Vec2| -> Option<Vec<Vec2>> {
                                         let mut prop = orig_pts.clone();
                                         prop[vi] = cand_v;
                                         let mut fm = vec![false; n];
                                         fm[vi] = true;
-                                        let sol = solve_polygon_area_lock(
+                                        let sol = solve_polygon_area_lock_with_prev(
                                             &orig_pts,
                                             &prop,
+                                            prev_pts_for_post.as_deref(),
                                             &fm,
                                             &effective_locks,
                                             target_area,
@@ -5783,7 +5801,7 @@ impl EditorState {
                                 self.active_snaps = hits;
                             }
                             let mut no_snap = NoSnap;
-                            ShapeGeometry::drag_handle_with_constraints(
+                            ShapeGeometry::drag_handle_with_constraints_and_prev(
                                 g0,
                                 *handle,
                                 target_world,
@@ -5794,6 +5812,7 @@ impl EditorState {
                                 &effective_locks,
                                 frozen_edges,
                                 self.shift_held,
+                                prev_geom.as_ref(),
                             )
                         };
                         let _ = &mut res;
@@ -6477,7 +6496,7 @@ impl EditorState {
                 }
                 if self.project != pre_snapshot {
                     if !self.selection.is_empty() {
-                        self.refresh_active_floor_auto_vertex_locks();
+                        self.refresh_all_floors_auto_vertex_locks();
                     }
                     let fl = self.active_floor_id.clone();
                     self.commit_snapshot(pre_snapshot, fl.clone(), fl);
@@ -6531,7 +6550,7 @@ impl EditorState {
                 ..
             } => {
                 if moved && self.project != pre_snapshot {
-                    self.refresh_active_floor_auto_vertex_locks();
+                    self.refresh_all_floors_auto_vertex_locks();
                     let fl = self.active_floor_id.clone();
                     self.commit_snapshot(pre_snapshot, fl.clone(), fl);
                 }
@@ -6938,7 +6957,7 @@ impl EditorState {
             }
         }
         if !fp_ids.is_empty() {
-            self.refresh_active_floor_auto_vertex_locks();
+            self.refresh_all_floors_auto_vertex_locks();
         }
         self.commit_snapshot(before, fl.clone(), fl);
     }
@@ -6964,7 +6983,7 @@ impl EditorState {
             floor.rooms.push(new_pr);
         }
         // Edge Case 12: refresh automatic locks identically to Paste while preserving manual locks!
-        self.refresh_active_floor_auto_vertex_locks();
+        self.refresh_all_floors_auto_vertex_locks();
         self.selection = vec![new_pr_id];
         self.commit_snapshot(before, fl.clone(), fl);
         if role == PresenceRole::OpenToBelow {
@@ -7203,7 +7222,7 @@ impl EditorState {
                         ));
                     }
                 }
-                self.refresh_active_floor_auto_vertex_locks();
+                self.refresh_all_floors_auto_vertex_locks();
                 let count = new_pr_ids.len();
                 self.selected_annotations.clear();
                 self.selection = new_pr_ids;
@@ -7307,7 +7326,7 @@ impl EditorState {
                     }
                     new_an_ids.push(id);
                 }
-                self.refresh_active_floor_auto_vertex_locks();
+                self.refresh_all_floors_auto_vertex_locks();
                 let rc = new_pr_ids.len();
                 let ac = new_an_ids.len();
                 self.selection = new_pr_ids;
@@ -7533,7 +7552,7 @@ impl EditorState {
                             m.area_lock = true;
                             m.area_target = Some(target_sqm);
                         }
-                        self.refresh_active_floor_auto_vertex_locks();
+                        self.refresh_all_floors_auto_vertex_locks();
                         self.live_drift = if exact {
                             None
                         } else {
@@ -7666,7 +7685,7 @@ impl EditorState {
                                 }
                             }
                         }
-                        self.refresh_active_floor_auto_vertex_locks();
+                        self.refresh_all_floors_auto_vertex_locks();
                         self.live_drift = None;
                         self.commit_snapshot(before, fl.clone(), fl);
                         return Ok(Some(Toast::info(
@@ -7914,7 +7933,7 @@ impl EditorState {
         if let Some(m) = self.project.footprint_mut(fp_id) {
             m.geometry = new_geom;
         }
-        self.refresh_active_floor_auto_vertex_locks();
+        self.refresh_all_floors_auto_vertex_locks();
         self.live_drift = drift;
         self.commit_snapshot(before, fl.clone(), fl);
 
@@ -9136,7 +9155,7 @@ impl EditorState {
     pub fn begin_media_placement(
         &mut self,
         name: String,
-        png_base64: String,
+        png_base64: impl Into<SharedStr>,
         px_w: u32,
         px_h: u32,
     ) {
@@ -9159,7 +9178,7 @@ impl EditorState {
         let (w_m, h_m) = self.viewport_scaled_media_size(px_w, px_h);
         self.media_place_preview = Some(MediaPlacePreview {
             name,
-            png_base64,
+            png_base64: png_base64.into(),
             px_w,
             px_h,
             center_world: center,
