@@ -6,7 +6,8 @@
 
 use crate::color::{normalize_hex, MAX_PALETTE, MAX_RECENTS};
 use crate::geometry::{
-    closest_point_on_segment, move_wall_to_plane, multiline_text_metrics, normalize_angle_rad,
+    closest_point_on_segment, move_poly_walls_to_planes, move_wall_to_plane,
+    multiline_text_metrics, normalize_angle_rad,
     point_in_rect, polygon_area, polygon_is_simple, polyline_segment_intersects_existing,
     project_point_to_segment, rotate_pt, segment_intersects_rect, shared_collinear_overlap,
     signed_polygon_area, snap_angle_45, solve_poly_or_tri_single_wall_to_area,
@@ -1441,8 +1442,8 @@ impl EditorState {
                     if elen <= 1e-6 {
                         continue;
                     }
-                    let (_, t, d) = project_point_to_segment(pt, a, b);
-                    if d <= TOL && t > 1e-4 && t < 1.0 - 1e-4 {
+                    let (proj, _t, d) = project_point_to_segment(pt, a, b);
+                    if d <= TOL && proj.dist(a) > 1e-6 && proj.dist(b) > 1e-6 {
                         let mut ux = (b.x - a.x) / elen;
                         let mut uy = (b.y - a.y) / elen;
                         if uy < -1e-9 || (uy.abs() <= 1e-9 && ux < 0.0) {
@@ -3136,35 +3137,132 @@ impl EditorState {
         skip_fp_id: Option<&str>,
         overrides: &mut HashMap<String, ShapeGeometry>,
     ) -> Result<(), String> {
-        for wref in component {
-            if skip_fp_id == Some(wref.fp_id.as_str()) {
-                continue;
+        self.solve_coupled_wall_planes(
+            pre_snapshot,
+            &[(component, target_plane_pt)],
+            skip_fp_id,
+            overrides,
+        )
+    }
+
+    /// Solve one or more simultaneous coupled wall-plane moves across all affected rooms starting
+    /// from `pre_snapshot`, grouping all moved edges per footprint so multi-wall corner drags
+    /// (e.g., `G4`/`G5`) and collinear multi-seam planes (`G1`/`G2`/`G3`) solve atomically in one
+    /// area-lock pass rather than failing on an intermediate single-wall step.
+    fn solve_coupled_wall_planes(
+        &self,
+        pre_snapshot: &Project,
+        planes: &[(&[WallRef], Vec2)],
+        skip_fp_id: Option<&str>,
+        overrides: &mut HashMap<String, ShapeGeometry>,
+    ) -> Result<(), String> {
+        let mut grouped: Vec<(String, Vec<(usize, Vec2)>)> = Vec::new();
+        for &(component, target_plane_pt) in planes {
+            for wref in component {
+                if skip_fp_id == Some(wref.fp_id.as_str()) {
+                    continue;
+                }
+                if let Some((_, edges)) = grouped.iter_mut().find(|(id, _)| id == &wref.fp_id) {
+                    if !edges.iter().any(|(e, _)| *e == wref.edge_index) {
+                        edges.push((wref.edge_index, target_plane_pt));
+                    }
+                } else {
+                    grouped.push((wref.fp_id.clone(), vec![(wref.edge_index, target_plane_pt)]));
+                }
             }
-            let Some(fp_orig) = pre_snapshot.footprint(&wref.fp_id) else {
+        }
+
+        for (fp_id, edge_targets) in grouped {
+            let Some(fp_orig) = pre_snapshot.footprint(&fp_id) else {
                 continue;
             };
-            let base_geom = overrides
-                .get(&wref.fp_id)
+            let mut base_geom = overrides
+                .get(&fp_id)
                 .cloned()
                 .unwrap_or_else(|| fp_orig.geometry.clone());
             let target_area = fp_orig
                 .area_target
                 .unwrap_or_else(|| fp_orig.geometry.area());
-            let frozen_ortho =
-                self.room_has_ortho_glued_wall(&wref.fp_id, wref.edge_index, &base_geom);
-            let frozen_edges = self.frozen_edges_mask(&wref.fp_id, &[wref.edge_index]);
-            let next_geom = move_wall_to_plane(
-                &base_geom,
-                wref.edge_index,
-                target_plane_pt,
-                fp_orig.area_lock,
-                target_area,
-                frozen_ortho,
-                frozen_edges,
-                &fp_orig.vertex_locks,
-                &fp_orig.label,
-            )?;
-            overrides.insert(wref.fp_id.clone(), next_geom);
+            let moved_edges: Vec<usize> = edge_targets.iter().map(|&(e, _)| e).collect();
+
+            if let ShapeGeometry::Poly { ref pts } = base_geom {
+                let effective_locks = self.effective_vertex_locks_with_stationary_glues(
+                    &fp_id,
+                    &base_geom,
+                    &fp_orig.vertex_locks,
+                    &moved_edges,
+                );
+                let next_geom = move_poly_walls_to_planes(
+                    pts,
+                    &edge_targets,
+                    fp_orig.area_lock,
+                    target_area,
+                    &effective_locks,
+                    &fp_orig.label,
+                )?;
+                overrides.insert(fp_id, next_geom);
+            } else {
+                let frozen_edges = self.frozen_edges_mask(&fp_id, &moved_edges);
+                let effective_locks = if matches!(base_geom, ShapeGeometry::Tri { .. }) {
+                    self.effective_vertex_locks_with_stationary_glues(
+                        &fp_id,
+                        &base_geom,
+                        &fp_orig.vertex_locks,
+                        &moved_edges,
+                    )
+                } else {
+                    fp_orig.vertex_locks.clone()
+                };
+                // When 2+ edges of a locked Rect/L/Tri move simultaneously, check if applying all
+                // wall moves together already satisfies `target_area` before rejecting sequentially.
+                if fp_orig.area_lock && edge_targets.len() >= 2 {
+                    let mut unlocked_geom = base_geom.clone();
+                    let mut all_ok = true;
+                    for &(edge_index, target_plane_pt) in &edge_targets {
+                        let frozen_ortho =
+                            self.room_has_ortho_glued_wall(&fp_id, edge_index, &unlocked_geom);
+                        match move_wall_to_plane(
+                            &unlocked_geom,
+                            edge_index,
+                            target_plane_pt,
+                            false,
+                            target_area,
+                            frozen_ortho,
+                            frozen_edges,
+                            &effective_locks,
+                            &fp_orig.label,
+                        ) {
+                            Ok(g) => unlocked_geom = g,
+                            Err(_) => {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_ok
+                        && (unlocked_geom.area() - target_area).abs() <= AREA_EPS * 5.0
+                    {
+                        overrides.insert(fp_id, unlocked_geom);
+                        continue;
+                    }
+                }
+                for (edge_index, target_plane_pt) in edge_targets {
+                    let frozen_ortho =
+                        self.room_has_ortho_glued_wall(&fp_id, edge_index, &base_geom);
+                    base_geom = move_wall_to_plane(
+                        &base_geom,
+                        edge_index,
+                        target_plane_pt,
+                        fp_orig.area_lock,
+                        target_area,
+                        frozen_ortho,
+                        frozen_edges,
+                        &effective_locks,
+                        &fp_orig.label,
+                    )?;
+                }
+                overrides.insert(fp_id, base_geom);
+            }
         }
         Ok(())
     }
@@ -5302,28 +5400,52 @@ impl EditorState {
                                             projected
                                         };
 
+                                        // Intersect raw vertex locks with EVERY glued wall on `fp_id`
+                                        // (including `glued_edges[0]` itself!) so compensating
+                                        // endpoints on glued walls slide strictly along their glued
+                                        // wall line instead of tilting off the wall and failing
+                                        // `verify_glues_intact`!
+                                        let effective_locks = self
+                                            .effective_vertex_locks_with_stationary_glues(
+                                                fp_id,
+                                                g0,
+                                                &vertex_locks,
+                                                &[],
+                                            );
+
                                         // Keep the sliding vertex on the valid side of the glued edge's
-                                        // opposite endpoint (minimum edge length 0.10 m) so fast drags stop
-                                        // cleanly rather than inverting the wall.
+                                        // opposite endpoint (minimum edge length 0.10 m) whenever that
+                                        // opposite endpoint is stationary (`!locked` or `Fixed`), so
+                                        // fast drags stop cleanly rather than inverting the wall.
                                         if !shift_pins_to_origin {
-                                            let other_v = if glued_edges[0] == vi {
-                                                pts0[(vi + 1) % pts0.len()]
+                                            let other_idx = if glued_edges[0] == vi {
+                                                (vi + 1) % pts0.len()
                                             } else {
-                                                pts0[(vi + pts0.len() - 1) % pts0.len()]
+                                                (vi + pts0.len() - 1) % pts0.len()
                                             };
-                                            let o_len = v0.dist(other_v);
-                                            if o_len > 1e-6 {
-                                                let out_dir = Vec2::new(
-                                                    (v0.x - other_v.x) / o_len,
-                                                    (v0.y - other_v.y) / o_len,
-                                                );
-                                                let s_from_other = (slide_pt.x - other_v.x) * out_dir.x
-                                                    + (slide_pt.y - other_v.y) * out_dir.y;
-                                                if s_from_other < 0.10 {
-                                                    slide_pt = Vec2::new(
-                                                        other_v.x + out_dir.x * 0.10,
-                                                        other_v.y + out_dir.y * 0.10,
+                                            let other_stationary = !locked
+                                                || effective_locks
+                                                    .get(other_idx)
+                                                    .copied()
+                                                    .unwrap_or(VertexLock::Unlocked)
+                                                    == VertexLock::Fixed;
+                                            if other_stationary {
+                                                let other_v = pts0[other_idx];
+                                                let o_len = v0.dist(other_v);
+                                                if o_len > 1e-6 {
+                                                    let out_dir = Vec2::new(
+                                                        (v0.x - other_v.x) / o_len,
+                                                        (v0.y - other_v.y) / o_len,
                                                     );
+                                                    let s_from_other = (slide_pt.x - other_v.x)
+                                                        * out_dir.x
+                                                        + (slide_pt.y - other_v.y) * out_dir.y;
+                                                    if s_from_other < 0.10 {
+                                                        slide_pt = Vec2::new(
+                                                            other_v.x + out_dir.x * 0.10,
+                                                            other_v.y + out_dir.y * 0.10,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -5350,7 +5472,7 @@ impl EditorState {
                                                             &proposed,
                                                             prev_v,
                                                             &fm,
-                                                            &vertex_locks,
+                                                            &effective_locks,
                                                             target_area,
                                                             0.05,
                                                         );
@@ -5384,7 +5506,7 @@ impl EditorState {
                                                             &proposed,
                                                             prev_p,
                                                             &fm,
-                                                            &vertex_locks,
+                                                            &effective_locks,
                                                             target_area,
                                                             MIN_POLY_AREA,
                                                         );
@@ -5852,28 +5974,30 @@ impl EditorState {
                                 "Locked area on '{primary_label}' prevents moving glued wall"
                             ));
                         } else {
-                            // Propagate every moved glued wall plane to all glued partner rooms, then
-                            // verify EVERY glue touching any affected room remains strictly collinear!
+                            // Propagate all moved glued wall planes simultaneously to all glued
+                            // partner rooms so multi-wall corner drags (e.g. G4/G5) solve jointly
+                            // instead of failing on an intermediate single-wall step!
                             let mut solved: HashMap<String, ShapeGeometry> = HashMap::new();
                             solved.insert(fp_id.clone(), res.geometry.clone());
-                            let mut err_msg: Option<String> = None;
-                            for (e_idx, comp) in &coupled_components {
-                                let Some((a1, b1)) = res.geometry.wall_edge(*e_idx) else {
-                                    continue;
-                                };
-                                let plane_pt =
-                                    Vec2::new((a1.x + b1.x) * 0.5, (a1.y + b1.y) * 0.5);
-                                if let Err(msg) = self.solve_coupled_wall_plane(
+                            let plane_list: Vec<(&[WallRef], Vec2)> = coupled_components
+                                .iter()
+                                .filter_map(|(e_idx, comp)| {
+                                    res.geometry.wall_edge(*e_idx).map(|(a1, b1)| {
+                                        (
+                                            comp.as_slice(),
+                                            Vec2::new((a1.x + b1.x) * 0.5, (a1.y + b1.y) * 0.5),
+                                        )
+                                    })
+                                })
+                                .collect();
+                            let mut err_msg: Option<String> = self
+                                .solve_coupled_wall_planes(
                                     pre_snapshot,
-                                    comp,
-                                    plane_pt,
+                                    &plane_list,
                                     Some(fp_id.as_str()),
                                     &mut solved,
-                                ) {
-                                    err_msg = Some(msg);
-                                    break;
-                                }
-                            }
+                                )
+                                .err();
                             if err_msg.is_none()
                                 && let Err(msg) = self.verify_glues_intact(
                                     pre_snapshot,
@@ -7800,6 +7924,12 @@ impl EditorState {
                     target_pt.y = ny;
                 }
                 if locked {
+                    let effective_locks = self.effective_vertex_locks_with_stationary_glues(
+                        fp_id,
+                        &fp.geometry,
+                        &fp.vertex_locks,
+                        &[],
+                    );
                     let mut proposed = orig_v.to_vec();
                     proposed[index] = target_pt;
                     let mut fm = [false; 3];
@@ -7808,7 +7938,7 @@ impl EditorState {
                         &orig_v,
                         &proposed,
                         &fm,
-                        &fp.vertex_locks,
+                        &effective_locks,
                         target_area,
                         0.05,
                     );

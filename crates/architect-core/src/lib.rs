@@ -10940,6 +10940,380 @@ mod tests {
     }
 
     #[test]
+    fn area_locked_glued_wall_vertex_slides_smoothly_when_other_endpoint_is_unlocked() {
+        use crate::model::{VertexLock, WallRef};
+
+        // Reproduces exact Room 80 (area-locked triangle) + Room 76 (glued rect) scenario:
+        // - Top apex is Fixed; bottom-left is Unlocked (extends past rect); bottom-right sits on
+        //   rect's top edge (auto-inferred AxisX); bottom edge (edge 0: v0 -> v1) is glued to rect's
+        //   North wall (edge 0).
+        let mut proj = Project::new_empty("GluedAxisVertexDrag");
+        let rect = Footprint::new(
+            "Room 76",
+            ShapeGeometry::Rect {
+                x: 20.0,
+                y: 23.5,
+                w: 52.17,
+                h: 37.39,
+                rotation: 0.0,
+            },
+        );
+        let mut tri = Footprint::new(
+            "Room 80",
+            ShapeGeometry::Tri {
+                v: [
+                    Vec2::new(0.0, 23.5),   // v0: bottom-left (Unlocked)
+                    Vec2::new(39.03, 23.5), // v1: bottom-right (AxisX on rect's top wall)
+                    Vec2::new(6.0, 0.0),    // v2: top apex (Fixed)
+                ],
+            },
+        );
+        let target_area = tri.geometry.area();
+        tri.area_lock = true;
+        tri.area_target = Some(target_area);
+        let (rect_id, tri_id) = (rect.id.clone(), tri.id.clone());
+        let pr_rect = Presence::new(&rect_id, PresenceRole::Occupied);
+        let pr_tri = Presence::new(&tri_id, PresenceRole::Occupied);
+        let pr_tri_id = pr_tri.id.clone();
+        proj.footprints.extend([rect, tri]);
+        proj.floors[0].rooms.extend([pr_rect, pr_tri]);
+
+        let mut ed = EditorState::open(proj);
+        ed.glue_walls(
+            WallRef {
+                fp_id: tri_id.clone(),
+                edge_index: 0,
+            },
+            WallRef {
+                fp_id: rect_id.clone(),
+                edge_index: 0,
+            },
+        )
+        .unwrap();
+        // Set top apex to manual Fixed; bottom-left is auto Unlocked, bottom-right is auto AxisX.
+        ed.set_vertex_lock(&tri_id, 2, VertexLock::Fixed);
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(0), VertexLock::Unlocked);
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(1), VertexLock::AxisX);
+        assert_eq!(ed.project.footprint(&tri_id).unwrap().vertex_lock(2), VertexLock::Fixed);
+
+        let settings = AppSettings {
+            snap: false,
+            ..AppSettings::default()
+        };
+        ed.select_presence(&pr_tri_id, false);
+        let vp = ed.viewport();
+
+        // 1. Drag bottom-right vertex (AxisX) to the RIGHT by +8 m along the glued wall.
+        let (sx0, sy0) = vp.w2s(Vec2::new(39.03, 23.5));
+        let (sx_right, sy_right) = vp.w2s(Vec2::new(47.03, 23.5));
+        ed.pointer_down(f64::from(sx0), f64::from(sy0), false, false, &settings);
+        ed.pointer_move(f64::from(sx_right), f64::from(sy_right), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "dragging AxisX vertex on glued wall should succeed without glue conflict, got {:?}",
+            ed.glue_drag_warning
+        );
+        let v_after_right = match ed.project.footprint(&tri_id).unwrap().geometry {
+            ShapeGeometry::Tri { v } => v,
+            _ => unreachable!(),
+        };
+        assert!((v_after_right[1].x - 47.03).abs() < 1e-2, "v1 should move to x=47.03, got {:?}", v_after_right[1]);
+        assert!((v_after_right[1].y - 23.5).abs() < 1e-4, "v1 must stay on glued wall y=23.5");
+        assert!((v_after_right[0].x - 8.0).abs() < 1e-2, "v0 must slide horizontally +8m to x=8.0, got {:?}", v_after_right[0]);
+        assert!((v_after_right[0].y - 23.5).abs() < 1e-4, "v0 must stay on glued wall y=23.5");
+        assert!(v_after_right[2].dist(Vec2::new(6.0, 0.0)) < 1e-6, "Fixed apex must not move");
+        assert!((ed.project.footprint(&tri_id).unwrap().geometry.area() - target_area).abs() <= AREA_EPS * 5.0);
+
+        // 2. Continue dragging bottom-right vertex far LEFT past v0's pre-drag x=0 -> still slides cleanly!
+        let (sx_far_left, sy_far_left) = vp.w2s(Vec2::new(-5.0, 23.5));
+        ed.pointer_move(f64::from(sx_far_left), f64::from(sy_far_left), &settings);
+        assert!(ed.glue_drag_warning.is_none());
+        let v_after_left = match ed.project.footprint(&tri_id).unwrap().geometry {
+            ShapeGeometry::Tri { v } => v,
+            _ => unreachable!(),
+        };
+        assert!((v_after_left[1].x - (-5.0)).abs() < 1e-2);
+        assert!((v_after_left[0].x - (-44.03)).abs() < 1e-2);
+        assert!((v_after_left[0].y - 23.5).abs() < 1e-4);
+        assert!((ed.project.footprint(&tri_id).unwrap().geometry.area() - target_area).abs() <= AREA_EPS * 5.0);
+        ed.pointer_up();
+
+        // 3. Numeric TriVertex X edit on glued vertex also preserves area and glued wall collinearity!
+        ed.undo();
+        ed.apply_geometry_numeric(
+            &tri_id,
+            GeometryNumericEdit::TriVertex {
+                index: 1,
+                x: Some(45.03),
+                y: None,
+            },
+        )
+        .unwrap();
+        let v_num = match ed.project.footprint(&tri_id).unwrap().geometry {
+            ShapeGeometry::Tri { v } => v,
+            _ => unreachable!(),
+        };
+        assert!((v_num[1].x - 45.03).abs() < 1e-4);
+        assert!((v_num[0].x - 6.0).abs() < 1e-4);
+        assert!((v_num[0].y - 23.5).abs() < 1e-4);
+        assert!((ed.project.footprint(&tri_id).unwrap().geometry.area() - target_area).abs() <= AREA_EPS * 5.0);
+
+        // 4. Locking bottom-left Fixed removes all compensating DOF -> drag properly warns and refuses.
+        ed.undo();
+        ed.set_vertex_lock(&tri_id, 0, VertexLock::Fixed);
+        ed.pointer_down(f64::from(sx0), f64::from(sy0), false, false, &settings);
+        ed.pointer_move(f64::from(sx_right), f64::from(sy_right), &settings);
+        assert!(
+            ed.glue_drag_warning.is_some(),
+            "when all other vertices are Fixed, dragging glued vertex must warn"
+        );
+        ed.cancel_gesture();
+
+        // 5. Same fix works on an area-locked Free-Draw (`Poly`) room glued on its bottom wall!
+        let mut poly_proj = Project::new_empty("GluedPolyAxisVertexDrag");
+        let p_rect = Footprint::new(
+            "BaseRect",
+            ShapeGeometry::Rect {
+                x: 4.0,
+                y: 4.0,
+                w: 8.0,
+                h: 4.0,
+                rotation: 0.0,
+            },
+        );
+        let mut poly = Footprint::new(
+            "GluedPoly",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(0.0, 4.0), // v0: bottom-left (Unlocked)
+                    Vec2::new(8.0, 4.0), // v1: bottom-right (AxisX on rect top)
+                    Vec2::new(7.0, 0.0), // v2: top-right (Fixed)
+                    Vec2::new(1.0, 0.0), // v3: top-left (Fixed)
+                ],
+            },
+        );
+        let poly_target = poly.geometry.area();
+        poly.area_lock = true;
+        poly.area_target = Some(poly_target);
+        let (pr_id_r, poly_id) = (p_rect.id.clone(), poly.id.clone());
+        let pr_r = Presence::new(&pr_id_r, PresenceRole::Occupied);
+        let pr_p = Presence::new(&poly_id, PresenceRole::Occupied);
+        let pr_p_id = pr_p.id.clone();
+        poly_proj.footprints.extend([p_rect, poly]);
+        poly_proj.floors[0].rooms.extend([pr_r, pr_p]);
+
+        let mut ped = EditorState::open(poly_proj);
+        ped.glue_walls(
+            WallRef {
+                fp_id: poly_id.clone(),
+                edge_index: 0,
+            },
+            WallRef {
+                fp_id: pr_id_r.clone(),
+                edge_index: 0,
+            },
+        )
+        .unwrap();
+        ped.set_vertex_lock(&poly_id, 2, VertexLock::Fixed);
+        ped.set_vertex_lock(&poly_id, 3, VertexLock::Fixed);
+        ped.select_presence(&pr_p_id, false);
+        ped.enter_poly_vertex_edit(&poly_id);
+        let pvp = ped.viewport();
+        let (psx0, psy0) = pvp.w2s(Vec2::new(8.0, 4.0));
+        let (psx1, psy1) = pvp.w2s(Vec2::new(10.0, 4.0));
+        ped.pointer_down(f64::from(psx0), f64::from(psy0), false, false, &settings);
+        ped.pointer_move(f64::from(psx1), f64::from(psy1), &settings);
+        assert!(
+            ped.glue_drag_warning.is_none(),
+            "Free-Draw glued AxisX vertex drag should succeed cleanly, got {:?}",
+            ped.glue_drag_warning
+        );
+        let p_after = match &ped.project.footprint(&poly_id).unwrap().geometry {
+            ShapeGeometry::Poly { pts } => pts.clone(),
+            _ => unreachable!(),
+        };
+        assert!((p_after[1].x - 10.0).abs() < 1e-2);
+        assert!((p_after[1].y - 4.0).abs() < 1e-4);
+        assert!((p_after[0].x - 2.0).abs() < 1e-2);
+        assert!((p_after[0].y - 4.0).abs() < 1e-4);
+        assert!((ped.project.footprint(&poly_id).unwrap().geometry.area() - poly_target).abs() <= AREA_EPS * 5.0);
+        ped.pointer_up();
+    }
+
+    #[test]
+    fn multi_glued_area_locked_polygon_drags_all_glued_walls_with_unlocked_protruding_vertex() {
+        use crate::model::{VertexLock, WallRef};
+
+        // Reproduces the exact Room 83 + Room 84 + Room 85 8-vertex multi-glued layout:
+        // - Room 83 (top-left rect): (0, 0) -> (20, 15.71)
+        // - Room 84 (bottom-right rect): (20, 18.5) -> (42.5, 29.58)
+        // - Room 85 (8-vertex area-locked polygon wrapping Room 83 & Room 84):
+        //   v0=(20,0) [Fixed], v1=(42,0.5) [Unlocked], v2=(42.3,18.5) [Fixed],
+        //   v3=(20,18.5) [Fixed], v4=(20,31.0) [Unlocked! protrudes below Room 84],
+        //   v5=(0.5,29.5) [Unlocked], v6=(0,15.71) [Fixed], v7=(20,15.71) [Fixed]
+        // - 5 wall glues:
+        //   1) Room 85 edge 7 (v7->v0) <-> Room 83 East (edge 1)
+        //   2) Room 85 edge 6 (v6->v7) <-> Room 83 South (edge 2)
+        //   3) Room 85 edge 2 (v2->v3) <-> Room 84 North (edge 0)
+        //   4) Room 85 edge 3 (v3->v4) <-> Room 84 West (edge 3)
+        //   5) Room 83 East (edge 1)   <-> Room 84 West (edge 3)  (collinear separated vertical plane!)
+        let mut proj = Project::new_empty("Room85MultiGlue");
+        let r83 = Footprint::new(
+            "Room 83",
+            ShapeGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 20.0,
+                h: 15.71,
+                rotation: 0.0,
+            },
+        );
+        let r84 = Footprint::new(
+            "Room 84",
+            ShapeGeometry::Rect {
+                x: 20.0,
+                y: 18.5,
+                w: 22.5,
+                h: 11.08,
+                rotation: 0.0,
+            },
+        );
+        let mut r85 = Footprint::new(
+            "Room 85",
+            ShapeGeometry::Poly {
+                pts: vec![
+                    Vec2::new(20.0, 0.0),   // v0
+                    Vec2::new(42.0, 0.5),   // v1 (Unlocked)
+                    Vec2::new(42.3, 18.5),  // v2
+                    Vec2::new(20.0, 18.5),  // v3
+                    Vec2::new(20.0, 31.0),  // v4 (Unlocked — protrudes below Room 84 SW!)
+                    Vec2::new(0.5, 29.5),   // v5 (Unlocked)
+                    Vec2::new(0.0, 15.71),  // v6
+                    Vec2::new(20.0, 15.71), // v7
+                ],
+            },
+        );
+        let target_area = r85.geometry.area();
+        r85.area_lock = true;
+        r85.area_target = Some(target_area);
+        let (id83, id84, id85) = (r83.id.clone(), r84.id.clone(), r85.id.clone());
+        let pr83 = Presence::new(&id83, PresenceRole::Occupied);
+        let pr84 = Presence::new(&id84, PresenceRole::Occupied);
+        let pr85 = Presence::new(&id85, PresenceRole::Occupied);
+        let pr84_id = pr84.id.clone();
+        proj.footprints.extend([r83, r84, r85]);
+        proj.floors[0].rooms.extend([pr83, pr84, pr85]);
+
+        let mut ed = EditorState::open(proj);
+        ed.glue_walls(
+            WallRef { fp_id: id85.clone(), edge_index: 7 },
+            WallRef { fp_id: id83.clone(), edge_index: 1 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: id85.clone(), edge_index: 6 },
+            WallRef { fp_id: id83.clone(), edge_index: 2 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: id85.clone(), edge_index: 2 },
+            WallRef { fp_id: id84.clone(), edge_index: 0 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: id85.clone(), edge_index: 3 },
+            WallRef { fp_id: id84.clone(), edge_index: 3 },
+        )
+        .unwrap();
+        ed.glue_walls(
+            WallRef { fp_id: id83.clone(), edge_index: 1 },
+            WallRef { fp_id: id84.clone(), edge_index: 3 },
+        )
+        .unwrap();
+
+        // Confirm v4 (bottom-middle) is genuinely Unlocked while v0,v2,v3,v6,v7 are Fixed.
+        ed.set_vertex_lock(&id85, 2, VertexLock::Fixed);
+        assert_eq!(ed.project.footprint(&id85).unwrap().vertex_lock(4), VertexLock::Unlocked);
+        assert_eq!(ed.project.footprint(&id85).unwrap().vertex_lock(1), VertexLock::Unlocked);
+        assert_eq!(ed.project.footprint(&id85).unwrap().vertex_lock(5), VertexLock::Unlocked);
+
+        let settings = AppSettings {
+            snap: false,
+            ..AppSettings::default()
+        };
+        let vp = ed.viewport();
+
+        // 1. Direct GlueWallDrag on Room 84 North <-> Room 85 horizontal seam (y=18.5 -> y=24.5):
+        //    must succeed even with v4 Unlocked, keeping v4 strictly on x=20.0!
+        let (sx_seam, sy_seam) = vp.w2s(Vec2::new(31.0, 18.5));
+        let (sx_drag, sy_drag) = vp.w2s(Vec2::new(31.0, 24.5));
+        ed.pointer_down(f64::from(sx_seam), f64::from(sy_seam), false, false, &settings);
+        ed.pointer_move(f64::from(sx_drag), f64::from(sy_drag), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "GlueWallDrag on Room 84<->Room 85 horizontal wall must succeed with v4 Unlocked, got {:?}",
+            ed.glue_drag_warning
+        );
+        let pts_h = match &ed.project.footprint(&id85).unwrap().geometry {
+            ShapeGeometry::Poly { pts } => pts.clone(),
+            _ => unreachable!(),
+        };
+        assert!((pts_h[2].y - 24.5).abs() < 0.05 && (pts_h[3].y - 24.5).abs() < 0.05);
+        assert!((pts_h[4].x - 20.0).abs() < 1e-4, "v4 must stay strictly on glued vertical wall x=20, got {:?}", pts_h[4]);
+        assert!((ed.project.footprint(&id85).unwrap().geometry.area() - target_area).abs() <= AREA_EPS * 5.0);
+        ed.pointer_up();
+
+        // 2. Undo, then drag the shared multi-collinear VERTICAL glued plane (Room 83 East +
+        //    Room 85 edges 7 & 3 + Room 84 West) from x=20.0 -> x=23.0 with v4 still Unlocked!
+        assert!(ed.undo().is_some());
+        let (sx_vseam, sy_vseam) = vp.w2s(Vec2::new(20.0, 8.0));
+        let (sx_vdrag, sy_vdrag) = vp.w2s(Vec2::new(23.0, 8.0));
+        ed.pointer_down(f64::from(sx_vseam), f64::from(sy_vseam), false, false, &settings);
+        ed.pointer_move(f64::from(sx_vdrag), f64::from(sy_vdrag), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "GlueWallDrag on collinear vertical plane (2 edges on Room 85) must succeed, got {:?}",
+            ed.glue_drag_warning
+        );
+        let pts_v = match &ed.project.footprint(&id85).unwrap().geometry {
+            ShapeGeometry::Poly { pts } => pts.clone(),
+            _ => unreachable!(),
+        };
+        for &vi in &[0usize, 7, 3, 4] {
+            assert!(
+                (pts_v[vi].x - 23.0).abs() < 0.05,
+                "vertical plane vertex v{vi} should move to x=23.0, got {:?}",
+                pts_v[vi]
+            );
+        }
+        assert!((pts_v[6].y - 15.71).abs() < 1e-4 && (pts_v[7].y - 15.71).abs() < 1e-4);
+        assert!((pts_v[2].y - 18.5).abs() < 1e-4 && (pts_v[3].y - 18.5).abs() < 1e-4);
+        assert!((ed.project.footprint(&id85).unwrap().geometry.area() - target_area).abs() <= AREA_EPS * 5.0);
+        ed.pointer_up();
+
+        // 3. Undo, then select Room 84 and drag its North handle directly via Resize -> propagates
+        //    through solve_coupled_wall_plane cleanly with v4 still Unlocked!
+        assert!(ed.undo().is_some());
+        ed.select_presence(&pr84_id, false);
+        let (sx_n, sy_n) = vp.w2s(Vec2::new(31.25, 18.5));
+        let (sx_n2, sy_n2) = vp.w2s(Vec2::new(31.25, 22.5));
+        ed.pointer_down(f64::from(sx_n), f64::from(sy_n), false, false, &settings);
+        ed.pointer_move(f64::from(sx_n2), f64::from(sy_n2), &settings);
+        assert!(
+            ed.glue_drag_warning.is_none(),
+            "Resizing Room 84 North handle coupled to Room 85 must succeed with v4 Unlocked, got {:?}",
+            ed.glue_drag_warning
+        );
+        let pts_r = match &ed.project.footprint(&id85).unwrap().geometry {
+            ShapeGeometry::Poly { pts } => pts.clone(),
+            _ => unreachable!(),
+        };
+        assert!((pts_r[4].x - 20.0).abs() < 1e-4);
+        assert!((ed.project.footprint(&id85).unwrap().geometry.area() - target_area).abs() <= AREA_EPS * 5.0);
+        ed.pointer_up();
+    }
+
+    #[test]
     #[ignore]
     fn write_edge_case_showcase_projects_to_local_store() {
         use crate::model::edge_case_showcase_projects;

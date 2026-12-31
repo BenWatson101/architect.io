@@ -243,21 +243,24 @@ pub fn segments_intersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
     let o3 = orient(c, d, a);
     let o4 = orient(c, d, b);
 
-    if (o1 > EPS && o2 < -EPS || o1 < -EPS && o2 > EPS)
-        && (o3 > EPS && o4 < -EPS || o3 < -EPS && o4 > EPS)
+    let ab_eps = EPS * a.dist(b).max(1.0);
+    let cd_eps = EPS * c.dist(d).max(1.0);
+
+    if (o1 > ab_eps && o2 < -ab_eps || o1 < -ab_eps && o2 > ab_eps)
+        && (o3 > cd_eps && o4 < -cd_eps || o3 < -cd_eps && o4 > cd_eps)
     {
         return true;
     }
-    if o1.abs() <= EPS && on_segment_bbox(c, a, b, EPS) {
+    if o1.abs() <= ab_eps && on_segment_bbox(c, a, b, EPS) {
         return true;
     }
-    if o2.abs() <= EPS && on_segment_bbox(d, a, b, EPS) {
+    if o2.abs() <= ab_eps && on_segment_bbox(d, a, b, EPS) {
         return true;
     }
-    if o3.abs() <= EPS && on_segment_bbox(a, c, d, EPS) {
+    if o3.abs() <= cd_eps && on_segment_bbox(a, c, d, EPS) {
         return true;
     }
-    if o4.abs() <= EPS && on_segment_bbox(b, c, d, EPS) {
+    if o4.abs() <= cd_eps && on_segment_bbox(b, c, d, EPS) {
         return true;
     }
     false
@@ -464,6 +467,51 @@ pub fn polygon_is_simple(pts: &[Vec2]) -> bool {
 #[inline]
 fn true_false() -> bool {
     false
+}
+
+/// Fast `O(n)` local simplicity check when moving ONLY vertex `idx` to `new_pt` inside an
+/// already-simple polygon `pts` (matches `polygon_is_simple`'s `1e-3` min edge length,
+/// 180° fold-back guard, and non-adjacent intersection rules without re-testing untouched pairs).
+fn vertex_move_is_locally_simple(pts: &[Vec2], idx: usize, new_pt: Vec2) -> bool {
+    let n = pts.len();
+    if n < 3 || idx >= n || !new_pt.is_finite() {
+        return false;
+    }
+    let prev_i = (idx + n - 1) % n;
+    let next_i = (idx + 1) % n;
+    let prev2_i = (idx + n - 2) % n;
+    let next2_i = (idx + 2) % n;
+    let prev = pts[prev_i];
+    let next = pts[next_i];
+
+    if prev.dist(new_pt) < 1e-3 || new_pt.dist(next) < 1e-3 {
+        return false;
+    }
+    if adjacent_segments_overlap(pts[prev2_i], prev, new_pt)
+        || adjacent_segments_overlap(prev, new_pt, next)
+        || adjacent_segments_overlap(new_pt, next, pts[next2_i])
+    {
+        return false;
+    }
+
+    // Check only the two incident edges `(prev_i -> idx)` and `(idx -> next_i)` against all
+    // non-adjacent edges in the ring.
+    let e_in = prev_i;
+    let e_out = idx;
+    for j in 0..n {
+        let j_next = (j + 1) % n;
+        let c = pts[j];
+        let d = pts[j_next];
+        // Against incoming edge `(prev -> new_pt)` (edge index `e_in`): skip `e_in` and its two neighbors
+        if j != e_in && j != e_out && j != prev2_i && segments_intersect(prev, new_pt, c, d) {
+            return false;
+        }
+        // Against outgoing edge `(new_pt -> next)` (edge index `e_out`): skip `e_out` and its two neighbors
+        if j != e_out && j != e_in && j != next_i && segments_intersect(new_pt, next, c, d) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Checks if appending segment `(pts.last() -> next_pt)` to an open polyline would
@@ -3311,14 +3359,15 @@ pub fn move_wall_to_plane(
                 }
                 let adir = Vec2::new(adj.x / alen, adj.y / alen);
                 let cross = adir.x * e_dir.y - adir.y * e_dir.x;
-                if cross.abs() > 0.15 {
+                if cross.abs() > 1e-4 {
                     let dx = line_p.x - other.x;
                     let dy = line_p.y - other.y;
                     let t = (dx * e_dir.y - dy * e_dir.x) / cross;
-                    Vec2::new(other.x + adir.x * t, other.y + adir.y * t)
-                } else {
-                    Vec2::new(cur.x + n.x * delta, cur.y + n.y * delta)
+                    if t.is_finite() {
+                        return Vec2::new(other.x + adir.x * t, other.y + adir.y * t);
+                    }
                 }
+                Vec2::new(cur.x + n.x * delta, cur.y + n.y * delta)
             };
 
             let a1 = slide_endpoint(c, a);
@@ -3375,78 +3424,201 @@ pub fn move_wall_to_plane(
             }
             Ok(cand)
         }
-        ShapeGeometry::Poly { pts } => {
-            let n = pts.len();
-            if n < 3 || edge_index >= n {
-                return Err("Invalid polygon edge index".into());
+        ShapeGeometry::Poly { pts } => move_poly_walls_to_plane(
+            pts,
+            &[edge_index],
+            target_plane_pt,
+            locked,
+            target_area,
+            vertex_locks,
+            room_label,
+        ),
+        ShapeGeometry::Circle { .. } => Err("Circles cannot be glued".into()),
+    }
+}
+
+/// Move one or more collinear glued edges (`edge_indices`) of a Free-Draw polygon (`Poly`) to
+/// `target_plane_pt` in a single unified pass, sliding moved endpoints along their adjacent
+/// non-moved walls and running the area-lock solver ONCE with all moved endpoints fixed and all
+/// stationary glued edges respected via `vertex_locks`.
+#[allow(clippy::too_many_arguments)]
+pub fn move_poly_walls_to_plane(
+    pts: &[Vec2],
+    edge_indices: &[usize],
+    target_plane_pt: Vec2,
+    locked: bool,
+    target_area: f64,
+    vertex_locks: &[VertexLock],
+    room_label: &str,
+) -> Result<ShapeGeometry, String> {
+    let edge_targets: Vec<(usize, Vec2)> = edge_indices
+        .iter()
+        .map(|&e| (e, target_plane_pt))
+        .collect();
+    move_poly_walls_to_planes(
+        pts,
+        &edge_targets,
+        locked,
+        target_area,
+        vertex_locks,
+        room_label,
+    )
+}
+
+/// Move one or more glued edges (`edge_targets = [(edge_index, target_plane_pt), ...]`) of a
+/// Free-Draw polygon (`Poly`) simultaneously in a single unified pass:
+/// - Endpoints shared by two non-parallel moved edges are placed at the exact intersection of
+///   the two target wall planes (enabling simultaneous 2-wall corner drags such as `G4`/`G5`).
+/// - Endpoints shared by two collinear moved edges translate along the shared plane normal.
+/// - Endpoints touching one moved edge and one non-moved edge slide along the non-moved edge.
+/// - The area-lock solver runs ONCE after all moved planes are positioned.
+#[allow(clippy::too_many_arguments)]
+pub fn move_poly_walls_to_planes(
+    pts: &[Vec2],
+    edge_targets: &[(usize, Vec2)],
+    locked: bool,
+    target_area: f64,
+    vertex_locks: &[VertexLock],
+    room_label: &str,
+) -> Result<ShapeGeometry, String> {
+    let n = pts.len();
+    if n < 3 || edge_targets.is_empty() || edge_targets.iter().any(|&(e, _)| e >= n) {
+        return Err("Invalid polygon edge index".into());
+    }
+    let dot = |a: Vec2, b: Vec2| a.x * b.x + a.y * b.y;
+    let sub = |a: Vec2, b: Vec2| Vec2::new(a.x - b.x, a.y - b.y);
+    let lock_err = || format!("Locked area on '{room_label}' prevents moving glued wall");
+    let min_err = || format!("Glued room '{room_label}' reached minimum dimension");
+
+    // Precompute each moved edge's target line `(line_p, e_dir, normal, delta)`.
+    struct EdgePlane {
+        line_p: Vec2,
+        e_dir: Vec2,
+        normal: Vec2,
+        delta: f64,
+    }
+    let mut planes: Vec<Option<EdgePlane>> = (0..n).map(|_| None).collect();
+    for &(edge_index, target_plane_pt) in edge_targets {
+        let a = pts[edge_index];
+        let b = pts[(edge_index + 1) % n];
+        let elen = a.dist(b);
+        if elen <= 1e-6 {
+            return Err(min_err());
+        }
+        let e_dir = Vec2::new((b.x - a.x) / elen, (b.y - a.y) / elen);
+        let normal = Vec2::new(-e_dir.y, e_dir.x);
+        let delta = dot(sub(target_plane_pt, a), normal);
+        let line_p = Vec2::new(a.x + normal.x * delta, a.y + normal.y * delta);
+        planes[edge_index] = Some(EdgePlane {
+            line_p,
+            e_dir,
+            normal,
+            delta,
+        });
+    }
+
+    let slide_along_adj = |other: Vec2, cur: Vec2, pl: &EdgePlane| -> Vec2 {
+        let adj = sub(cur, other);
+        let alen = adj.x.hypot(adj.y);
+        if alen <= 1e-6 {
+            return Vec2::new(cur.x + pl.normal.x * pl.delta, cur.y + pl.normal.y * pl.delta);
+        }
+        let adir = Vec2::new(adj.x / alen, adj.y / alen);
+        let cross = adir.x * pl.e_dir.y - adir.y * pl.e_dir.x;
+        if cross.abs() > 1e-4 {
+            let dx = pl.line_p.x - other.x;
+            let dy = pl.line_p.y - other.y;
+            let t = (dx * pl.e_dir.y - dy * pl.e_dir.x) / cross;
+            if t.is_finite() {
+                return Vec2::new(other.x + adir.x * t, other.y + adir.y * t);
             }
+        }
+        Vec2::new(cur.x + pl.normal.x * pl.delta, cur.y + pl.normal.y * pl.delta)
+    };
+
+    let mut next_pts = pts.to_vec();
+    let mut fixed_mask = vec![false; n];
+
+    for v in 0..n {
+        let prev_e = (v + n - 1) % n;
+        let next_e = v;
+        match (&planes[prev_e], &planes[next_e]) {
+            (Some(p1), Some(p2)) => {
+                // Vertex `v` is shared by TWO moved edges: intersect their target planes if
+                // non-parallel (corner drag), or translate along normal if collinear!
+                let cross = p1.e_dir.x * p2.e_dir.y - p1.e_dir.y * p2.e_dir.x;
+                if cross.abs() > 1e-4 {
+                    let dx = p2.line_p.x - p1.line_p.x;
+                    let dy = p2.line_p.y - p1.line_p.y;
+                    let t = (dx * p2.e_dir.y - dy * p2.e_dir.x) / cross;
+                    if t.is_finite() {
+                        next_pts[v] = Vec2::new(
+                            p1.line_p.x + t * p1.e_dir.x,
+                            p1.line_p.y + t * p1.e_dir.y,
+                        );
+                    } else {
+                        return Err(min_err());
+                    }
+                } else {
+                    next_pts[v] = Vec2::new(
+                        pts[v].x + p1.normal.x * p1.delta,
+                        pts[v].y + p1.normal.y * p1.delta,
+                    );
+                }
+                fixed_mask[v] = true;
+            }
+            (Some(pl), None) => {
+                // Incoming edge `prev_e` moved, outgoing edge `v -> next_v` is non-moved
+                let next_v = (v + 1) % n;
+                next_pts[v] = slide_along_adj(pts[next_v], pts[v], pl);
+                fixed_mask[v] = true;
+            }
+            (None, Some(pl)) => {
+                // Outgoing edge `v -> next_v` moved, incoming edge `prev_v -> v` is non-moved
+                let prev_v = (v + n - 1) % n;
+                next_pts[v] = slide_along_adj(pts[prev_v], pts[v], pl);
+                fixed_mask[v] = true;
+            }
+            (None, None) => {}
+        }
+    }
+
+    if locked {
+        let sol = solve_polygon_area_lock(
+            pts,
+            &next_pts,
+            &fixed_mask,
+            vertex_locks,
+            target_area,
+            MIN_POLY_AREA,
+        );
+        if sol.exact && sol.pts.len() == n {
+            next_pts = sol.pts;
+        } else {
+            return Err(lock_err());
+        }
+    }
+
+    let mut edges_ok = polygon_is_simple(&next_pts) && polygon_area(&next_pts) >= MIN_POLY_AREA;
+    if edges_ok {
+        for &(edge_index, _) in edge_targets {
             let i = edge_index;
             let j = (i + 1) % n;
             let prev = (i + n - 1) % n;
             let next = (j + 1) % n;
-            let a = pts[i];
-            let b = pts[j];
-            let elen = a.dist(b);
-            if elen <= 1e-6 {
-                return Err(min_err());
-            }
-            let e_dir = Vec2::new((b.x - a.x) / elen, (b.y - a.y) / elen);
-            let normal = Vec2::new(-e_dir.y, e_dir.x);
-            let delta = dot(sub(target_plane_pt, a), normal);
-            let line_p = Vec2::new(a.x + normal.x * delta, a.y + normal.y * delta);
-
-            // Slide endpoints along adjacent edges when cleanly non-parallel so adjoining walls stay straight!
-            let slide_endpoint = |other: Vec2, cur: Vec2| -> Vec2 {
-                let adj = sub(cur, other);
-                let alen = adj.x.hypot(adj.y);
-                if alen <= 1e-6 {
-                    return Vec2::new(cur.x + normal.x * delta, cur.y + normal.y * delta);
-                }
-                let adir = Vec2::new(adj.x / alen, adj.y / alen);
-                let cross = adir.x * e_dir.y - adir.y * e_dir.x;
-                if cross.abs() > 0.15 {
-                    let dx = line_p.x - other.x;
-                    let dy = line_p.y - other.y;
-                    let t = (dx * e_dir.y - dy * e_dir.x) / cross;
-                    Vec2::new(other.x + adir.x * t, other.y + adir.y * t)
-                } else {
-                    Vec2::new(cur.x + normal.x * delta, cur.y + normal.y * delta)
-                }
-            };
-
-            let mut next_pts = pts.clone();
-            next_pts[i] = slide_endpoint(pts[prev], a);
-            next_pts[j] = slide_endpoint(pts[next], b);
-            if locked {
-                let mut fixed_mask = vec![false; n];
-                fixed_mask[i] = true;
-                fixed_mask[j] = true;
-                let sol = solve_polygon_area_lock(
-                    pts,
-                    &next_pts,
-                    &fixed_mask,
-                    vertex_locks,
-                    target_area,
-                    MIN_POLY_AREA,
-                );
-                if sol.exact && sol.pts.len() == n {
-                    next_pts = sol.pts;
-                } else {
-                    return Err(lock_err());
-                }
-            }
-            if !polygon_is_simple(&next_pts)
-                || polygon_area(&next_pts) < MIN_POLY_AREA
-                || next_pts[i].dist(next_pts[j]) < 0.05
+            if next_pts[i].dist(next_pts[j]) < 0.05
                 || next_pts[i].dist(next_pts[prev]) < 0.05
                 || next_pts[j].dist(next_pts[next]) < 0.05
             {
-                return Err(format!("Glued room '{room_label}' cannot resize further"));
+                edges_ok = false;
+                break;
             }
-            Ok(ShapeGeometry::Poly { pts: next_pts })
         }
-        ShapeGeometry::Circle { .. } => Err("Circles cannot be glued".into()),
     }
+    if !edges_ok {
+        return Err(format!("Glued room '{room_label}' cannot resize further"));
+    }
+    Ok(ShapeGeometry::Poly { pts: next_pts })
 }
 
 // =============================================================================
@@ -3854,13 +4026,93 @@ pub fn solve_polygon_area_lock_with_prev(
             }
         }
         single_candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
-        for (i, di, w) in single_candidates {
+        for &(i, di, w) in &single_candidates {
             let scale = e_base / w;
             let mut q = base_pts.to_vec();
             q[i] = Vec2::new(base_pts[i].x + scale * di.x, base_pts[i].y + scale * di.y);
             if is_valid_solution(&q) {
                 return DirectSolveOutcome {
                     sol: Some((q, PolygonAreaSolveStage::SingleVertexFallback)),
+                    d: d_vec,
+                    b: b_val,
+                    any_movable: any_mov,
+                };
+            }
+        }
+
+        // Stage 2b (S4 monotonicity guarantee): for any `Unlocked` vertex whose perpendicular
+        // minimum-norm step `p_base` crossed an edge, search its exact 1D iso-area line
+        // `p(s) = p_base + s * t_i` (testing exact AxisX/AxisY intercepts + logarithmic sweep
+        // with bisection toward `s = 0`) so relaxing an axis lock to `Unlocked` never drops a
+        // legal solution!
+        for &(i, di, w) in &single_candidates {
+            if locks.get(i).copied().unwrap_or(VertexLock::Unlocked) != VertexLock::Unlocked {
+                continue;
+            }
+            let g_len = w.sqrt();
+            let base_step = e_base / w;
+            let p_base = Vec2::new(
+                base_pts[i].x + base_step * di.x,
+                base_pts[i].y + base_step * di.y,
+            );
+            let t_dir = Vec2::new(-di.y / g_len, di.x / g_len);
+            let step_mag = (e_base.abs() / g_len).max(0.25);
+
+            let mut s_probes: Vec<f64> = Vec::with_capacity(32);
+            // Exact AxisX intercept (`Δy = 0` -> `Δx = e_base / di.x`)
+            if di.x.abs() > 1e-12 {
+                let p_x = Vec2::new(base_pts[i].x + e_base / di.x, base_pts[i].y);
+                s_probes.push((p_x.x - p_base.x) * t_dir.x + (p_x.y - p_base.y) * t_dir.y);
+            }
+            // Exact AxisY intercept (`Δx = 0` -> `Δy = e_base / di.y`)
+            if di.y.abs() > 1e-12 {
+                let p_y = Vec2::new(base_pts[i].x, base_pts[i].y + e_base / di.y);
+                s_probes.push((p_y.x - p_base.x) * t_dir.x + (p_y.y - p_base.y) * t_dir.y);
+            }
+            // Geometric progression along both directions of the iso-area line
+            let mut mag = step_mag * 0.05;
+            for _ in 0..14 {
+                s_probes.push(mag);
+                s_probes.push(-mag);
+                mag *= 2.0;
+            }
+
+            let mut best_rail: Option<(f64, Vec<Vec2>)> = None;
+            for s in s_probes {
+                if !s.is_finite() {
+                    continue;
+                }
+                let mut q = base_pts.to_vec();
+                q[i] = Vec2::new(p_base.x + s * t_dir.x, p_base.y + s * t_dir.y);
+                let d2 = q[i].dist(base_pts[i]);
+                if best_rail.as_ref().is_some_and(|(bd, _)| d2 >= *bd) {
+                    continue;
+                }
+                if is_valid_solution(&q) {
+                    // Bisect toward `s = 0` to find a compact legal solution along the iso-area line
+                    let mut lo = 0.0;
+                    let mut hi = s;
+                    let mut best_q = q;
+                    for _ in 0..10 {
+                        let mid = 0.5 * (lo + hi);
+                        let mut qm = base_pts.to_vec();
+                        qm[i] = Vec2::new(p_base.x + mid * t_dir.x, p_base.y + mid * t_dir.y);
+                        if is_valid_solution(&qm) {
+                            hi = mid;
+                            best_q = qm;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    let final_d = best_q[i].dist(base_pts[i]);
+                    if best_rail.as_ref().is_none_or(|(bd, _)| final_d < *bd) {
+                        best_rail = Some((final_d, best_q));
+                    }
+                }
+            }
+            if let Some((_, best_q)) = best_rail {
+                return DirectSolveOutcome {
+                    sol: Some((best_q, PolygonAreaSolveStage::SingleVertexFallback)),
                     d: d_vec,
                     b: b_val,
                     any_movable: any_mov,
@@ -3941,10 +4193,42 @@ pub fn solve_polygon_area_lock_with_prev(
             pp
         });
 
-    // Without a previous frame (one-shot / numeric solve), accept Stage 0/1/2 immediately.
+    // Characteristic polygon scale (used to detect near-singular Stage 1 spikes like S5 when a
+    // much smaller multi-vertex bilinear solution may exist).
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for p in orig_pts {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    let poly_scale = (max_x - min_x).hypot(max_y - min_y).max(1.0);
+
+    let movable_indices: Vec<usize> = (0..n)
+        .filter(|&i| {
+            !fixed_mask.get(i).copied().unwrap_or(false)
+                && locks.get(i).copied().unwrap_or(VertexLock::Unlocked) != VertexLock::Fixed
+        })
+        .collect();
+
+    // Without a previous frame (one-shot / numeric solve), accept Stage 0/1/2 immediately UNLESS
+    // it spiked far beyond the polygon's scale while 2+ movable vertices exist (S5 guard: seed
+    // `best_pair` and allow bilinear/multi-vertex search to find a nearby solution first!).
+    let direct_is_spike = movable_indices.len() >= 2
+        && direct_opt
+            .as_ref()
+            .is_some_and(|(pts, _)| non_fixed_dist_sq(pts, proposed_pts).sqrt() > 2.0 * poly_scale);
+
     let prev_direct_opt = if let Some(ref prev_prop) = prev_prop_opt {
         let pd_opt = solve_direct_from(prev_prop).sol;
-        if let Some((ref direct_pts, direct_stage)) = direct_opt {
+        if let Some((ref direct_pts, direct_stage)) = direct_opt
+            && !direct_is_spike
+        {
             let d_direct = non_fixed_dist_sq(direct_pts, prev_prop).sqrt();
             let continuous = match &pd_opt {
                 Some((pc_pts, _)) => {
@@ -3964,9 +4248,11 @@ pub fn solve_polygon_area_lock_with_prev(
         }
         pd_opt
     } else {
-        if let Some((pts, stage)) = direct_opt {
+        if let Some((ref pts, stage)) = direct_opt
+            && !direct_is_spike
+        {
             return PolygonAreaSolveResult {
-                pts,
+                pts: pts.clone(),
                 exact: true,
                 stage,
                 failure_reason: None,
@@ -3975,15 +4261,10 @@ pub fn solve_polygon_area_lock_with_prev(
         None
     };
 
-    // Section 7 fallback (Full 2-Vertex General Quadratic Solver + Continuity Ranking):
-    // Covers `b == 0`, Edge Case 6 (two axis-locked/unlocked vertices with linear + bilinear
-    // `b_i * alpha + b_j * beta + c_ij * alpha * beta = e`), and continuous drag transitions.
-    let movable_indices: Vec<usize> = (0..n)
-        .filter(|&i| {
-            !fixed_mask.get(i).copied().unwrap_or(false)
-                && locks.get(i).copied().unwrap_or(VertexLock::Unlocked) != VertexLock::Fixed
-        })
-        .collect();
+    // Section 7 fallback (Full 2-Vertex General Quadratic Solver + Active-Set Multi-Vertex
+    // Continuation + Continuity Ranking):
+    // Covers `b == 0`, Edge Case 6, near-singular S5 spikes, S3 between-angle solutions, and
+    // S1/S2/sawtooth 3+ vertex inequality-constrained area solves!
 
     let score_candidate = |cand: &[Vec2]| -> f64 {
         if let Some(ref prev_prop) = prev_prop_opt {
@@ -3994,7 +4275,9 @@ pub fn solve_polygon_area_lock_with_prev(
     };
 
     let mut best_pair: Option<(f64, Vec<Vec2>, PolygonAreaSolveStage)> = None;
-    let mut consider_candidate = |cand: Vec<Vec2>, stage: PolygonAreaSolveStage| {
+    let consider_candidate = |best_pair: &mut Option<(f64, Vec<Vec2>, PolygonAreaSolveStage)>,
+                              cand: Vec<Vec2>,
+                              stage: PolygonAreaSolveStage| {
         let cost = score_candidate(&cand);
         if !cost.is_finite() {
             return;
@@ -4003,22 +4286,224 @@ pub fn solve_polygon_area_lock_with_prev(
             return;
         }
         if is_valid_solution(&cand) {
-            best_pair = Some((cost, cand, stage));
+            *best_pair = Some((cost, cand, stage));
         }
     };
 
-    // Seed with direct and previous-frame Stage 0/1/2 solutions when present during a drag.
-    let fallback_stage = if direct_opt.is_some() {
+    // Seed with direct and previous-frame Stage 0/1/2 solutions when present.
+    let fallback_stage = if direct_opt.is_some() && !direct_is_spike {
         PolygonAreaSolveStage::ContinuityFromPrevious
     } else {
         PolygonAreaSolveStage::TwoVertexPairFallback
     };
     if let Some((direct_pts, direct_stage)) = direct_opt {
-        consider_candidate(direct_pts, direct_stage);
+        consider_candidate(&mut best_pair, direct_pts, direct_stage);
     }
     if let Some((prev_pts_sol, _)) = prev_direct_opt {
-        consider_candidate(prev_pts_sol, fallback_stage);
+        consider_candidate(&mut best_pair, prev_pts_sol, fallback_stage);
     }
+
+    // Active-set projected-gradient continuation helper for multi-vertex inequality barriers
+    // (S1, S2, S3, and generalized sawteeth n = 2..65+):
+    // Advances along the active projected-gradient direction, bisects to the geometric simplicity
+    // boundary, freezes only the vertex(es) that hit a barrier (using O(n) local probes), and
+    // redistributes the remaining area deficit to the surviving free vertices!
+    let run_active_set = |start_pts: &[Vec2]| -> Option<Vec<Vec2>> {
+        if !polygon_is_simple(start_pts)
+            || signed_polygon_area(start_pts) * winding_sign < min_area
+        {
+            return None;
+        }
+        let mut cur = start_pts.to_vec();
+        for &margin in &[0.985f64, 0.999] {
+            let mut active = vec![false; n];
+            for &mi in &movable_indices {
+                active[mi] = true;
+            }
+            let max_iters = movable_indices.len().min(128) + 6;
+            for _ in 0..max_iters {
+                let e_rem = s_star - signed_polygon_area(&cur);
+                if e_rem.abs() <= AREA_EPS * 0.1 {
+                    if is_valid_solution(&cur) {
+                        return Some(cur);
+                    }
+                    break;
+                }
+                let mut d_act = vec![Vec2::ZERO; n];
+                let mut b_act = 0.0;
+                let mut active_list: Vec<usize> = Vec::new();
+                for (i, &is_act) in active.iter().enumerate() {
+                    if !is_act {
+                        continue;
+                    }
+                    let prev = cur[(i + n - 1) % n];
+                    let next = cur[(i + 1) % n];
+                    let g = Vec2::new(0.5 * (next.y - prev.y), 0.5 * (prev.x - next.x));
+                    let lk = locks.get(i).copied().unwrap_or(VertexLock::Unlocked);
+                    let di = lk.project_gradient(g);
+                    let w = di.x * di.x + di.y * di.y;
+                    if w > 1e-12 {
+                        d_act[i] = di;
+                        b_act += w;
+                        active_list.push(i);
+                    }
+                }
+                if b_act <= 1e-12 || active_list.is_empty() {
+                    break;
+                }
+
+                let mut a_act = 0.0;
+                for i in 0..n {
+                    let di = d_act[i];
+                    let dj = d_act[(i + 1) % n];
+                    a_act += di.x * dj.y - di.y * dj.x;
+                }
+                a_act *= 0.5;
+                let disc = b_act * b_act + 4.0 * a_act * e_rem;
+                let t_full = if disc >= 0.0 {
+                    let denom = b_act + disc.sqrt();
+                    if denom.abs() > 1e-14 {
+                        (2.0 * e_rem) / denom
+                    } else {
+                        e_rem / b_act
+                    }
+                } else {
+                    e_rem / b_act
+                };
+                if !t_full.is_finite() || t_full.abs() <= 1e-14 {
+                    break;
+                }
+
+                // 1. Try the full exact step directly!
+                let cand_full: Vec<Vec2> = (0..n)
+                    .map(|i| Vec2::new(cur[i].x + t_full * d_act[i].x, cur[i].y + t_full * d_act[i].y))
+                    .collect();
+                if is_valid_solution(&cand_full) {
+                    return Some(cand_full);
+                }
+
+                // 2. Bisect `alpha in [0, 1]` for the largest strictly feasible fraction of `t_full`.
+                let mut lo = 0.0;
+                let mut hi = 1.0;
+                for _ in 0..18 {
+                    let mid = 0.5 * (lo + hi);
+                    let cand_m: Vec<Vec2> = (0..n)
+                        .map(|i| {
+                            Vec2::new(
+                                cur[i].x + (mid * t_full) * d_act[i].x,
+                                cur[i].y + (mid * t_full) * d_act[i].y,
+                            )
+                        })
+                        .collect();
+                    let s_m = signed_polygon_area(&cand_m);
+                    if s_m * winding_sign >= min_area && polygon_is_simple(&cand_m) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+
+                let alpha_max = lo;
+                if alpha_max <= 1e-7 {
+                    // Already flush against a barrier: identify and freeze blocking vertex(es) in O(n).
+                    let probe_t = 0.02 * t_full;
+                    let mut froze_any = false;
+                    for &vi in &active_list {
+                        let p_try = Vec2::new(
+                            cur[vi].x + probe_t * d_act[vi].x,
+                            cur[vi].y + probe_t * d_act[vi].y,
+                        );
+                        if !vertex_move_is_locally_simple(&cur, vi, p_try) {
+                            active[vi] = false;
+                            froze_any = true;
+                        }
+                    }
+                    if !froze_any {
+                        // Pairwise collision: freeze highest-gradient active vertex to make strict progress.
+                        if let Some(&worst) = active_list.iter().max_by(|&&a, &&b| {
+                            let wa = d_act[a].x * d_act[a].x + d_act[a].y * d_act[a].y;
+                            let wb = d_act[b].x * d_act[b].x + d_act[b].y * d_act[b].y;
+                            wa.total_cmp(&wb)
+                        }) {
+                            active[worst] = false;
+                        }
+                    }
+                    continue;
+                }
+
+                let alpha_safe = alpha_max * margin;
+                let cur_next: Vec<Vec2> = (0..n)
+                    .map(|i| {
+                        Vec2::new(
+                            cur[i].x + (alpha_safe * t_full) * d_act[i].x,
+                            cur[i].y + (alpha_safe * t_full) * d_act[i].y,
+                        )
+                    })
+                    .collect();
+
+                // Probe slightly past `alpha_max` per active vertex in O(n) to freeze ONLY blockers.
+                let alpha_over = (alpha_max + (1.0 - alpha_max).min(0.05)).min(1.0);
+                let mut froze_any = false;
+                for &vi in &active_list {
+                    let p_over = Vec2::new(
+                        cur[vi].x + (alpha_over * t_full) * d_act[vi].x,
+                        cur[vi].y + (alpha_over * t_full) * d_act[vi].y,
+                    );
+                    if !vertex_move_is_locally_simple(&cur_next, vi, p_over) {
+                        active[vi] = false;
+                        froze_any = true;
+                    }
+                }
+                if !froze_any
+                    && let Some(&worst) = active_list.iter().max_by(|&&a, &&b| {
+                        let wa = d_act[a].x * d_act[a].x + d_act[a].y * d_act[a].y;
+                        let wb = d_act[b].x * d_act[b].x + d_act[b].y * d_act[b].y;
+                        wa.total_cmp(&wb)
+                    })
+                {
+                    active[worst] = false;
+                }
+                cur = cur_next;
+            }
+        }
+        None
+    };
+
+    // For 3+ movable vertices (`S1`, `S2`, generalized sawteeth), try active-set continuation first
+    // so multi-vertex inequality barriers resolve in O(m*n) without O(m^2) pair explosion!
+    if movable_indices.len() >= 3 {
+        if let Some(ref prev_prop) = prev_prop_opt
+            && let Some(cand) = run_active_set(prev_prop)
+        {
+            consider_candidate(&mut best_pair, cand, fallback_stage);
+        }
+        if let Some(cand) = run_active_set(proposed_pts) {
+            consider_candidate(&mut best_pair, cand, fallback_stage);
+        }
+        if let Some((_, cand, stage)) = best_pair {
+            return PolygonAreaSolveResult {
+                pts: cand,
+                exact: true,
+                stage,
+                failure_reason: None,
+            };
+        }
+    }
+
+    // Bound exhaustive pair search to at most 12 highest-gradient movable vertices so huge polygons
+    // (e.g., 65-tooth impossible negative controls) reject in milliseconds rather than O(m^2 * n^2).
+    let pair_indices: Vec<usize> = if movable_indices.len() <= 12 {
+        movable_indices.clone()
+    } else {
+        let mut ranked = movable_indices.clone();
+        ranked.sort_by(|&a, &b| {
+            let wa = d[a].x * d[a].x + d[a].y * d[a].y;
+            let wb = d[b].x * d[b].x + d[b].y * d[b].y;
+            wb.total_cmp(&wa)
+        });
+        ranked.truncate(12);
+        ranked
+    };
 
     let unit_dir_for = |idx: usize, partner_axis: Option<Vec2>, base_d: &[Vec2]| -> Vec2 {
         let lk = locks.get(idx).copied().unwrap_or(VertexLock::Unlocked);
@@ -4041,12 +4526,12 @@ pub fn solve_polygon_area_lock_with_prev(
         Vec2::new(0.5 * (next.y - prev.y), 0.5 * (prev.x - next.x))
     };
 
-    // Search all movable pairs `(i, j)` anchored at `proposed_pts` (with exact previous-component
+    // Search movable pairs `(i, j)` anchored at `proposed_pts` (with exact previous-component
     // holds, previous correction direction, local gradient step, and angular half-circle samples).
-    for m_a in 0..movable_indices.len() {
-        for m_b in (m_a + 1)..movable_indices.len() {
-            let i = movable_indices[m_a];
-            let j = movable_indices[m_b];
+    for m_a in 0..pair_indices.len() {
+        for m_b in (m_a + 1)..pair_indices.len() {
+            let i = pair_indices[m_a];
+            let j = pair_indices[m_b];
             let li_axis = locks.get(i).copied().unwrap_or(VertexLock::Unlocked).axis_unit();
             let lj_axis = locks.get(j).copied().unwrap_or(VertexLock::Unlocked).axis_unit();
             let u = unit_dir_for(i, lj_axis, &d);
@@ -4072,7 +4557,7 @@ pub fn solve_polygon_area_lock_with_prev(
                 let mut cand = proposed_pts.to_vec();
                 cand[i] = Vec2::new(cand[i].x + alpha * u.x, cand[i].y + alpha * u.y);
                 cand[j] = Vec2::new(cand[j].x + beta * v.x, cand[j].y + beta * v.y);
-                consider_candidate(cand, fallback_stage);
+                consider_candidate(&mut best_pair, cand, fallback_stage);
             };
 
             // Solve `(bi * r_a + bj * r_b) * t + (c_ij * r_a * r_b) * t^2 = e` across a
@@ -4178,7 +4663,7 @@ pub fn solve_polygon_area_lock_with_prev(
                     let mut cand = prev_prop.clone();
                     cand[i] = Vec2::new(cand[i].x + da * u.x, cand[i].y + da * u.y);
                     cand[j] = Vec2::new(cand[j].x + db * v.x, cand[j].y + db * v.y);
-                    consider_candidate(cand, fallback_stage);
+                    consider_candidate(&mut best_pair, cand, fallback_stage);
                 };
                 if bi_p.abs() > 1e-12 {
                     consider_delta_from_prev(e_prev / bi_p, 0.0);
@@ -4211,6 +4696,19 @@ pub fn solve_polygon_area_lock_with_prev(
             }
         }
     }
+    if best_pair.is_none() && movable_indices.len() == 2 {
+        // S3 fallback: when a 2-vertex feasible band falls between the 24 discrete search angles,
+        // active-set continuation resolves the barrier continuously without angle discretization!
+        if let Some(ref prev_prop) = prev_prop_opt
+            && let Some(cand) = run_active_set(prev_prop)
+        {
+            consider_candidate(&mut best_pair, cand, fallback_stage);
+        }
+        if let Some(cand) = run_active_set(proposed_pts) {
+            consider_candidate(&mut best_pair, cand, fallback_stage);
+        }
+    }
+
     if let Some((_, cand, stage)) = best_pair {
         return PolygonAreaSolveResult {
             pts: cand,
@@ -4695,8 +5193,20 @@ fn drag_polygon_midpoint_constrained(
     let u_j = slide_dir(b0, next, lock_j);
     let dot_i = u_i.x * n_hat.x + u_i.y * n_hat.y;
     let dot_j = u_j.x * n_hat.x + u_j.y * n_hat.y;
+    let axes_parallel = (u_i.x * u_j.y - u_i.y * u_j.x).abs() <= 1e-9;
 
-    let (a_prop, b_prop) = if dot_i.abs() <= 1e-3 && dot_j.abs() <= 1e-3 {
+    let (a_prop, b_prop) = if axes_parallel && dot_i.abs() <= 0.1 {
+        // Both endpoints share the exact same shallow/tangential axis `u_i`: project directly
+        // onto `u_i` (never reinterpreting a user custom angle as `t_hat`!).
+        let raw_s = (pointer.x - m0.x) * u_i.x + (pointer.y - m0.y) * u_i.y;
+        let proj = Vec2::new(m0.x + raw_s * u_i.x, m0.y + raw_s * u_i.y);
+        let m_snap = snap.snap_on_line(proj, m0, u_i.x, u_i.y);
+        let s = (m_snap.x - m0.x) * u_i.x + (m_snap.y - m0.y) * u_i.y;
+        (
+            Vec2::new(a0.x + s * u_i.x, a0.y + s * u_i.y),
+            Vec2::new(b0.x + s * u_i.x, b0.y + s * u_i.y),
+        )
+    } else if dot_i.abs() <= 1e-9 && dot_j.abs() <= 1e-9 {
         // Both axis locks are strictly parallel to edge `(i, j)` -> slide along edge tangent `t_hat`.
         let raw_t = (pointer.x - m0.x) * t_hat.x + (pointer.y - m0.y) * t_hat.y;
         let proj = Vec2::new(m0.x + raw_t * t_hat.x, m0.y + raw_t * t_hat.y);
@@ -4706,10 +5216,10 @@ fn drag_polygon_midpoint_constrained(
             Vec2::new(a0.x + s * t_hat.x, a0.y + s * t_hat.y),
             Vec2::new(b0.x + s * t_hat.x, b0.y + s * t_hat.y),
         )
-    } else if dot_i.abs() <= 1e-3 {
+    } else if dot_i.abs() <= 1e-9 {
         // Endpoint `i` is axis-locked along edge `(i, j)` and cannot leave the wall line; pin `i` & glide `j`
         return solve_one_pinned(i, j, lock_j, snap);
-    } else if dot_j.abs() <= 1e-3 {
+    } else if dot_j.abs() <= 1e-9 {
         // Endpoint `j` is axis-locked along edge `(i, j)` and cannot leave the wall line; pin `j` & glide `i`
         return solve_one_pinned(j, i, lock_i, snap);
     } else {
